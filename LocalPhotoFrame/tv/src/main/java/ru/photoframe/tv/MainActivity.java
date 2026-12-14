@@ -108,9 +108,12 @@ public class MainActivity extends Activity {
         startPlayers();
         startReceiver();
         PhotoFrameAutoUpdateScheduler.schedule(getApplicationContext());
+        android.content.SharedPreferences updatePrefs = getSharedPreferences("photoframe_updates", MODE_PRIVATE);
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                != android.content.pm.PackageManager.PERMISSION_GRANTED
+                && !updatePrefs.getBoolean("notification_permission_asked", false)) {
+            updatePrefs.edit().putBoolean("notification_permission_asked", true).apply();
             requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 5104);
         }
     }
@@ -344,6 +347,10 @@ public class MainActivity extends Activity {
             install.setDataAndType(uri, "application/vnd.android.package-archive");
             install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(install);
+            if ("photoframe-tv-auto-update.apk".equals(pendingUpdateFile.getName())) {
+                getSharedPreferences("photoframe_updates", MODE_PRIVATE).edit()
+                        .remove("pending_version_code").remove("pending_install_permission").apply();
+            }
             pendingUpdateFile = null;
         } catch (Exception e) {
             info.setText("Не удалось открыть установщик ТВ: " + e.getMessage());
