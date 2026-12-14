@@ -203,71 +203,74 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Настройки")
                 .setMessage("Версия телефона: " + version + "\n" + tv
-                        + "\n\nКнопка проверит GitHub и обновит оба устройства в домашней сети.")
+                        + "\n\nТелефон скачивает обновление напрямую с GitHub. Телевизор проверяет новые версии самостоятельно в фоне — приложение ТВ и соединение с телефоном для этого не нужны.")
                 .setNegativeButton("Закрыть", null)
                 .setPositiveButton("Обновить всё", (dialog, which) -> performUpdate())
                 .show();
     }
 
     private void performUpdate() {
-        final TvDevice target = selected;
-        final String token = selectedToken;
-        if (target == null || token == null || token.isEmpty()) {
-            status.setText("Сначала выбери телевизор и подключись к нему.");
-            Toast.makeText(this, "Подключи телевизор перед обновлением.", Toast.LENGTH_LONG).show();
-            return;
-        }
-        status.setText("Проверяем новую версию на GitHub…");
+        status.setText("Проверяем обновления на GitHub…");
         io.execute(() -> {
+            File phoneApk = null;
             try {
                 JSONObject release = findLatestPhotoFrameRelease();
-                String tag = release.optString("tag_name");
-                if (!tag.startsWith("photoframe-v")) throw new IllegalStateException("Неверная версия релиза");
+                String tag = release.optString("tag_name", "");
+                if (!tag.startsWith("photoframe-v")) {
+                    throw new IllegalStateException("В GitHub найден некорректный релиз PhotoFrame.");
+                }
                 String remoteVersion = tag.substring("photoframe-v".length());
 
-                String phoneVersion = "0";
+                PackageInfo installed;
                 try {
-                    PackageInfo p = getPackageManager().getPackageInfo(getPackageName(), 0);
-                    phoneVersion = p.versionName == null ? "0" : p.versionName;
-                } catch (Exception ignored) { }
+                    installed = getPackageManager().getPackageInfo(getPackageName(), 0);
+                } catch (Exception e) {
+                    throw new IllegalStateException("Не удалось определить установленную версию телефона.", e);
+                }
+                String installedPhoneVersion = installed.versionName == null ? "0" : installed.versionName;
 
-                JSONObject tvInfo = requestJson(target.base() + "/api/info", null, null);
-                String tvVersion = tvInfo.optString("versionName", "0");
-                final String installedPhoneVersion = phoneVersion;
-                final String installedTvVersion = tvVersion;
-
-                File tvApk = null;
-                if (compareVersions(remoteVersion, tvVersion) > 0) {
-                    String asset = releaseAsset(release, "photoframe-tv.apk");
-                    tvApk = new File(getCacheDir(), "photoframe-tv-update.apk");
-                    downloadToFile(asset, tvApk);
-                    uploadTvUpdate(target, token, tvApk);
-                } else if (compareVersions(remoteVersion, tvVersion) < 0) {
-                    throw new IllegalStateException("На GitHub версия ТВ старее установленной. Обновление отменено.");
+                if (compareVersions(remoteVersion, installedPhoneVersion) <= 0) {
+                    final String report = "Телефон уже обновлён: " + installedPhoneVersion
+                            + "\\nТелевизор проверяет GitHub самостоятельно в фоновом режиме.";
+                    runOnUiThread(() -> {
+                        status.setText(report);
+                        Toast.makeText(this, "На телефоне установлена последняя версия.", Toast.LENGTH_LONG).show();
+                    });
+                    return;
                 }
 
-                File phoneApk = null;
-                if (compareVersions(remoteVersion, installedPhoneVersion) > 0) {
-                    String asset = releaseAsset(release, "photoframe-phone.apk");
-                    phoneApk = new File(getCacheDir(), "photoframe-phone-update.apk");
-                    downloadToFile(asset, phoneApk);
-                } else if (compareVersions(remoteVersion, installedPhoneVersion) < 0) {
-                    throw new IllegalStateException("На GitHub версия телефона старее установленной. Обновление отменено.");
+                String asset = releaseAsset(release, "photoframe-phone.apk");
+                phoneApk = new File(getCacheDir(), "photoframe-phone-update.apk");
+                downloadToFile(asset, phoneApk);
+
+                PackageInfo archive = getPackageManager().getPackageArchiveInfo(phoneApk.getAbsolutePath(), 0);
+                if (archive == null || !getPackageName().equals(archive.packageName)) {
+                    phoneApk.delete();
+                    throw new IllegalStateException("Скачанный файл не является APK Фотоальбома для телефона.");
+                }
+                String archiveVersion = archive.versionName == null ? "0" : archive.versionName;
+                if (compareVersions(archiveVersion, remoteVersion) != 0
+                        || compareVersions(archiveVersion, installedPhoneVersion) <= 0) {
+                    phoneApk.delete();
+                    throw new IllegalStateException("Версия скачанного APK не совпадает с опубликованным релизом.");
                 }
 
                 final File finalPhoneApk = phoneApk;
-                final String report = "GitHub: " + remoteVersion
-                        + "\nТелефон: " + installedPhoneVersion
-                        + "\nТелевизор: " + installedTvVersion
-                        + (tvApk != null ? "\nAPK телевизора передан. Подтверди установку на ТВ." : "\nТелевизор уже обновлён.")
-                        + (phoneApk != null ? "\nСейчас откроется установка на телефоне." : "\nТелефон уже обновлён.");
+                final String report = "Найдена версия: " + remoteVersion
+                        + "\\nУстановлена на телефоне: " + installedPhoneVersion
+                        + "\\nAPK телефона скачан."
+                        + "\\nТелевизор проверяет GitHub и обновляется отдельно в фоне.";
                 runOnUiThread(() -> {
                     status.setText(report);
-                    if (finalPhoneApk != null) installPhoneUpdate(finalPhoneApk);
-                    else Toast.makeText(this, "На телефоне установлена последняя версия.", Toast.LENGTH_LONG).show();
+                    installPhoneUpdate(finalPhoneApk);
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> status.setText("Не удалось обновить: " + e.getMessage()));
+                if (phoneApk != null) phoneApk.delete();
+                final String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                runOnUiThread(() -> {
+                    status.setText("Не удалось обновить: " + message);
+                    Toast.makeText(this, "Ошибка обновления: " + message, Toast.LENGTH_LONG).show();
+                });
             }
         });
     }
@@ -285,13 +288,21 @@ public class MainActivity extends Activity {
             String body = new String(readAll(in), StandardCharsets.UTF_8);
             if (code < 200 || code >= 300) throw new IllegalStateException("GitHub API HTTP " + code);
             JSONArray releases = new JSONArray(body);
+            JSONObject best = null;
+            String bestVersion = "0";
             for (int i = 0; i < releases.length(); i++) {
                 JSONObject release = releases.getJSONObject(i);
-                String tag = release.optString("tag_name");
-                if (tag.startsWith("photoframe-v") && !release.optBoolean("draft", false)
-                        && !release.optBoolean("prerelease", false)) return release;
+                String tag = release.optString("tag_name", "");
+                if (!tag.startsWith("photoframe-v") || release.optBoolean("draft", false)
+                        || release.optBoolean("prerelease", false)) continue;
+                String candidateVersion = tag.substring("photoframe-v".length());
+                if (best == null || compareVersions(candidateVersion, bestVersion) > 0) {
+                    best = release;
+                    bestVersion = candidateVersion;
+                }
             }
-            throw new IllegalStateException("Не найден опубликованный релиз PhotoFrame");
+            if (best == null) throw new IllegalStateException("Не найден опубликованный релиз PhotoFrame.");
+            return best;
         } finally {
             conn.disconnect();
         }
