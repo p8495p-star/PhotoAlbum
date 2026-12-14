@@ -73,6 +73,7 @@ public class MainActivity extends Activity {
     private String selectedToken;
     private Spinner deviceSelector;
     private ArrayAdapter<String> deviceAdapter;
+    private Button renameButton;
     private TextView status;
     private TextView selectedLabel;
     private Button sendButton;
@@ -133,7 +134,8 @@ public class MainActivity extends Activity {
         final String host;
         final int port;
         TvDevice(String name, String host, int port) {
-            this.name = name;
+            this.name = name != null && name.startsWith("PhotoFrame-")
+                    ? name.substring("PhotoFrame-".length()) : (name == null ? "Android TV" : name);
             this.host = host;
             this.port = port;
         }
@@ -180,14 +182,33 @@ public class MainActivity extends Activity {
         status = new TextView(this);
         status.setVisibility(View.GONE);
 
+        Button refresh = button("Найти телевизоры");
+        refresh.setOnClickListener(v -> {
+            if (!discovering) {
+                devices.clear();
+                deviceAdapter.clear();
+                deviceAdapter.add("Поиск телевизоров…");
+                deviceSelector.setSelection(0);
+                startDiscovery();
+            }
+            status.setText("Поиск телевизоров в локальной сети…");
+        });
+        root.addView(refresh, phoneButtonLayout());
+
         deviceSelector = new Spinner(this);
         deviceAdapter = new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item,
-                new ArrayList<>(java.util.Collections.singletonList("Поиск телевизоров…"))) {
+                new ArrayList<>(java.util.Collections.singletonList("Телевизоры не найдены"))) {
             @Override public View getView(int position, View convertView, android.view.ViewGroup parent) {
                 TextView view = (TextView) super.getView(position, convertView, parent);
                 view.setTextColor(0xFFF4F8FF);
                 view.setTextSize(16);
-                view.setPadding(dp(14), dp(12), dp(14), dp(12));
+                view.setPadding(dp(14), dp(8), dp(10), dp(8));
+                android.graphics.drawable.Drawable arrow = getDrawable(android.R.drawable.arrow_down_float);
+                if (arrow != null) {
+                    arrow.setTint(0xFFF4F8FF);
+                    view.setCompoundDrawablesWithIntrinsicBounds(null, null, arrow, null);
+                    view.setCompoundDrawablePadding(dp(8));
+                }
                 return view;
             }
             @Override public View getDropDownView(int position, View convertView, android.view.ViewGroup parent) {
@@ -200,6 +221,10 @@ public class MainActivity extends Activity {
         };
         deviceAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         deviceSelector.setAdapter(deviceAdapter);
+        deviceSelector.setBackgroundTintList(null);
+        deviceSelector.setBackground(buttonBackground());
+        deviceSelector.setMinimumHeight(dp(54));
+        deviceSelector.setPadding(dp(14), 0, dp(10), 0);
         deviceSelector.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view,
                                                  int position, long id) {
@@ -207,18 +232,21 @@ public class MainActivity extends Activity {
             }
             @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
         });
-        root.addView(deviceSelector, phoneButtonLayout());
 
-        Button refresh = button("Найти телевизоры");
-        refresh.setOnClickListener(v -> {
-            devices.clear();
-            deviceAdapter.clear();
-            deviceAdapter.add("Поиск телевизоров…");
-            deviceSelector.setSelection(0);
-            startDiscovery();
-            status.setText("Повторный поиск устройств…");
-        });
-        root.addView(refresh, phoneButtonLayout());
+        LinearLayout deviceRow = new LinearLayout(this);
+        deviceRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams selectorParams = new LinearLayout.LayoutParams(0, dp(60), 1f);
+        selectorParams.setMargins(0, dp(5), dp(6), dp(5));
+        deviceRow.addView(deviceSelector, selectorParams);
+
+        renameButton = button("✎");
+        renameButton.setTextSize(22);
+        renameButton.setEnabled(false);
+        renameButton.setOnClickListener(v -> showRenameTvDialog());
+        LinearLayout.LayoutParams renameParams = new LinearLayout.LayoutParams(dp(64), dp(60));
+        renameParams.setMargins(0, dp(5), 0, dp(5));
+        deviceRow.addView(renameButton, renameParams);
+        root.addView(deviceRow, new LinearLayout.LayoutParams(-1, -2));
 
         selectedLabel = new TextView(this);
         selectedLabel.setText("Телевизор не выбран");
@@ -648,9 +676,7 @@ public class MainActivity extends Activity {
             deviceAdapter.clear();
             deviceAdapter.add("Выбери телевизор");
         }
-        String displayName = device.name.startsWith("PhotoFrame-")
-                ? device.name.substring("PhotoFrame-".length()) : device.name;
-        deviceAdapter.add("📺 " + displayName + "  •  " + device.host);
+        deviceAdapter.add("📺 " + device.name + "  •  " + device.host);
         if (devices.size() == 1) deviceSelector.setSelection(0);
     }
 
@@ -661,6 +687,8 @@ public class MainActivity extends Activity {
                 JSONObject info = requestJson(device.base() + "/api/info", null, null);
                 String deviceId = info.optString("deviceId");
                 if (deviceId.isEmpty()) throw new IllegalStateException("Телевизор не вернул идентификатор");
+                String remoteName = info.optString("deviceName", "").trim();
+                if (!remoteName.isEmpty()) device.name = remoteName;
                 String token = getPreferences(MODE_PRIVATE).getString("token_" + deviceId, null);
                 if (token != null && !token.isEmpty()) {
                     runOnUiThread(() -> setSelected(device, deviceId, token));
@@ -718,9 +746,74 @@ public class MainActivity extends Activity {
         selectedToken = token;
         selectedLabel.setText("Подключено: " + device.name);
         selectedLabel.setVisibility(View.VISIBLE);
+        renameButton.setEnabled(true);
+        updateDeviceSelectorLabel(device);
         sendButton.setEnabled(true);
         managePhotosButton.setEnabled(true);
         status.setText("Готов к передаче. Выбери файлы.");
+    }
+
+    private void showRenameTvDialog() {
+        final TvDevice target = selected;
+        final String token = selectedToken;
+        if (target == null || token == null) {
+            Toast.makeText(this, "Сначала выбери и подключи телевизор.", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setText(target.name);
+        input.setSelection(input.getText().length());
+        input.setHint("Например: Гостиная");
+        new AlertDialog.Builder(this)
+                .setTitle("Переименовать телевизор")
+                .setMessage("Новое имя будет отображаться в списке устройств.")
+                .setView(input)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Сохранить", (dialog, which) -> {
+                    String name = input.getText().toString()
+                            .replaceAll("[\\p{Cntrl}]", " ").trim();
+                    if (name.isEmpty()) {
+                        Toast.makeText(this, "Введи название телевизора", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (name.length() > 40) name = name.substring(0, 40).trim();
+                    final String newName = name;
+                    status.setText("Сохраняем имя телевизора…");
+                    io.execute(() -> {
+                        try {
+                            JSONObject result = requestJson(target.base()
+                                    + "/api/device/name?name=" + enc(newName), token, "POST");
+                            String savedName = result.optString("deviceName", newName);
+                            runOnUiThread(() -> {
+                                target.name = savedName;
+                                if (selected == target) {
+                                    selectedLabel.setText("Подключено: " + savedName);
+                                }
+                                updateDeviceSelectorLabel(target);
+                                status.setText("Имя телевизора изменено: " + savedName);
+                                Toast.makeText(this, "Телевизор переименован", Toast.LENGTH_SHORT).show();
+                            });
+                        } catch (Exception e) {
+                            runOnUiThread(() -> {
+                                status.setText("Не удалось переименовать ТВ: " + e.getMessage());
+                                Toast.makeText(this, "Не удалось изменить имя телевизора", Toast.LENGTH_LONG).show();
+                            });
+                        }
+                    });
+                })
+                .show();
+    }
+
+    private void updateDeviceSelectorLabel(TvDevice device) {
+        int index = devices.indexOf(device);
+        int adapterIndex = index + 1;
+        if (index >= 0 && adapterIndex < deviceAdapter.getCount()) {
+            deviceAdapter.remove(deviceAdapter.getItem(adapterIndex));
+            deviceAdapter.insert("📺 " + device.name + "  •  " + device.host, adapterIndex);
+            deviceAdapter.notifyDataSetChanged();
+        }
     }
 
     private void showPhotoManager() {
