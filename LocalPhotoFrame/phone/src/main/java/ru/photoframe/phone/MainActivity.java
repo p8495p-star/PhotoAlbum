@@ -231,7 +231,7 @@ public class MainActivity extends Activity {
 
                 if (compareVersions(remoteVersion, installedPhoneVersion) <= 0) {
                     final String report = "Телефон уже обновлён: " + installedPhoneVersion
-                            + "\\nТелевизор проверяет GitHub самостоятельно в фоновом режиме.";
+                            + "\nТелевизор проверяет GitHub самостоятельно в фоновом режиме.";
                     runOnUiThread(() -> {
                         status.setText(report);
                         Toast.makeText(this, "На телефоне установлена последняя версия.", Toast.LENGTH_LONG).show();
@@ -257,9 +257,9 @@ public class MainActivity extends Activity {
 
                 final File finalPhoneApk = phoneApk;
                 final String report = "Найдена версия: " + remoteVersion
-                        + "\\nУстановлена на телефоне: " + installedPhoneVersion
-                        + "\\nAPK телефона скачан."
-                        + "\\nТелевизор проверяет GitHub и обновляется отдельно в фоне.";
+                        + "\nУстановлена на телефоне: " + installedPhoneVersion
+                        + "\nAPK телефона скачан."
+                        + "\nТелевизор проверяет GitHub и обновляется отдельно в фоне.";
                 runOnUiThread(() -> {
                     status.setText(report);
                     installPhoneUpdate(finalPhoneApk);
