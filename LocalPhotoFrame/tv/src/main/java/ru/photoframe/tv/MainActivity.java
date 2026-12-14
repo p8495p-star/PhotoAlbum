@@ -344,7 +344,8 @@ public class MainActivity extends Activity {
             server = new LocalHttpServer(this, deviceId, pin,
                     () -> runOnUiThread(() -> android.util.Log.i("PhotoFrameTV", "Телефон успешно подключён.")),
                     this::onPhonePairRequest,
-                    this::onRemoteUpdateReceived);
+                    this::onRemoteUpdateReceived,
+                    this::registerTvService);
             server.start();
             nsd = (NsdManager) getSystemService(NSD_SERVICE);
             WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
