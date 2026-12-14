@@ -197,13 +197,13 @@ public class MainActivity extends Activity {
 
         deviceSelector = new Spinner(this);
         deviceAdapter = new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item,
-                new ArrayList<>(java.util.Collections.singletonList("Телевизоры не найдены"))) {
+                new ArrayList<>(java.util.Collections.singletonList("Поиск телевизоров…"))) {
             @Override public View getView(int position, View convertView, android.view.ViewGroup parent) {
                 TextView view = (TextView) super.getView(position, convertView, parent);
                 view.setTextColor(0xFFF4F8FF);
                 view.setTextSize(16);
                 view.setPadding(dp(14), dp(8), dp(10), dp(8));
-                android.graphics.drawable.Drawable arrow = getDrawable(android.R.drawable.arrow_down_float);
+                android.graphics.drawable.Drawable arrow = MainActivity.this.getDrawable(android.R.drawable.arrow_down_float);
                 if (arrow != null) {
                     arrow.setTint(0xFFF4F8FF);
                     view.setCompoundDrawablesWithIntrinsicBounds(null, null, arrow, null);
