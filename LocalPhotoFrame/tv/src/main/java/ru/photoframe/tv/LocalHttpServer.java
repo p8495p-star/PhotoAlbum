@@ -229,12 +229,12 @@ final class LocalHttpServer {
             if ("DELETE".equals(method) && "/api/files".equals(route)) {
                 String kind = query.get("kind");
                 if (!"photo".equals(kind)) {
-                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Удалять разрешено только фотографии\\"}");
+                    respond(out, 400, "Bad Request", "{\"error\":\"Удалять разрешено только фотографии\"}");
                     return;
                 }
                 File folder = new File(new File(context.getFilesDir(), "media"), "photo");
                 if (!folder.exists() && !folder.mkdirs()) {
-                    respond(out, 200, "OK", "{\\"ok\\":true,\\"deleted\\":0}");
+                    respond(out, 200, "OK", "{\"ok\":true,\"deleted\":0}");
                     return;
                 }
                 File canonicalFolder = folder.getCanonicalFile();
@@ -252,12 +252,12 @@ final class LocalHttpServer {
                 } else {
                     String safe = safeName(requestedName);
                     if (!safe.equals(requestedName)) {
-                        respond(out, 400, "Bad Request", "{\\"error\\":\\"Некорректное имя файла\\"}");
+                        respond(out, 400, "Bad Request", "{\"error\":\"Некорректное имя файла\"}");
                         return;
                     }
                     File photo = new File(folder, safe).getCanonicalFile();
                     if (!canonicalFolder.equals(photo.getParentFile()) || !photo.isFile()) {
-                        respond(out, 404, "Not Found", "{\\"error\\":\\"Фото не найдено\\"}");
+                        respond(out, 404, "Not Found", "{\"error\":\"Фото не найдено\"}");
                         return;
                     }
                     if (photo.delete()) deleted = 1;
