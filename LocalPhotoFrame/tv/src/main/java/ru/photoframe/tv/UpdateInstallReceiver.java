@@ -53,9 +53,9 @@ public final class UpdateInstallReceiver extends BroadcastReceiver {
     @SuppressWarnings("deprecation")
     private Intent getConfirmationIntent(Intent source) {
         if (Build.VERSION.SDK_INT >= 33) {
-            return source.getParcelableExtra(PackageInstaller.EXTRA_INTENT, Intent.class);
+            return source.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class);
         }
-        return source.getParcelableExtra(PackageInstaller.EXTRA_INTENT);
+        return source.getParcelableExtra(Intent.EXTRA_INTENT);
     }
 
     public static void showInstallPermissionNotification(Context context) {
