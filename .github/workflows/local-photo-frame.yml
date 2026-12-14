@@ -1,5 +1,9 @@
 name: Build Local PhotoFrame APKs
 
+concurrency:
+  group: local-photoframe-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches:

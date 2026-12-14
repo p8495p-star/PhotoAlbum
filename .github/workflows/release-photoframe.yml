@@ -1,0 +1,79 @@
+name: Publish PhotoFrame GitHub Release
+
+on:
+  push:
+    branches:
+      - feature/local-wifi-photo-frame
+    paths:
+      - 'LocalPhotoFrame/**'
+      - '.github/workflows/release-photoframe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: photoframe-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Restore stable Android debug signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: photoframe-debug-signing-key-v1
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Build phone and TV APKs
+        working-directory: LocalPhotoFrame
+        run: gradle assembleDebug --stacktrace
+
+      - name: Prepare release assets
+        id: meta
+        shell: bash
+        run: |
+          VERSION=$(grep -o "versionName '[^']*'" LocalPhotoFrame/phone/build.gradle | head -n1 | cut -d "'" -f2)
+          if [ -z "$VERSION" ]; then echo "Could not read app version" >&2; exit 1; fi
+          mkdir -p release-assets
+          cp LocalPhotoFrame/phone/build/outputs/apk/debug/phone-debug.apk release-assets/photoframe-phone.apk
+          cp LocalPhotoFrame/tv/build/outputs/apk/debug/tv-debug.apk release-assets/photoframe-tv.apk
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=photoframe-v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: PhotoFrame v${{ steps.meta.outputs.version }}
+          body: |
+            PhotoFrame Android release.
+
+            Assets:
+            - photoframe-phone.apk — Android phone sender and updater
+            - photoframe-tv.apk — Android TV receiver and slideshow
+
+            To publish a future update, increment versionCode and versionName in both
+            LocalPhotoFrame/phone/build.gradle and LocalPhotoFrame/tv/build.gradle.
+            Then push to this branch.
+          files: |
+            release-assets/photoframe-phone.apk
+            release-assets/photoframe-tv.apk
+          fail_on_unmatched_files: true
+          make_latest: false

@@ -2,10 +2,12 @@ package ru.photoframe.tv;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
@@ -22,6 +24,7 @@ import android.widget.TextView;
 import android.graphics.Color;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
+import android.provider.Settings;
 
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.Player;
@@ -29,6 +32,7 @@ import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.PlayerView;
+import androidx.core.content.FileProvider;
 
 import java.io.File;
 import java.io.BufferedReader;
@@ -61,6 +65,8 @@ public class MainActivity extends Activity {
     private String deviceId;
     private String pin;
     private boolean radioPlaying = false;
+    private File pendingUpdateFile;
+    private boolean waitingForInstallPermission = false;
 
     private static final class Station {
         final String name;
@@ -210,7 +216,9 @@ public class MainActivity extends Activity {
 
     private void startReceiver() {
         try {
-            server = new LocalHttpServer(this, deviceId, pin, () -> pinView.setVisibility(View.GONE));
+            server = new LocalHttpServer(this, deviceId, pin,
+                    () -> pinView.setVisibility(View.GONE),
+                    this::onRemoteUpdateReceived);
             server.start();
             nsd = (NsdManager) getSystemService(NSD_SERVICE);
             WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
@@ -236,6 +244,54 @@ public class MainActivity extends Activity {
             nsd.registerService(service, NsdManager.PROTOCOL_DNS_SD, registration);
         } catch (Exception e) {
             info.setText("Не удалось запустить Wi‑Fi-приёмник: " + e.getMessage());
+        }
+    }
+
+    private void onRemoteUpdateReceived(File apk) {
+        pendingUpdateFile = apk;
+        new AlertDialog.Builder(this)
+                .setTitle("Обновление Фотоальбома ТВ")
+                .setMessage("Новая версия загружена с GitHub. Для установки Android покажет системное подтверждение на телевизоре.")
+                .setNegativeButton("Позже", null)
+                .setPositiveButton("Установить", (dialog, which) -> launchTvInstaller())
+                .show();
+    }
+
+    private void launchTvInstaller() {
+        if (pendingUpdateFile == null || !pendingUpdateFile.exists()) return;
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            waitingForInstallPermission = true;
+            Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(settings);
+            return;
+        }
+        try {
+            Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", pendingUpdateFile);
+            Intent install = new Intent(Intent.ACTION_VIEW);
+            install.setDataAndType(uri, "application/vnd.android.package-archive");
+            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(install);
+            pendingUpdateFile = null;
+        } catch (Exception e) {
+            info.setText("Не удалось открыть установщик ТВ: " + e.getMessage());
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (waitingForInstallPermission) {
+            waitingForInstallPermission = false;
+            if (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls()) {
+                new AlertDialog.Builder(this)
+                        .setTitle("Установка обновления")
+                        .setMessage("Разрешение получено. Установить новую версию Фотоальбома ТВ?")
+                        .setNegativeButton("Позже", null)
+                        .setPositiveButton("Установить", (dialog, which) -> launchTvInstaller())
+                        .show();
+            } else {
+                info.setText("Разрешение на установку не выдано. APK сохранён в памяти ТВ.");
+            }
         }
     }
 

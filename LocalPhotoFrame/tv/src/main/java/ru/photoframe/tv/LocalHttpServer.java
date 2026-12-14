@@ -32,14 +32,20 @@ final class LocalHttpServer {
     private Thread acceptThread;
     private int pinFailures = 0;
     private long pinLockUntil = 0L;
-    private final Runnable onPaired;
+    interface UpdateListener {
+        void onUpdateReady(File apk);
+    }
 
-    LocalHttpServer(Context context, String deviceId, String pin, Runnable onPaired) {
+    private final Runnable onPaired;
+    private final UpdateListener onUpdateReady;
+
+    LocalHttpServer(Context context, String deviceId, String pin, Runnable onPaired, UpdateListener onUpdateReady) {
         this.context = context.getApplicationContext();
         this.prefs = this.context.getSharedPreferences("photo_frame_pairing", Context.MODE_PRIVATE);
         this.deviceId = deviceId;
         this.pin = pin;
         this.onPaired = onPaired;
+        this.onUpdateReady = onUpdateReady;
     }
 
     void start() throws Exception {
@@ -88,6 +94,13 @@ final class LocalHttpServer {
                 info.put("deviceId", deviceId);
                 info.put("deviceName", android.os.Build.MODEL == null ? "Android TV" : android.os.Build.MODEL);
                 info.put("pinRequired", prefs.getAll().isEmpty());
+                try {
+                    android.content.pm.PackageInfo app = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+                    info.put("versionName", app.versionName == null ? "0" : app.versionName);
+                    info.put("versionCode", android.os.Build.VERSION.SDK_INT >= 28 ? app.getLongVersionCode() : app.versionCode);
+                } catch (Exception ignored) {
+                    info.put("versionName", "0");
+                }
                 respond(out, 200, "OK", info.toString());
                 return;
             }
@@ -120,6 +133,59 @@ final class LocalHttpServer {
             }
             if (route.startsWith("/api/") && !authorized(headers.get("x-frame-token"))) {
                 respond(out, 401, "Unauthorized", "{\"error\":\"Сначала сопрягите телефон с ТВ\"}");
+                return;
+            }
+            if ("POST".equals(method) && "/api/update".equals(route)) {
+                long length = parseLong(headers.get("content-length"), -1);
+                if (length < 4096 || length > 180L * 1024 * 1024) {
+                    respond(out, 413, "Payload Too Large", "{\\"error\\":\\"Некорректный размер APK\\"}");
+                    return;
+                }
+                File destination = new File(context.getCacheDir(), "photoframe-tv-update.apk");
+                File temporary = new File(context.getCacheDir(), "photoframe-tv-update.tmp");
+                try (FileOutputStream file = new FileOutputStream(temporary)) {
+                    byte[] buffer = new byte[64 * 1024];
+                    long remaining = length;
+                    while (remaining > 0) {
+                        int n = in.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                        if (n < 0) throw new java.io.EOFException("Передача APK оборвалась");
+                        file.write(buffer, 0, n);
+                        remaining -= n;
+                    }
+                    file.getFD().sync();
+                } catch (Exception e) {
+                    temporary.delete();
+                    throw e;
+                }
+                android.content.pm.PackageInfo archive = context.getPackageManager()
+                        .getPackageArchiveInfo(temporary.getAbsolutePath(), 0);
+                if (archive == null || !context.getPackageName().equals(archive.packageName)) {
+                    temporary.delete();
+                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Это не APK Фотоальбома ТВ\\"}");
+                    return;
+                }
+                android.content.pm.PackageInfo installed = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+                long newCode = android.os.Build.VERSION.SDK_INT >= 28 ? archive.getLongVersionCode() : archive.versionCode;
+                long oldCode = android.os.Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;
+                if (newCode <= oldCode) {
+                    temporary.delete();
+                    respond(out, 409, "Conflict", "{\\"error\\":\\"На ТВ уже установлена эта или более новая версия\\"}");
+                    return;
+                }
+                if (destination.exists()) destination.delete();
+                if (!temporary.renameTo(destination)) {
+                    temporary.delete();
+                    respond(out, 500, "Internal Server Error", "{\\"error\\":\\"Не удалось сохранить APK\\"}");
+                    return;
+                }
+                JSONObject result = new JSONObject();
+                result.put("ok", true);
+                result.put("versionName", archive.versionName);
+                result.put("versionCode", newCode);
+                respond(out, 202, "Accepted", result.toString());
+                if (onUpdateReady != null) {
+                    new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> onUpdateReady.onUpdateReady(destination));
+                }
                 return;
             }
             if ("POST".equals(method) && "/api/upload".equals(route)) {

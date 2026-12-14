@@ -3,6 +3,7 @@ package ru.photoframe.phone;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.database.Cursor;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
@@ -11,6 +12,7 @@ import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.os.Build;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
@@ -19,7 +21,10 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
+
+import androidx.core.content.FileProvider;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -37,6 +42,7 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     private static final String SERVICE_TYPE = "_photoframe._tcp.";
     private static final int PICK_FILES = 4102;
+    private static final String RELEASES_API = "https://api.github.com/repos/p8495p-star/PhotoAlbum/releases?per_page=50";
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final List<TvDevice> devices = new ArrayList<>();
@@ -49,6 +55,8 @@ public class MainActivity extends Activity {
     private TextView status;
     private TextView selectedLabel;
     private Button sendButton;
+    private File pendingPhoneUpdate;
+    private boolean waitingForInstallPermission = false;
     private boolean discovering = false;
 
     private static final class TvDevice {
@@ -123,6 +131,10 @@ public class MainActivity extends Activity {
         sendButton.setOnClickListener(v -> pickFiles());
         root.addView(sendButton);
 
+        Button settings = button("⚙ Настройки");
+        settings.setOnClickListener(v -> showSettingsDialog());
+        root.addView(settings);
+
         TextView note = new TextView(this);
         note.setText("При первом подключении введи код, который показан на экране ТВ. После сопряжения телефон запомнит телевизор. Передача идёт напрямую по локальной сети.");
         note.setTextSize(13);
@@ -137,6 +149,215 @@ public class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(text);
         return b;
+    }
+
+    private void showSettingsDialog() {
+        String tv = selected == null ? "Телевизор не подключён" : "Телевизор: " + selected.name;
+        String version = "неизвестно";
+        try {
+            PackageInfo p = getPackageManager().getPackageInfo(getPackageName(), 0);
+            version = p.versionName;
+        } catch (Exception ignored) { }
+        new AlertDialog.Builder(this)
+                .setTitle("Настройки")
+                .setMessage("Версия телефона: " + version + "\n" + tv
+                        + "\n\nКнопка проверит GitHub и обновит оба устройства в домашней сети.")
+                .setNegativeButton("Закрыть", null)
+                .setPositiveButton("Обновить всё", (dialog, which) -> performUpdate())
+                .show();
+    }
+
+    private void performUpdate() {
+        final TvDevice target = selected;
+        final String token = selectedToken;
+        if (target == null || token == null || token.isEmpty()) {
+            status.setText("Сначала выбери телевизор и подключись к нему.");
+            Toast.makeText(this, "Подключи телевизор перед обновлением.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        status.setText("Проверяем новую версию на GitHub…");
+        io.execute(() -> {
+            try {
+                JSONObject release = findLatestPhotoFrameRelease();
+                String tag = release.optString("tag_name");
+                if (!tag.startsWith("photoframe-v")) throw new IllegalStateException("Неверная версия релиза");
+                String remoteVersion = tag.substring("photoframe-v".length());
+
+                String phoneVersion = "0";
+                try {
+                    PackageInfo p = getPackageManager().getPackageInfo(getPackageName(), 0);
+                    phoneVersion = p.versionName == null ? "0" : p.versionName;
+                } catch (Exception ignored) { }
+
+                JSONObject tvInfo = requestJson(target.base() + "/api/info", null, null);
+                String tvVersion = tvInfo.optString("versionName", "0");
+                final String installedPhoneVersion = phoneVersion;
+                final String installedTvVersion = tvVersion;
+
+                File tvApk = null;
+                if (compareVersions(remoteVersion, tvVersion) > 0) {
+                    String asset = releaseAsset(release, "photoframe-tv.apk");
+                    tvApk = new File(getCacheDir(), "photoframe-tv-update.apk");
+                    downloadToFile(asset, tvApk);
+                    uploadTvUpdate(target, token, tvApk);
+                } else if (compareVersions(remoteVersion, tvVersion) < 0) {
+                    throw new IllegalStateException("На GitHub версия ТВ старее установленной. Обновление отменено.");
+                }
+
+                File phoneApk = null;
+                if (compareVersions(remoteVersion, installedPhoneVersion) > 0) {
+                    String asset = releaseAsset(release, "photoframe-phone.apk");
+                    phoneApk = new File(getCacheDir(), "photoframe-phone-update.apk");
+                    downloadToFile(asset, phoneApk);
+                } else if (compareVersions(remoteVersion, installedPhoneVersion) < 0) {
+                    throw new IllegalStateException("На GitHub версия телефона старее установленной. Обновление отменено.");
+                }
+
+                final File finalPhoneApk = phoneApk;
+                final String report = "GitHub: " + remoteVersion
+                        + "\nТелефон: " + installedPhoneVersion
+                        + "\nТелевизор: " + installedTvVersion
+                        + (tvApk != null ? "\nAPK телевизора передан. Подтверди установку на ТВ." : "\nТелевизор уже обновлён.")
+                        + (phoneApk != null ? "\nСейчас откроется установка на телефоне." : "\nТелефон уже обновлён.");
+                runOnUiThread(() -> {
+                    status.setText(report);
+                    if (finalPhoneApk != null) installPhoneUpdate(finalPhoneApk);
+                    else Toast.makeText(this, "На телефоне установлена последняя версия.", Toast.LENGTH_LONG).show();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> status.setText("Не удалось обновить: " + e.getMessage()));
+            }
+        });
+    }
+
+    private JSONObject findLatestPhotoFrameRelease() throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(RELEASES_API).openConnection();
+        try {
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(20000);
+            conn.setRequestProperty("Accept", "application/vnd.github+json");
+            conn.setRequestProperty("X-GitHub-Api-Version", "2022-11-28");
+            conn.setRequestProperty("User-Agent", "PhotoFrame-Android-Updater");
+            int code = conn.getResponseCode();
+            InputStream in = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
+            String body = new String(readAll(in), StandardCharsets.UTF_8);
+            if (code < 200 || code >= 300) throw new IllegalStateException("GitHub API HTTP " + code);
+            JSONArray releases = new JSONArray(body);
+            for (int i = 0; i < releases.length(); i++) {
+                JSONObject release = releases.getJSONObject(i);
+                String tag = release.optString("tag_name");
+                if (tag.startsWith("photoframe-v") && !release.optBoolean("draft", false)
+                        && !release.optBoolean("prerelease", false)) return release;
+            }
+            throw new IllegalStateException("Не найден опубликованный релиз PhotoFrame");
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private String releaseAsset(JSONObject release, String name) throws Exception {
+        JSONArray assets = release.optJSONArray("assets");
+        if (assets != null) {
+            for (int i = 0; i < assets.length(); i++) {
+                JSONObject asset = assets.getJSONObject(i);
+                if (name.equals(asset.optString("name"))) return asset.getString("browser_download_url");
+            }
+        }
+        throw new IllegalStateException("В релизе отсутствует файл " + name);
+    }
+
+    private int compareVersions(String a, String b) {
+        String[] x = a.split("[^0-9]+");
+        String[] y = b.split("[^0-9]+");
+        int length = Math.max(x.length, y.length);
+        for (int i = 0; i < length; i++) {
+            int xi = i < x.length && !x[i].isEmpty() ? Integer.parseInt(x[i]) : 0;
+            int yi = i < y.length && !y[i].isEmpty() ? Integer.parseInt(y[i]) : 0;
+            if (xi != yi) return Integer.compare(xi, yi);
+        }
+        return 0;
+    }
+
+    private void downloadToFile(String url, File destination) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            conn.setConnectTimeout(20000);
+            conn.setReadTimeout(120000);
+            conn.setRequestProperty("User-Agent", "PhotoFrame-Android-Updater");
+            conn.setRequestProperty("Accept", "application/octet-stream");
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) throw new IllegalStateException("Скачивание APK: HTTP " + code);
+            File parent = destination.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) throw new IllegalStateException("Нет папки для обновления");
+            try (InputStream in = conn.getInputStream(); FileOutputStream out = new FileOutputStream(destination)) {
+                byte[] buffer = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                out.getFD().sync();
+            }
+            if (destination.length() < 4096) throw new IllegalStateException("Скачанный APK слишком маленький");
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private void uploadTvUpdate(TvDevice target, String token, File apk) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(target.base() + "/api/update").openConnection();
+        try {
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(180000);
+            conn.setRequestProperty("X-Frame-Token", token);
+            conn.setRequestProperty("Content-Type", "application/vnd.android.package-archive");
+            conn.setFixedLengthStreamingMode(apk.length());
+            try (InputStream in = new java.io.FileInputStream(apk); OutputStream out = conn.getOutputStream()) {
+                byte[] buffer = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+            }
+            int code = conn.getResponseCode();
+            InputStream response = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
+            String body = new String(readAll(response), StandardCharsets.UTF_8);
+            if (code < 200 || code >= 300) throw new IllegalStateException("Передача обновления на ТВ: " + body);
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private void installPhoneUpdate(File apk) {
+        pendingPhoneUpdate = apk;
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            waitingForInstallPermission = true;
+            status.setText("Разреши установку приложений из этого источника и вернись сюда.");
+            Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(settings);
+            return;
+        }
+        try {
+            Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apk);
+            Intent install = new Intent(Intent.ACTION_VIEW);
+            install.setDataAndType(uri, "application/vnd.android.package-archive");
+            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(install);
+            pendingPhoneUpdate = null;
+            status.setText("Подтверди обновление Фотоальбома в системном окне Android.");
+        } catch (Exception e) {
+            status.setText("Не удалось открыть установщик телефона: " + e.getMessage());
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (waitingForInstallPermission) {
+            waitingForInstallPermission = false;
+            if (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls()) {
+                if (pendingPhoneUpdate != null) installPhoneUpdate(pendingPhoneUpdate);
+            } else {
+                status.setText("Разрешение не выдано. Обновление не установлено.");
+            }
+        }
     }
 
     private int dp(int value) {
