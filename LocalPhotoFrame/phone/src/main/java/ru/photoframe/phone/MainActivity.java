@@ -562,7 +562,6 @@ public class MainActivity extends Activity {
 
     private void loadPhotoThumbnails(TvDevice target, String token, List<PhotoItem> photos) {
         for (int i = 0; i < photos.size(); i++) {
-            final int index = i;
             PhotoItem item = photos.get(i);
             try {
                 byte[] bytes = requestBytes(target.base() + "/api/thumbnail?name=" + enc(item.name), token);
@@ -645,7 +644,10 @@ public class MainActivity extends Activity {
         page.addView(deleteSelectedButton, new LinearLayout.LayoutParams(-1, dp(54)));
 
         selectAllAction.setOnClickListener(v -> {
-            boolean selectAll = photos.stream().anyMatch(item -> !item.selected);
+            boolean selectAll = false;
+            for (PhotoItem item : photos) {
+                if (!item.selected) { selectAll = true; break; }
+            }
             for (PhotoItem item : photos) item.selected = selectAll;
             photoGridAdapter.notifyDataSetChanged();
             updatePhotoSelectionControls(photos);
@@ -706,6 +708,7 @@ public class MainActivity extends Activity {
         @Override public View getView(int position, View convertView, ViewGroup parent) {
             PhotoItem item = items.get(position);
             FrameLayout cell = new FrameLayout(MainActivity.this);
+            cell.setLayoutParams(new android.widget.AbsListView.LayoutParams(-1, dp(112)));
             cell.setBackgroundColor(0xFF1D2A3D);
             cell.setClipToOutline(true);
             GradientDrawable rounded = new GradientDrawable();
