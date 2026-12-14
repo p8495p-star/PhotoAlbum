@@ -207,9 +207,15 @@ public class MainActivity extends Activity {
 
     private void setNowPlaying(String message) {
         if (nowPlaying == null) return;
+        handler.removeCallbacks(hideNowPlayingRunnable);
         nowPlaying.setText(message);
         nowPlaying.setVisibility(View.VISIBLE);
+        handler.postDelayed(hideNowPlayingRunnable, 5000L);
     }
+
+    private final Runnable hideNowPlayingRunnable = () -> {
+        if (nowPlaying != null) nowPlaying.setVisibility(View.GONE);
+    };
 
     private void showInfo(String message) {
         if (info == null) return;
@@ -304,7 +310,7 @@ public class MainActivity extends Activity {
     private void startReceiver() {
         try {
             server = new LocalHttpServer(this, deviceId, pin,
-                    () -> runOnUiThread(() -> info.setText("Телефон успешно подключён.")),
+                    () -> runOnUiThread(() -> showInfo("Телефон успешно подключён.")),
                     this::onPhonePairRequest,
                     this::onRemoteUpdateReceived);
             server.start();
@@ -321,17 +327,17 @@ public class MainActivity extends Activity {
             service.setPort(LocalHttpServer.PORT);
             registration = new NsdManager.RegistrationListener() {
                 @Override public void onRegistrationFailed(NsdServiceInfo s, int error) {
-                    runOnUiThread(() -> info.setText("Приёмник запущен, ошибка объявления ТВ в сети: " + error));
+                    runOnUiThread(() -> showInfo("Приёмник запущен, ошибка объявления ТВ в сети: " + error));
                 }
                 @Override public void onServiceRegistered(NsdServiceInfo s) {
-                    runOnUiThread(() -> info.setText("ТВ найден в домашней сети. Открой приложение на телефоне и выбери его."));
+                    runOnUiThread(() -> showInfo("ТВ найден в домашней сети. Открой приложение на телефоне и выбери его."));
                 }
                 @Override public void onServiceUnregistered(NsdServiceInfo s) { }
                 @Override public void onUnregistrationFailed(NsdServiceInfo s, int error) { }
             };
             nsd.registerService(service, NsdManager.PROTOCOL_DNS_SD, registration);
         } catch (Exception e) {
-            info.setText("Не удалось запустить Wi‑Fi-приёмник: " + e.getMessage());
+            showInfo("Не удалось запустить Wi‑Fi-приёмник: " + e.getMessage());
         }
     }
 
@@ -347,9 +353,9 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Отклонить", (dialog, which) -> server.resolvePairRequest(requestId, false))
                 .setPositiveButton("Разрешить", (dialog, which) -> {
                     if (server.resolvePairRequest(requestId, true)) {
-                        info.setText("Телефон подключён: " + displayName);
+                        showInfo("Телефон подключён: " + displayName);
                     } else {
-                        info.setText("Запрос подключения уже истёк. Попробуй ещё раз.");
+                        showInfo("Запрос подключения уже истёк. Попробуй ещё раз.");
                     }
                 })
                 .setOnCancelListener(dialog -> server.resolvePairRequest(requestId, false))
@@ -387,7 +393,7 @@ public class MainActivity extends Activity {
             }
             pendingUpdateFile = null;
         } catch (Exception e) {
-            info.setText("Не удалось открыть установщик ТВ: " + e.getMessage());
+            showInfo("Не удалось открыть установщик ТВ: " + e.getMessage());
         }
     }
 
@@ -413,7 +419,7 @@ public class MainActivity extends Activity {
                     getSharedPreferences("photoframe_updates", MODE_PRIVATE).edit()
                             .putBoolean("pending_install_permission", true).apply();
                 }
-                info.setText("Разрешение на установку не выдано. APK сохранён в памяти ТВ.");
+                showInfo("Разрешение на установку не выдано. APK сохранён в памяти ТВ.");
             }
         }
         if (!returnedFromInstallSettings) handler.post(this::showPendingBackgroundUpdateConfirmation);
@@ -459,7 +465,7 @@ public class MainActivity extends Activity {
                         try {
                             startActivity(confirmation);
                         } catch (Exception e) {
-                            info.setText("Не удалось открыть подтверждение установки: " + e.getMessage());
+                            showInfo("Не удалось открыть подтверждение установки: " + e.getMessage());
                         }
                     })
                     .show();
@@ -484,7 +490,7 @@ public class MainActivity extends Activity {
         }
         slideshow.sort(Comparator.comparingLong(File::lastModified));
         if (slideshow.isEmpty()) {
-            nowPlaying.setText("Пока нет фото и видео. Отправь их с телефона.");
+            setNowPlaying("Пока нет фото и видео. Отправь их с телефона.");
             return;
         }
         slideshowRunning = true;
@@ -514,7 +520,7 @@ public class MainActivity extends Activity {
             videoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)));
             videoPlayer.prepare();
             videoPlayer.play();
-            nowPlaying.setText("Видео: " + file.getName() + "  •  фоновая музыка продолжает играть");
+            setNowPlaying("Видео: " + file.getName() + "  •  фоновая музыка продолжает играть");
         } else {
             videoPlayer.stop();
             videoView.setVisibility(View.GONE);
@@ -523,7 +529,7 @@ public class MainActivity extends Activity {
             opts.inSampleSize = 1;
             image.setImageBitmap(loadScaledBitmap(file));
             applyRandomTransition();
-            nowPlaying.setText("Фото " + (slideshowIndex + 1) + " из " + slideshow.size() + ": " + file.getName());
+            setNowPlaying("Фото " + (slideshowIndex + 1) + " из " + slideshow.size() + ": " + file.getName());
             handler.postDelayed(nextRunnable, slideshowIntervalSeconds * 1000L);
         }
     }
@@ -564,7 +570,7 @@ public class MainActivity extends Activity {
         if (videoPlayer != null) videoPlayer.stop();
         if (videoView != null) videoView.setVisibility(View.GONE);
         if (image != null) image.setVisibility(View.VISIBLE);
-        if (nowPlaying != null) nowPlaying.setText("Слайдшоу остановлено.");
+        if (nowPlaying != null) setNowPlaying("Слайдшоу остановлено.");
     }
 
     private void showStations() {
@@ -672,7 +678,7 @@ public class MainActivity extends Activity {
                 .setPositiveButton("Слушать", (d, w) -> {
                     String stream = url.getText().toString().trim();
                     if (stream.startsWith("http://") || stream.startsWith("https://")) playMusic(stream, "Пользовательский поток");
-                    else nowPlaying.setText("Нужен прямой адрес потока http или https.");
+                    else setNowPlaying("Нужен прямой адрес потока http или https.");
                 }).create();
         dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
         dialog.show();
@@ -684,7 +690,7 @@ public class MainActivity extends Activity {
         List<File> tracks = new ArrayList<>();
         if (files != null) for (File f : files) if (f.isFile()) tracks.add(f);
         if (tracks.isEmpty()) {
-            nowPlaying.setText("Музыка не загружена. Отправь MP3/M4A/FLAC с телефона.");
+            setNowPlaying("Музыка не загружена. Отправь MP3/M4A/FLAC с телефона.");
             return;
         }
         tracks.sort(Comparator.comparing(File::getName, String.CASE_INSENSITIVE_ORDER));
@@ -705,9 +711,9 @@ public class MainActivity extends Activity {
             musicPlayer.setRepeatMode(Player.REPEAT_MODE_ALL);
             musicPlayer.prepare();
             musicPlayer.play();
-            nowPlaying.setText("♫ Моя музыка: " + tracks.size() + " трек(ов) в очереди. Повтор плейлиста включён.");
+            setNowPlaying("♫ Моя музыка: " + tracks.size() + " трек(ов) в очереди. Повтор плейлиста включён.");
         } catch (Exception e) {
-            nowPlaying.setText("Не удалось запустить музыку: " + e.getMessage());
+            setNowPlaying("Не удалось запустить музыку: " + e.getMessage());
         }
     }
 
@@ -728,7 +734,7 @@ public class MainActivity extends Activity {
 
     private void changeStation(int delta) {
         List<Station> all = getStationCatalog();
-        if (all.isEmpty()) { nowPlaying.setText("Сначала добавь радиостанции или M3U-плейлист."); return; }
+        if (all.isEmpty()) { setNowPlaying("Сначала добавь радиостанции или M3U-плейлист."); return; }
         currentStationIndex = Math.floorMod(currentStationIndex + delta, all.size());
         getPreferences(MODE_PRIVATE).edit().putInt("station_index", currentStationIndex).apply();
         Station station = all.get(currentStationIndex);
@@ -743,7 +749,7 @@ public class MainActivity extends Activity {
                     slideshowIntervalSeconds = which == 0 ? 1 : which == 1 ? 3 : 5;
                     getPreferences(MODE_PRIVATE).edit().putInt("slideshow_interval", slideshowIntervalSeconds).apply();
                     choiceDialog.dismiss();
-                    nowPlaying.setText("Интервал смены фотографий: " + slideshowIntervalSeconds + " сек.");
+                    setNowPlaying("Интервал смены фотографий: " + slideshowIntervalSeconds + " сек.");
                 }).setNegativeButton("Закрыть", null).create();
         dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
         dialog.show();
@@ -772,9 +778,9 @@ public class MainActivity extends Activity {
             musicPlayer.prepare();
             musicPlayer.play();
             radioPlaying = true;
-            nowPlaying.setText("♫ Играет: " + title + "  •  звук остаётся фоном при смене фото");
+            setNowPlaying("♫ Играет: " + title + "  •  звук остаётся фоном при смене фото");
         } catch (Exception e) {
-            nowPlaying.setText("Не удалось запустить поток: " + e.getMessage());
+            setNowPlaying("Не удалось запустить поток: " + e.getMessage());
         }
     }
 
