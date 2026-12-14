@@ -164,7 +164,7 @@ public class MainActivity extends Activity {
         row.addView(start, compactMenuButtonLayout());
 
         Button stop = button("■ Стоп");
-        stop.setOnClickListener(v -> stopSlideshow());
+        stop.setOnClickListener(v -> stopAllPlayback());
         row.addView(stop, compactMenuButtonLayout());
 
         Button music = button("♫ Моя музыка");
@@ -533,6 +533,18 @@ public class MainActivity extends Activity {
         android.util.Log.i("PhotoFrameTV", "Слайдшоу остановлено.");
     }
 
+    /** Stops slideshow and all background audio (local music or internet radio). */
+    private void stopAllPlayback() {
+        stopSlideshow();
+        if (musicPlayer != null) {
+            musicPlayer.pause();
+            musicPlayer.stop();
+            musicPlayer.clearMediaItems();
+        }
+        radioPlaying = false;
+        android.util.Log.i("PhotoFrameTV", "Фоновая музыка и интернет-радио остановлены.");
+    }
+
     private void showStations() {
         List<Station> all = getStationCatalog();
         if (all.isEmpty()) { addCustomStation(); return; }
@@ -744,34 +756,83 @@ public class MainActivity extends Activity {
     }
 
     private void showSettings() {
-        String[] choices = {"3 секунды", "5 секунд", "10 секунд", "15 секунд"};
-        int checked = slideshowIntervalSeconds == 5 ? 1
-                : slideshowIntervalSeconds == 10 ? 2
-                : slideshowIntervalSeconds == 15 ? 3 : 0;
         String version = "неизвестно";
         try {
             android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
             version = info.versionName == null ? "неизвестно" : info.versionName;
         } catch (Exception ignored) { }
 
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(10), dp(20), dp(8));
+
+        TextView intervalTitle = new TextView(this);
+        intervalTitle.setText("Интервал слайд-шоу");
+        intervalTitle.setTextColor(Color.WHITE);
+        intervalTitle.setTextSize(18);
+        intervalTitle.setTypeface(null, 1);
+        content.addView(intervalTitle, new LinearLayout.LayoutParams(-1, dp(38)));
+
+        TextView selectedInterval = new TextView(this);
+        selectedInterval.setTextColor(0xFFB7C4D5);
+        selectedInterval.setTextSize(15);
+        selectedInterval.setPadding(0, 0, 0, dp(8));
+        content.addView(selectedInterval, new LinearLayout.LayoutParams(-1, dp(32)));
+
+        LinearLayout options = new LinearLayout(this);
+        options.setOrientation(LinearLayout.HORIZONTAL);
+        options.setGravity(Gravity.CENTER);
+        Button[] optionButtons = new Button[4];
+        int[] intervals = {3, 5, 10, 15};
+        Runnable refreshIntervals = () -> {
+            selectedInterval.setText("Выбрано: " + slideshowIntervalSeconds + " сек.");
+            for (int i = 0; i < intervals.length; i++) {
+                optionButtons[i].setText((slideshowIntervalSeconds == intervals[i] ? "✓ " : "")
+                        + intervals[i] + " сек.");
+            }
+        };
+        for (int i = 0; i < intervals.length; i++) {
+            final int seconds = intervals[i];
+            Button option = button("");
+            optionButtons[i] = option;
+            LinearLayout.LayoutParams optionParams =
+                    new LinearLayout.LayoutParams(0, dp(54), 1f);
+            optionParams.setMargins(dp(4), 0, dp(4), 0);
+            options.addView(option, optionParams);
+            option.setOnClickListener(v -> {
+                slideshowIntervalSeconds = seconds;
+                getPreferences(MODE_PRIVATE).edit()
+                        .putInt("slideshow_interval", slideshowIntervalSeconds).apply();
+                refreshIntervals.run();
+                android.util.Log.i("PhotoFrameTV",
+                        "Интервал слайд-шоу установлен: " + slideshowIntervalSeconds + " сек.");
+            });
+        }
+        content.addView(options);
+        refreshIntervals.run();
+
+        TextView versionText = new TextView(this);
+        versionText.setText("Версия: " + version
+                + "\nАвтоматическая проверка GitHub выполняется в фоне. "
+                + "Можно также проверить обновление вручную.");
+        versionText.setTextColor(0xFFB7C4D5);
+        versionText.setTextSize(13);
+        versionText.setPadding(0, dp(14), 0, 0);
+        content.addView(versionText, new LinearLayout.LayoutParams(-1, -2));
+
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Настройки ТВ")
-                .setMessage("Версия: " + version
-                        + "\\nАвтоматическая проверка GitHub выполняется в фоне. "
-                        + "Можно также проверить обновление вручную.")
-                .setSingleChoiceItems(choices, checked, (choiceDialog, which) -> {
-                    int[] intervals = {3, 5, 10, 15};
-                    slideshowIntervalSeconds = intervals[which];
-                    getPreferences(MODE_PRIVATE).edit()
-                            .putInt("slideshow_interval", slideshowIntervalSeconds).apply();
-                    android.util.Log.i("PhotoFrameTV",
-                            "Интервал смены фотографий: " + slideshowIntervalSeconds + " сек.");
-                    choiceDialog.dismiss();
-                })
+                .setView(content)
                 .setPositiveButton("Проверить обновления", (d, which) -> checkForUpdatesManually())
                 .setNegativeButton("Закрыть", null)
                 .create();
         dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
+        dialog.setOnShowListener(d -> {
+            int selected = slideshowIntervalSeconds == 5 ? 1
+                    : slideshowIntervalSeconds == 10 ? 2
+                    : slideshowIntervalSeconds == 15 ? 3 : 0;
+            optionButtons[selected].requestFocus();
+        });
         dialog.show();
     }
 
