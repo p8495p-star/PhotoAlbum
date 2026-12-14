@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.media.MediaMetadataRetriever;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -321,35 +322,57 @@ final class LocalHttpServer {
                 return;
             }
             if ("GET".equals(method) && "/api/thumbnail".equals(route)) {
+                String kind = query.get("kind");
                 String requestedName = query.get("name");
-                if (requestedName == null || requestedName.isEmpty() || !safeName(requestedName).equals(requestedName)) {
-                    respond(out, 400, "Bad Request", "{\"error\":\"Некорректное имя фотографии\"}");
+                if (!"photo".equals(kind) && !"video".equals(kind)) {
+                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Не указан тип медиафайла\\"}");
                     return;
                 }
-                File folder = new File(new File(context.getFilesDir(), "media"), "photo");
+                if (requestedName == null || requestedName.isEmpty()
+                        || !safeName(requestedName).equals(requestedName)) {
+                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Некорректное имя файла\\"}");
+                    return;
+                }
+                File folder = new File(new File(context.getFilesDir(), "media"), kind);
                 File canonicalFolder = folder.getCanonicalFile();
-                File photo = new File(folder, requestedName).getCanonicalFile();
-                if (!canonicalFolder.equals(photo.getParentFile()) || !photo.isFile()) {
-                    respond(out, 404, "Not Found", "{\"error\":\"Фото не найдено\"}");
+                File mediaFile = new File(folder, requestedName).getCanonicalFile();
+                if (!canonicalFolder.equals(mediaFile.getParentFile()) || !mediaFile.isFile()) {
+                    respond(out, 404, "Not Found", "{\\"error\\":\\"Файл не найден\\"}");
                     return;
                 }
-                BitmapFactory.Options bounds = new BitmapFactory.Options();
-                bounds.inJustDecodeBounds = true;
-                BitmapFactory.decodeFile(photo.getAbsolutePath(), bounds);
-                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                    respond(out, 415, "Unsupported Media Type", "{\"error\":\"Не удалось прочитать изображение\"}");
-                    return;
+
+                Bitmap decoded = null;
+                if ("video".equals(kind)) {
+                    MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+                    try {
+                        retriever.setDataSource(mediaFile.getAbsolutePath());
+                        decoded = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                        if (decoded == null) {
+                            decoded = retriever.getFrameAtTime(1000000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                        }
+                    } finally {
+                        try { retriever.release(); } catch (Exception ignored) { }
+                    }
+                } else {
+                    BitmapFactory.Options bounds = new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    BitmapFactory.decodeFile(mediaFile.getAbsolutePath(), bounds);
+                    if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                        int sample = 1;
+                        while (bounds.outWidth / (sample * 2) >= 480
+                                && bounds.outHeight / (sample * 2) >= 320) sample *= 2;
+                        BitmapFactory.Options options = new BitmapFactory.Options();
+                        options.inSampleSize = sample;
+                        options.inPreferredConfig = Bitmap.Config.RGB_565;
+                        decoded = BitmapFactory.decodeFile(mediaFile.getAbsolutePath(), options);
+                    }
                 }
-                int sample = 1;
-                while (bounds.outWidth / (sample * 2) >= 480 && bounds.outHeight / (sample * 2) >= 320) sample *= 2;
-                BitmapFactory.Options options = new BitmapFactory.Options();
-                options.inSampleSize = sample;
-                options.inPreferredConfig = Bitmap.Config.RGB_565;
-                Bitmap decoded = BitmapFactory.decodeFile(photo.getAbsolutePath(), options);
                 if (decoded == null) {
-                    respond(out, 415, "Unsupported Media Type", "{\"error\":\"Не удалось декодировать изображение\"}");
+                    respond(out, 415, "Unsupported Media Type",
+                            "{\\"error\\":\\"Не удалось создать миниатюру медиафайла\\"}");
                     return;
                 }
+
                 float scale = Math.max(360f / decoded.getWidth(), 240f / decoded.getHeight());
                 int scaledWidth = Math.max(360, Math.round(decoded.getWidth() * scale));
                 int scaledHeight = Math.max(240, Math.round(decoded.getHeight() * scale));
@@ -367,39 +390,40 @@ final class LocalHttpServer {
             }
             if ("DELETE".equals(method) && "/api/files".equals(route)) {
                 String kind = query.get("kind");
-                if (!"photo".equals(kind)) {
-                    respond(out, 400, "Bad Request", "{\"error\":\"Удалять разрешено только фотографии\"}");
+                if (!"photo".equals(kind) && !"video".equals(kind)) {
+                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Можно удалять только фото или видео\\"}");
                     return;
                 }
-                File folder = new File(new File(context.getFilesDir(), "media"), "photo");
+                File folder = new File(new File(context.getFilesDir(), "media"), kind);
                 if (!folder.exists() && !folder.mkdirs()) {
-                    respond(out, 200, "OK", "{\"ok\":true,\"deleted\":0}");
+                    respond(out, 200, "OK", "{\\"ok\\":true,\\"deleted\\":0}");
                     return;
                 }
                 File canonicalFolder = folder.getCanonicalFile();
                 int deleted = 0;
                 String requestedName = query.get("name");
                 if (requestedName == null || requestedName.trim().isEmpty()) {
-                    File[] photos = folder.listFiles();
-                    if (photos != null) {
-                        for (File photo : photos) {
-                            if (!photo.isFile()) continue;
-                            File canonicalPhoto = photo.getCanonicalFile();
-                            if (canonicalFolder.equals(canonicalPhoto.getParentFile()) && canonicalPhoto.delete()) deleted++;
+                    File[] mediaFiles = folder.listFiles();
+                    if (mediaFiles != null) {
+                        for (File mediaFile : mediaFiles) {
+                            if (!mediaFile.isFile()) continue;
+                            File canonicalFile = mediaFile.getCanonicalFile();
+                            if (canonicalFolder.equals(canonicalFile.getParentFile())
+                                    && canonicalFile.delete()) deleted++;
                         }
                     }
                 } else {
                     String safe = safeName(requestedName);
                     if (!safe.equals(requestedName)) {
-                        respond(out, 400, "Bad Request", "{\"error\":\"Некорректное имя файла\"}");
+                        respond(out, 400, "Bad Request", "{\\"error\\":\\"Некорректное имя файла\\"}");
                         return;
                     }
-                    File photo = new File(folder, safe).getCanonicalFile();
-                    if (!canonicalFolder.equals(photo.getParentFile()) || !photo.isFile()) {
-                        respond(out, 404, "Not Found", "{\"error\":\"Фото не найдено\"}");
+                    File mediaFile = new File(folder, safe).getCanonicalFile();
+                    if (!canonicalFolder.equals(mediaFile.getParentFile()) || !mediaFile.isFile()) {
+                        respond(out, 404, "Not Found", "{\\"error\\":\\"Файл не найден\\"}");
                         return;
                     }
-                    if (photo.delete()) deleted = 1;
+                    if (mediaFile.delete()) deleted = 1;
                 }
                 JSONObject result = new JSONObject();
                 result.put("ok", true);

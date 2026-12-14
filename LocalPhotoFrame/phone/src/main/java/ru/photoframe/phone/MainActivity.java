@@ -72,13 +72,20 @@ public class MainActivity extends Activity {
     private Dialog photoDialog;
     private Button deleteSelectedButton;
     private TextView selectAllAction;
+    private Button photosTabButton;
+    private Button videosTabButton;
     private PhotoGridAdapter photoGridAdapter;
+    private String currentMediaKind = "photo";
 
     private static final class PhotoItem {
         final String name;
+        final String kind;
         Bitmap thumbnail;
         boolean selected;
-        PhotoItem(String name) { this.name = name; }
+        PhotoItem(String name, String kind) {
+            this.name = name;
+            this.kind = kind;
+        }
     }
     private File pendingPhoneUpdate;
     private boolean waitingForInstallPermission = false;
@@ -559,43 +566,56 @@ public class MainActivity extends Activity {
     }
 
     private void showPhotoManager() {
+        showPhotoManager("photo");
+    }
+
+    private void showPhotoManager(String initialKind) {
         final TvDevice target = selected;
         final String token = selectedToken;
         if (target == null || token == null) {
             Toast.makeText(this, "Сначала подключись к телевизору.", Toast.LENGTH_LONG).show();
             return;
         }
-        status.setText("Загружаем фотографии с ТВ…");
+        status.setText("Загружаем фото и видео с ТВ…");
         io.execute(() -> {
             try {
                 JSONObject response = requestJson(target.base() + "/api/files", token, null);
                 JSONArray items = response.optJSONArray("items");
                 List<PhotoItem> photos = new ArrayList<>();
+                List<PhotoItem> videos = new ArrayList<>();
                 if (items != null) {
                     for (int i = 0; i < items.length(); i++) {
                         JSONObject item = items.optJSONObject(i);
-                        if (item != null && "photo".equals(item.optString("kind"))) {
-                            String name = item.optString("name");
-                            if (!name.isEmpty()) photos.add(new PhotoItem(name));
-                        }
+                        if (item == null) continue;
+                        String kind = item.optString("kind", "");
+                        String name = item.optString("name", "");
+                        if (name.isEmpty()) continue;
+                        if ("photo".equals(kind)) photos.add(new PhotoItem(name, kind));
+                        else if ("video".equals(kind)) videos.add(new PhotoItem(name, kind));
                     }
                 }
-                photos.sort((a, b) -> a.name.compareToIgnoreCase(b.name));
+                java.util.Comparator<PhotoItem> order =
+                        (a, b) -> a.name.compareToIgnoreCase(b.name);
+                photos.sort(order);
+                videos.sort(order);
                 runOnUiThread(() -> {
-                    showPhotoSelectionGrid(target, token, photos);
-                    io.execute(() -> loadPhotoThumbnails(target, token, photos));
+                    showMediaSelectionGrid(target, token, photos, videos, initialKind);
+                    io.execute(() -> {
+                        loadMediaThumbnails(target, token, photos);
+                        loadMediaThumbnails(target, token, videos);
+                    });
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> status.setText("Не удалось получить список фото: " + e.getMessage()));
+                runOnUiThread(() -> status.setText("Не удалось получить фото и видео: " + e.getMessage()));
             }
         });
     }
 
-    private void loadPhotoThumbnails(TvDevice target, String token, List<PhotoItem> photos) {
-        for (int i = 0; i < photos.size(); i++) {
-            PhotoItem item = photos.get(i);
+    private void loadMediaThumbnails(TvDevice target, String token, List<PhotoItem> items) {
+        for (PhotoItem item : items) {
             try {
-                byte[] bytes = requestBytes(target.base() + "/api/thumbnail?name=" + enc(item.name), token);
+                byte[] bytes = requestBytes(target.base() + "/api/thumbnail?kind="
+                        + enc(item.kind) + "&name=" + enc(item.name), token);
                 Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
                 if (bitmap != null) {
                     runOnUiThread(() -> {
@@ -610,14 +630,16 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void showPhotoSelectionGrid(TvDevice target, String token, List<PhotoItem> photos) {
-        if (photos.isEmpty()) {
+    private void showMediaSelectionGrid(TvDevice target, String token,
+                                        List<PhotoItem> photos, List<PhotoItem> videos,
+                                        String initialKind) {
+        if (photos.isEmpty() && videos.isEmpty()) {
             new AlertDialog.Builder(this)
-                    .setTitle("Фото на телевизоре")
-                    .setMessage("На выбранном телевизоре пока нет фотографий.")
+                    .setTitle("Медиатека телевизора")
+                    .setMessage("На выбранном телевизоре пока нет фотографий и видео.")
                     .setPositiveButton("ОК", null)
                     .show();
-            status.setText("На телевизоре фотографий: 0");
+            status.setText("На телевизоре пока нет фото и видео.");
             return;
         }
 
@@ -641,7 +663,7 @@ public class MainActivity extends Activity {
         back.setOnClickListener(v -> dialog.dismiss());
 
         TextView heading = new TextView(this);
-        heading.setText("Фото на телевизоре");
+        heading.setText("Медиатека телевизора");
         heading.setTextSize(19);
         heading.setTypeface(null, 1);
         heading.setTextColor(0xFFF2F5FA);
@@ -658,6 +680,19 @@ public class MainActivity extends Activity {
         header.addView(selectAllAction, new LinearLayout.LayoutParams(-2, dp(52)));
         page.addView(header);
 
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setGravity(Gravity.CENTER);
+        tabs.setPadding(0, dp(4), 0, dp(4));
+
+        photosTabButton = button("Фото (" + photos.size() + ")");
+        videosTabButton = button("Видео (" + videos.size() + ")");
+        photosTabButton.setMinHeight(dp(42));
+        videosTabButton.setMinHeight(dp(42));
+        tabs.addView(photosTabButton, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        tabs.addView(videosTabButton, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        page.addView(tabs);
+
         GridView grid = new GridView(this);
         grid.setNumColumns(3);
         grid.setHorizontalSpacing(dp(10));
@@ -666,37 +701,76 @@ public class MainActivity extends Activity {
         grid.setPadding(dp(2), dp(12), dp(2), dp(12));
         grid.setSelector(new ColorDrawable(Color.TRANSPARENT));
         grid.setClipToPadding(false);
-        photoGridAdapter = new PhotoGridAdapter(photos);
-        grid.setAdapter(photoGridAdapter);
-        page.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        deleteSelectedButton = button("Отметьте фото, которые убрать");
+        TextView emptyView = new TextView(this);
+        emptyView.setTextColor(0xFF9AA9BE);
+        emptyView.setTextSize(15);
+        emptyView.setGravity(Gravity.CENTER);
+        grid.setEmptyView(emptyView);
+        FrameLayout gridFrame = new FrameLayout(this);
+        gridFrame.addView(grid, new FrameLayout.LayoutParams(-1, -1));
+        gridFrame.addView(emptyView, new FrameLayout.LayoutParams(-1, -1));
+        page.addView(gridFrame, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        deleteSelectedButton = button("Отметьте файлы, которые убрать");
         deleteSelectedButton.setEnabled(false);
         page.addView(deleteSelectedButton, new LinearLayout.LayoutParams(-1, dp(54)));
 
+        final List<PhotoItem>[] visibleItems = new List[]{photos};
+        currentMediaKind = "video".equals(initialKind) ? "video" : "photo";
+        photoGridAdapter = new PhotoGridAdapter(visibleItems[0]);
+        grid.setAdapter(photoGridAdapter);
+
+        Runnable refreshTabs = () -> {
+            boolean showingPhotos = "photo".equals(currentMediaKind);
+            photosTabButton.setBackground(mediaTabBackground(showingPhotos));
+            videosTabButton.setBackground(mediaTabBackground(!showingPhotos));
+            photosTabButton.setTextColor(showingPhotos ? Color.WHITE : 0xFFB7C4D5);
+            videosTabButton.setTextColor(showingPhotos ? 0xFFB7C4D5 : Color.WHITE);
+            emptyView.setText(showingPhotos ? "Фотографий пока нет." : "Видеозаписей пока нет.");
+            updatePhotoSelectionControls(visibleItems[0]);
+        };
+
+        photosTabButton.setOnClickListener(v -> {
+            currentMediaKind = "photo";
+            visibleItems[0] = photos;
+            photoGridAdapter.setItems(photos);
+            refreshTabs.run();
+        });
+        videosTabButton.setOnClickListener(v -> {
+            currentMediaKind = "video";
+            visibleItems[0] = videos;
+            photoGridAdapter.setItems(videos);
+            refreshTabs.run();
+        });
+
         selectAllAction.setOnClickListener(v -> {
             boolean selectAll = false;
-            for (PhotoItem item : photos) {
+            for (PhotoItem item : visibleItems[0]) {
                 if (!item.selected) { selectAll = true; break; }
             }
-            for (PhotoItem item : photos) item.selected = selectAll;
+            for (PhotoItem item : visibleItems[0]) item.selected = selectAll;
             photoGridAdapter.notifyDataSetChanged();
-            updatePhotoSelectionControls(photos);
+            updatePhotoSelectionControls(visibleItems[0]);
         });
 
         deleteSelectedButton.setOnClickListener(v -> {
             List<String> selectedNames = new ArrayList<>();
-            for (PhotoItem item : photos) if (item.selected) selectedNames.add(item.name);
+            for (PhotoItem item : visibleItems[0]) if (item.selected) selectedNames.add(item.name);
             if (selectedNames.isEmpty()) return;
-            boolean allSelected = selectedNames.size() == photos.size();
+            String kind = currentMediaKind;
+            boolean allSelected = selectedNames.size() == visibleItems[0].size();
+            String type = "video".equals(kind) ? "видеозаписей" : "фотографий";
             new AlertDialog.Builder(this)
-                    .setTitle(allSelected ? "Удалить все фотографии?" : "Удалить выбранные фото?")
-                    .setMessage("Будет удалено фотографий: " + selectedNames.size()
-                            + ". Видео и музыка останутся.")
+                    .setTitle(allSelected
+                            ? ("video".equals(kind) ? "Удалить все видео?" : "Удалить все фотографии?")
+                            : ("video".equals(kind) ? "Удалить выбранные видео?" : "Удалить выбранные фото?"))
+                    .setMessage("Будет удалено " + type + ": " + selectedNames.size()
+                            + ". Файлы другого типа и музыка останутся.")
                     .setNegativeButton("Отмена", null)
                     .setPositiveButton("Удалить", (d, which) -> {
                         dialog.dismiss();
-                        deleteRemotePhotos(target, token, selectedNames, allSelected);
+                        deleteRemoteMedia(target, token, selectedNames, allSelected, kind);
                     }).show();
         });
 
@@ -706,6 +780,8 @@ public class MainActivity extends Activity {
             photoGridAdapter = null;
             deleteSelectedButton = null;
             selectAllAction = null;
+            photosTabButton = null;
+            videosTabButton = null;
         });
         dialog.show();
         if (dialog.getWindow() != null) {
@@ -714,24 +790,45 @@ public class MainActivity extends Activity {
                     android.view.WindowManager.LayoutParams.MATCH_PARENT,
                     android.view.WindowManager.LayoutParams.MATCH_PARENT);
         }
-        updatePhotoSelectionControls(photos);
-        status.setText("На телевизоре фотографий: " + photos.size());
+        refreshTabs.run();
+        if ("video".equals(initialKind)) {
+            currentMediaKind = "video";
+            visibleItems[0] = videos;
+            photoGridAdapter.setItems(videos);
+            refreshTabs.run();
+        }
+        status.setText("На телевизоре фото: " + photos.size() + ", видео: " + videos.size());
     }
 
-    private void updatePhotoSelectionControls(List<PhotoItem> photos) {
+    private GradientDrawable mediaTabBackground(boolean selected) {
+        GradientDrawable shape = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                selected ? new int[]{0xFF168D88, 0xFF11656C} : new int[]{0xFF26364B, 0xFF1A293D});
+        shape.setCornerRadius(dp(18));
+        shape.setStroke(dp(1), selected ? 0xFF4ADAC0 : 0xFF3B4D65);
+        return shape;
+    }
+
+    private void updatePhotoSelectionControls(List<PhotoItem> items) {
         if (deleteSelectedButton == null || selectAllAction == null) return;
         int selectedCount = 0;
-        for (PhotoItem item : photos) if (item.selected) selectedCount++;
+        for (PhotoItem item : items) if (item.selected) selectedCount++;
         deleteSelectedButton.setEnabled(selectedCount > 0);
+        String type = "video".equals(currentMediaKind) ? "видео" : "фото";
         deleteSelectedButton.setText(selectedCount == 0
-                ? "Отметьте фото, которые убрать"
-                : "Удалить выбранные (" + selectedCount + ")");
-        selectAllAction.setText(selectedCount == photos.size() ? "Снять выбор" : "Выбрать все");
+                ? ("Отметьте " + type + ", которые убрать")
+                : ("Удалить выбранные (" + selectedCount + ")"));
+        selectAllAction.setText(!items.isEmpty() && selectedCount == items.size()
+                ? "Снять выбор" : "Выбрать все");
     }
 
     private final class PhotoGridAdapter extends BaseAdapter {
-        private final List<PhotoItem> items;
+        private List<PhotoItem> items;
         PhotoGridAdapter(List<PhotoItem> items) { this.items = items; }
+        void setItems(List<PhotoItem> next) {
+            items = next;
+            notifyDataSetChanged();
+        }
         @Override public int getCount() { return items.size(); }
         @Override public Object getItem(int position) { return items.get(position); }
         @Override public long getItemId(int position) { return position; }
@@ -752,6 +849,20 @@ public class MainActivity extends Activity {
             image.setContentDescription(item.name);
             if (item.thumbnail != null) image.setImageBitmap(item.thumbnail);
             cell.addView(image, new FrameLayout.LayoutParams(-1, -1));
+
+            if ("video".equals(item.kind)) {
+                TextView play = new TextView(MainActivity.this);
+                play.setText("▶");
+                play.setTextSize(21);
+                play.setTextColor(Color.WHITE);
+                play.setGravity(Gravity.CENTER);
+                GradientDrawable playBg = new GradientDrawable();
+                playBg.setShape(GradientDrawable.OVAL);
+                playBg.setColor(0x99091420);
+                play.setBackground(playBg);
+                FrameLayout.LayoutParams playParams = new FrameLayout.LayoutParams(dp(42), dp(42), Gravity.CENTER);
+                cell.addView(play, playParams);
+            }
 
             TextView mark = new TextView(MainActivity.this);
             mark.setGravity(Gravity.CENTER);
@@ -777,20 +888,24 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void deleteRemotePhotos(TvDevice target, String token, List<String> names, boolean all) {
+    private void deleteRemoteMedia(TvDevice target, String token, List<String> names,
+                                   boolean all, String kind) {
+        if (!"photo".equals(kind) && !"video".equals(kind)) return;
         if (photoDialog != null && photoDialog.isShowing()) photoDialog.dismiss();
-        status.setText(all ? "Удаляем все фотографии на ТВ…" : "Удаляем выбранные фотографии…");
+        String type = "video".equals(kind) ? "видео" : "фото";
+        status.setText(all ? "Удаляем все " + type + " на ТВ…" : "Удаляем выбранные " + type + "…");
         io.execute(() -> {
             int deleted = 0;
             List<String> errors = new ArrayList<>();
             try {
                 if (all) {
-                    JSONObject result = requestJson(target.base() + "/api/files?kind=photo", token, "DELETE");
+                    JSONObject result = requestJson(target.base() + "/api/files?kind=" + enc(kind), token, "DELETE");
                     deleted = result.optInt("deleted", 0);
                 } else {
                     for (String name : names) {
                         try {
-                            JSONObject result = requestJson(target.base() + "/api/files?kind=photo&name=" + enc(name), token, "DELETE");
+                            JSONObject result = requestJson(target.base() + "/api/files?kind="
+                                    + enc(kind) + "&name=" + enc(name), token, "DELETE");
                             deleted += result.optInt("deleted", 0);
                         } catch (Exception e) {
                             errors.add(name + ": " + e.getMessage());
@@ -798,14 +913,14 @@ public class MainActivity extends Activity {
                     }
                 }
                 final int deletedCount = deleted;
-                final String errorText = errors.isEmpty() ? "" : "\nНе удалось удалить: " + String.join("; ", errors);
+                final String errorText = errors.isEmpty() ? "" : "\\nНе удалось удалить: " + String.join("; ", errors);
                 runOnUiThread(() -> {
-                    status.setText("Удалено фотографий на ТВ: " + deletedCount + errorText);
-                    Toast.makeText(this, "Удалено фото: " + deletedCount, Toast.LENGTH_LONG).show();
-                    if (deletedCount > 0 && selected == target) showPhotoManager();
+                    status.setText("Удалено " + type + " на ТВ: " + deletedCount + errorText);
+                    Toast.makeText(this, "Удалено " + type + ": " + deletedCount, Toast.LENGTH_LONG).show();
+                    if (deletedCount > 0 && selected == target) showPhotoManager(kind);
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> status.setText("Ошибка удаления фото: " + e.getMessage()));
+                runOnUiThread(() -> status.setText("Ошибка удаления " + type + ": " + e.getMessage()));
             }
         });
     }
