@@ -297,7 +297,7 @@ public class MainActivity extends Activity {
         String displayName = phoneName == null || phoneName.trim().isEmpty() ? "Новый телефон" : phoneName.trim();
         new AlertDialog.Builder(this)
                 .setTitle("Подключение нового телефона")
-                .setMessage(displayName + " хочет подключиться к Фотоальбому ТВ.\\n\\nРазрешить этому телефону отправлять и удалять фотографии?")
+                .setMessage(displayName + " хочет подключиться к Фотоальбому ТВ.\n\nРазрешить этому телефону отправлять и удалять фотографии?")
                 .setNegativeButton("Отклонить", (dialog, which) -> server.resolvePairRequest(requestId, false))
                 .setPositiveButton("Разрешить", (dialog, which) -> {
                     if (server.resolvePairRequest(requestId, true)) {
