@@ -325,19 +325,19 @@ final class LocalHttpServer {
                 String kind = query.get("kind");
                 String requestedName = query.get("name");
                 if (!"photo".equals(kind) && !"video".equals(kind)) {
-                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Не указан тип медиафайла\\"}");
+                    respond(out, 400, "Bad Request", "{\"error\":\"Не указан тип медиафайла\"}");
                     return;
                 }
                 if (requestedName == null || requestedName.isEmpty()
                         || !safeName(requestedName).equals(requestedName)) {
-                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Некорректное имя файла\\"}");
+                    respond(out, 400, "Bad Request", "{\"error\":\"Некорректное имя файла\"}");
                     return;
                 }
                 File folder = new File(new File(context.getFilesDir(), "media"), kind);
                 File canonicalFolder = folder.getCanonicalFile();
                 File mediaFile = new File(folder, requestedName).getCanonicalFile();
                 if (!canonicalFolder.equals(mediaFile.getParentFile()) || !mediaFile.isFile()) {
-                    respond(out, 404, "Not Found", "{\\"error\\":\\"Файл не найден\\"}");
+                    respond(out, 404, "Not Found", "{\"error\":\"Файл не найден\"}");
                     return;
                 }
 
@@ -369,7 +369,7 @@ final class LocalHttpServer {
                 }
                 if (decoded == null) {
                     respond(out, 415, "Unsupported Media Type",
-                            "{\\"error\\":\\"Не удалось создать миниатюру медиафайла\\"}");
+                            "{\"error\":\"Не удалось создать миниатюру медиафайла\"}");
                     return;
                 }
 
@@ -391,12 +391,12 @@ final class LocalHttpServer {
             if ("DELETE".equals(method) && "/api/files".equals(route)) {
                 String kind = query.get("kind");
                 if (!"photo".equals(kind) && !"video".equals(kind)) {
-                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Можно удалять только фото или видео\\"}");
+                    respond(out, 400, "Bad Request", "{\"error\":\"Можно удалять только фото или видео\"}");
                     return;
                 }
                 File folder = new File(new File(context.getFilesDir(), "media"), kind);
                 if (!folder.exists() && !folder.mkdirs()) {
-                    respond(out, 200, "OK", "{\\"ok\\":true,\\"deleted\\":0}");
+                    respond(out, 200, "OK", "{\"ok\":true,\"deleted\":0}");
                     return;
                 }
                 File canonicalFolder = folder.getCanonicalFile();
@@ -415,12 +415,12 @@ final class LocalHttpServer {
                 } else {
                     String safe = safeName(requestedName);
                     if (!safe.equals(requestedName)) {
-                        respond(out, 400, "Bad Request", "{\\"error\\":\\"Некорректное имя файла\\"}");
+                        respond(out, 400, "Bad Request", "{\"error\":\"Некорректное имя файла\"}");
                         return;
                     }
                     File mediaFile = new File(folder, safe).getCanonicalFile();
                     if (!canonicalFolder.equals(mediaFile.getParentFile()) || !mediaFile.isFile()) {
-                        respond(out, 404, "Not Found", "{\\"error\\":\\"Файл не найден\\"}");
+                        respond(out, 404, "Not Found", "{\"error\":\"Файл не найден\"}");
                         return;
                     }
                     if (mediaFile.delete()) deleted = 1;
