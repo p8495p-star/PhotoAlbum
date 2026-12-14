@@ -64,7 +64,21 @@ public final class PhotoFrameUpdateWorker extends Worker {
                 return Result.success();
             }
 
-            installUpdate(apk);
+            android.content.SharedPreferences prefs = getApplicationContext()
+                    .getSharedPreferences("photoframe_updates", Context.MODE_PRIVATE);
+            long pendingCode = prefs.getLong("pending_version_code", 0L);
+            if (pendingCode >= newCode && pendingCode > installedCode) {
+                return Result.success();
+            }
+
+            if (Build.VERSION.SDK_INT >= 26
+                    && !getApplicationContext().getPackageManager().canRequestPackageInstalls()) {
+                prefs.edit().putLong("pending_version_code", newCode)
+                        .putBoolean("pending_install_permission", true).apply();
+                return Result.success();
+            }
+
+            installUpdate(apk, newCode);
             return Result.success();
         } catch (java.io.IOException e) {
             android.util.Log.w("PhotoFrameUpdater", "Background update check/download failed", e);
@@ -153,7 +167,7 @@ public final class PhotoFrameUpdateWorker extends Worker {
         }
     }
 
-    private void installUpdate(File apk) throws Exception {
+    private void installUpdate(File apk, long newCode) throws Exception {
         Context context = getApplicationContext();
         PackageInstaller installer = context.getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
@@ -165,6 +179,8 @@ public final class PhotoFrameUpdateWorker extends Worker {
         }
 
         int sessionId = installer.createSession(params);
+        android.content.SharedPreferences prefs = context.getSharedPreferences("photoframe_updates", Context.MODE_PRIVATE);
+        prefs.edit().putLong("pending_version_code", newCode).apply();
         try (PackageInstaller.Session session = installer.openSession(sessionId);
              InputStream in = new FileInputStream(apk);
              OutputStream out = session.openWrite("base.apk", 0, apk.length())) {
@@ -181,6 +197,7 @@ public final class PhotoFrameUpdateWorker extends Worker {
             session.commit(status.getIntentSender());
         } catch (Exception e) {
             try { installer.abandonSession(sessionId); } catch (Exception ignored) { }
+            prefs.edit().remove("pending_version_code").apply();
             throw e;
         }
     }
