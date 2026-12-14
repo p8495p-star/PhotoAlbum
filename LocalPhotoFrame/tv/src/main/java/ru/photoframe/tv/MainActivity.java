@@ -699,14 +699,6 @@ public class MainActivity extends Activity {
     private List<Station> loadM3uStations() {
         List<Station> result = new ArrayList<>();
 
-        // Built-in Monte Carlo stations extracted from the supplied app's catalogue.
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                getAssets().open("monte-carlo.m3u"), StandardCharsets.UTF_8))) {
-            appendM3uStations(reader, "Monte Carlo", result);
-        } catch (Exception e) {
-            android.util.Log.w("PhotoFrame", "Cannot read built-in Monte Carlo playlist", e);
-        }
-
         // User playlists uploaded from the phone remain supported.
         File folder = new File(new File(getFilesDir(), "media"), "playlist");
         File[] playlists = folder.listFiles();
@@ -721,6 +713,15 @@ public class MainActivity extends Activity {
                 }
             }
         }
+
+        // Load bundled stations after user playlists so existing saved station indexes stay stable.
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                getAssets().open("monte-carlo.m3u"), StandardCharsets.UTF_8))) {
+            appendM3uStations(reader, "Monte Carlo", result);
+        } catch (Exception e) {
+            android.util.Log.w("PhotoFrame", "Cannot read built-in Monte Carlo playlist", e);
+        }
+
         return result;
     }
 
