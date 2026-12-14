@@ -30,12 +30,16 @@ final class LocalHttpServer {
     private volatile boolean running;
     private ServerSocket server;
     private Thread acceptThread;
+    private int pinFailures = 0;
+    private long pinLockUntil = 0L;
+    private final Runnable onPaired;
 
-    LocalHttpServer(Context context, String deviceId, String pin) {
+    LocalHttpServer(Context context, String deviceId, String pin, Runnable onPaired) {
         this.context = context.getApplicationContext();
         this.prefs = this.context.getSharedPreferences("photo_frame_pairing", Context.MODE_PRIVATE);
         this.deviceId = deviceId;
         this.pin = pin;
+        this.onPaired = onPaired;
     }
 
     void start() throws Exception {
@@ -88,11 +92,26 @@ final class LocalHttpServer {
                 return;
             }
             if ("GET".equals(method) && "/api/pair".equals(route)) {
-                if (!pin.equals(query.get("pin"))) { respond(out, 403, "Forbidden", "{\"error\":\"Неверный код\"}"); return; }
+                long now = System.currentTimeMillis();
+                if (now < pinLockUntil) {
+                    respond(out, 429, "Too Many Requests", "{\"error\":\"Слишком много попыток. Попробуй через минуту.\"}");
+                    return;
+                }
+                if (!pin.equals(query.get("pin"))) {
+                    pinFailures++;
+                    if (pinFailures >= 5) {
+                        pinFailures = 0;
+                        pinLockUntil = now + 60000L;
+                    }
+                    respond(out, 403, "Forbidden", "{\"error\":\"Неверный код\"}");
+                    return;
+                }
+                pinFailures = 0;
                 String phoneId = query.get("deviceId");
                 if (phoneId == null || phoneId.length() > 128) { respond(out, 400, "Bad Request", "{\"error\":\"Не указан телефон\"}"); return; }
                 String token = UUID.randomUUID().toString().replace("-", "") + UUID.randomUUID().toString().replace("-", "");
                 prefs.edit().putString("phone_" + phoneId, token).apply();
+                if (onPaired != null) new android.os.Handler(android.os.Looper.getMainLooper()).post(onPaired);
                 JSONObject result = new JSONObject();
                 result.put("token", token);
                 result.put("deviceId", deviceId);
