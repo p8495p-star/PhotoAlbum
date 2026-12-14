@@ -226,6 +226,48 @@ final class LocalHttpServer {
                 respond(out, 201, "Created", result.toString());
                 return;
             }
+            if ("DELETE".equals(method) && "/api/files".equals(route)) {
+                String kind = query.get("kind");
+                if (!"photo".equals(kind)) {
+                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Удалять разрешено только фотографии\\"}");
+                    return;
+                }
+                File folder = new File(new File(context.getFilesDir(), "media"), "photo");
+                if (!folder.exists() && !folder.mkdirs()) {
+                    respond(out, 200, "OK", "{\\"ok\\":true,\\"deleted\\":0}");
+                    return;
+                }
+                File canonicalFolder = folder.getCanonicalFile();
+                int deleted = 0;
+                String requestedName = query.get("name");
+                if (requestedName == null || requestedName.trim().isEmpty()) {
+                    File[] photos = folder.listFiles();
+                    if (photos != null) {
+                        for (File photo : photos) {
+                            if (!photo.isFile()) continue;
+                            File canonicalPhoto = photo.getCanonicalFile();
+                            if (canonicalFolder.equals(canonicalPhoto.getParentFile()) && canonicalPhoto.delete()) deleted++;
+                        }
+                    }
+                } else {
+                    String safe = safeName(requestedName);
+                    if (!safe.equals(requestedName)) {
+                        respond(out, 400, "Bad Request", "{\\"error\\":\\"Некорректное имя файла\\"}");
+                        return;
+                    }
+                    File photo = new File(folder, safe).getCanonicalFile();
+                    if (!canonicalFolder.equals(photo.getParentFile()) || !photo.isFile()) {
+                        respond(out, 404, "Not Found", "{\\"error\\":\\"Фото не найдено\\"}");
+                        return;
+                    }
+                    if (photo.delete()) deleted = 1;
+                }
+                JSONObject result = new JSONObject();
+                result.put("ok", true);
+                result.put("deleted", deleted);
+                respond(out, 200, "OK", result.toString());
+                return;
+            }
             if ("GET".equals(method) && "/api/files".equals(route)) {
                 JSONArray array = new JSONArray();
                 File media = new File(context.getFilesDir(), "media");
