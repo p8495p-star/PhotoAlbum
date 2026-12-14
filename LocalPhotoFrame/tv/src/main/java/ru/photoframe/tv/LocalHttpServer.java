@@ -138,7 +138,7 @@ final class LocalHttpServer {
             if ("POST".equals(method) && "/api/update".equals(route)) {
                 long length = parseLong(headers.get("content-length"), -1);
                 if (length < 4096 || length > 180L * 1024 * 1024) {
-                    respond(out, 413, "Payload Too Large", "{\\"error\\":\\"Некорректный размер APK\\"}");
+                    respond(out, 413, "Payload Too Large", "{\"error\":\"Некорректный размер APK\"}");
                     return;
                 }
                 File destination = new File(context.getCacheDir(), "photoframe-tv-update.apk");
@@ -161,7 +161,7 @@ final class LocalHttpServer {
                         .getPackageArchiveInfo(temporary.getAbsolutePath(), 0);
                 if (archive == null || !context.getPackageName().equals(archive.packageName)) {
                     temporary.delete();
-                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Это не APK Фотоальбома ТВ\\"}");
+                    respond(out, 400, "Bad Request", "{\"error\":\"Это не APK Фотоальбома ТВ\"}");
                     return;
                 }
                 android.content.pm.PackageInfo installed = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
@@ -169,13 +169,13 @@ final class LocalHttpServer {
                 long oldCode = android.os.Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;
                 if (newCode <= oldCode) {
                     temporary.delete();
-                    respond(out, 409, "Conflict", "{\\"error\\":\\"На ТВ уже установлена эта или более новая версия\\"}");
+                    respond(out, 409, "Conflict", "{\"error\":\"На ТВ уже установлена эта или более новая версия\"}");
                     return;
                 }
                 if (destination.exists()) destination.delete();
                 if (!temporary.renameTo(destination)) {
                     temporary.delete();
-                    respond(out, 500, "Internal Server Error", "{\\"error\\":\\"Не удалось сохранить APK\\"}");
+                    respond(out, 500, "Internal Server Error", "{\"error\":\"Не удалось сохранить APK\"}");
                     return;
                 }
                 JSONObject result = new JSONObject();
