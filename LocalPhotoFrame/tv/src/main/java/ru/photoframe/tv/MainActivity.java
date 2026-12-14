@@ -179,6 +179,10 @@ public class MainActivity extends Activity {
         Button settings = button("⚙");
         settingsMenuButton = settings;
         settings.setOnClickListener(v -> showSettings());
+        settings.setOnLongClickListener(v -> {
+            showRenameTvDialog();
+            return true;
+        });
         row.addView(settings, compactMenuButtonLayout());
 
         setContentView(root);
@@ -269,6 +273,72 @@ public class MainActivity extends Activity {
         videoView.setPlayer(videoPlayer);
     }
 
+    private String getTvDisplayName() {
+        String saved = getSharedPreferences("photoframe_device", MODE_PRIVATE)
+                .getString("device_name", "").trim();
+        if (!saved.isEmpty()) return saved;
+        String model = Build.MODEL == null ? "Android TV" : Build.MODEL.trim();
+        return model.isEmpty() ? "Android TV" : model;
+    }
+
+    private void showRenameTvDialog() {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setText(getTvDisplayName());
+        input.setSelection(input.getText().length());
+        input.setHint("Например: Гостиная");
+        new AlertDialog.Builder(this)
+                .setTitle("Имя телевизора")
+                .setMessage("Это имя будет отображаться в приложении на телефоне.")
+                .setView(input)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Сохранить", (dialog, which) -> {
+                    String name = input.getText().toString()
+                            .replaceAll("[\\p{Cntrl}]", " ").trim();
+                    if (name.isEmpty()) {
+                        Toast.makeText(this, "Введи название телевизора", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (name.length() > 40) name = name.substring(0, 40).trim();
+                    getSharedPreferences("photoframe_device", MODE_PRIVATE).edit()
+                            .putString("device_name", name).apply();
+                    registerTvService();
+                    Toast.makeText(this, "Имя телевизора сохранено: " + name,
+                            Toast.LENGTH_LONG).show();
+                })
+                .show();
+    }
+
+    private void registerTvService() {
+        if (nsd == null) return;
+        try {
+            if (registration != null) {
+                try { nsd.unregisterService(registration); } catch (Exception ignored) { }
+                registration = null;
+            }
+            NsdServiceInfo service = new NsdServiceInfo();
+            service.setServiceName("PhotoFrame-" + getTvDisplayName());
+            service.setServiceType(SERVICE_TYPE);
+            service.setPort(LocalHttpServer.PORT);
+            registration = new NsdManager.RegistrationListener() {
+                @Override public void onRegistrationFailed(NsdServiceInfo s, int error) {
+                    runOnUiThread(() -> android.util.Log.i("PhotoFrameTV",
+                            String.valueOf("Ошибка объявления имени ТВ в сети: " + error)));
+                }
+                @Override public void onServiceRegistered(NsdServiceInfo s) {
+                    runOnUiThread(() -> android.util.Log.i("PhotoFrameTV",
+                            String.valueOf("Телевизор доступен в сети как: " + getTvDisplayName())));
+                }
+                @Override public void onServiceUnregistered(NsdServiceInfo s) { }
+                @Override public void onUnregistrationFailed(NsdServiceInfo s, int error) { }
+            };
+            nsd.registerService(service, NsdManager.PROTOCOL_DNS_SD, registration);
+        } catch (Exception e) {
+            android.util.Log.i("PhotoFrameTV",
+                    String.valueOf("Не удалось зарегистрировать имя ТВ: " + e.getMessage()));
+        }
+    }
+
     private void startReceiver() {
         try {
             server = new LocalHttpServer(this, deviceId, pin,
@@ -283,21 +353,7 @@ public class MainActivity extends Activity {
                 multicastLock.setReferenceCounted(false);
                 multicastLock.acquire();
             }
-            NsdServiceInfo service = new NsdServiceInfo();
-            service.setServiceName("PhotoFrame-TV-" + deviceId.substring(0, 5));
-            service.setServiceType(SERVICE_TYPE);
-            service.setPort(LocalHttpServer.PORT);
-            registration = new NsdManager.RegistrationListener() {
-                @Override public void onRegistrationFailed(NsdServiceInfo s, int error) {
-                    runOnUiThread(() -> android.util.Log.i("PhotoFrameTV", String.valueOf("Приёмник запущен, ошибка объявления ТВ в сети: " + error)));
-                }
-                @Override public void onServiceRegistered(NsdServiceInfo s) {
-                    runOnUiThread(() -> android.util.Log.i("PhotoFrameTV", String.valueOf("ТВ найден в домашней сети. Открой приложение на телефоне и выбери его.")));
-                }
-                @Override public void onServiceUnregistered(NsdServiceInfo s) { }
-                @Override public void onUnregistrationFailed(NsdServiceInfo s, int error) { }
-            };
-            nsd.registerService(service, NsdManager.PROTOCOL_DNS_SD, registration);
+            registerTvService();
         } catch (Exception e) {
             android.util.Log.i("PhotoFrameTV", String.valueOf("Не удалось запустить Wi‑Fi-приёмник: " + e.getMessage()));
         }
