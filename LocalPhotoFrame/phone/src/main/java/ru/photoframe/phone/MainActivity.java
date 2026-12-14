@@ -290,6 +290,7 @@ public class MainActivity extends Activity {
     }
 
     private void uploadAll(TvDevice target, String token, List<Uri> uris) {
+        okCount.set(0);
         int ok = 0;
         List<String> errors = new ArrayList<>();
         for (int i = 0; i < uris.size(); i++) {
@@ -306,6 +307,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> status.setText("Отправка " + (okCount.get() + 1) + " из " + uris.size() + "…"));
                 uploadOne(target, token, uri, name, mime, kind);
                 ok++;
+                okCount.incrementAndGet();
             } catch (Exception e) {
                 errors.add(displayNameSafe(uri) + ": " + e.getMessage());
             }
@@ -334,10 +336,11 @@ public class MainActivity extends Activity {
 
     private String kindFor(String mime, String name) {
         String lower = name.toLowerCase(java.util.Locale.ROOT);
+        // Playlist extension takes precedence because Android providers often label M3U as audio/*.
+        if (lower.endsWith(".m3u") || lower.endsWith(".m3u8")) return "playlist";
         if (mime.startsWith("image/")) return "photo";
         if (mime.startsWith("video/")) return "video";
         if (mime.startsWith("audio/")) return "music";
-        if (lower.endsWith(".m3u") || lower.endsWith(".m3u8")) return "playlist";
         return null;
     }
 
