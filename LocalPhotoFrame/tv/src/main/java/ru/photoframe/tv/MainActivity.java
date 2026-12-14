@@ -31,6 +31,10 @@ import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.PlayerView;
 
 import java.io.File;
+import java.io.BufferedReader;
+import java.io.FileInputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -122,6 +126,12 @@ public class MainActivity extends Activity {
         pinView.setTextColor(0xFFFFD66B);
         pinView.setPadding(0, dp(7), 0, dp(4));
         panel.addView(pinView);
+        boolean alreadyPaired = !getSharedPreferences("photo_frame_pairing", MODE_PRIVATE).getAll().isEmpty();
+        pinView.setVisibility(alreadyPaired ? View.GONE : View.VISIBLE);
+        Button revealPin = button("Показать код для нового телефона");
+        revealPin.setVisibility(alreadyPaired ? View.VISIBLE : View.GONE);
+        revealPin.setOnClickListener(v -> pinView.setVisibility(pinView.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+        panel.addView(revealPin);
 
         info = new TextView(this);
         info.setText("Ожидание телефона в той же сети Wi‑Fi…");
@@ -200,7 +210,7 @@ public class MainActivity extends Activity {
 
     private void startReceiver() {
         try {
-            server = new LocalHttpServer(this, deviceId, pin);
+            server = new LocalHttpServer(this, deviceId, pin, () -> pinView.setVisibility(View.GONE));
             server.start();
             nsd = (NsdManager) getSystemService(NSD_SERVICE);
             WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
@@ -278,10 +288,24 @@ public class MainActivity extends Activity {
             image.setVisibility(View.VISIBLE);
             BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inSampleSize = 1;
-            image.setImageBitmap(BitmapFactory.decodeFile(file.getAbsolutePath(), opts));
+            image.setImageBitmap(loadScaledBitmap(file));
             nowPlaying.setText("Фото " + (slideshowIndex + 1) + " из " + slideshow.size() + ": " + file.getName());
             handler.postDelayed(nextRunnable, 9000);
         }
+    }
+
+    private android.graphics.Bitmap loadScaledBitmap(File file) {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+        int targetW = Math.max(1280, getResources().getDisplayMetrics().widthPixels);
+        int targetH = Math.max(720, getResources().getDisplayMetrics().heightPixels);
+        int sample = 1;
+        while (bounds.outWidth / sample > targetW * 2 || bounds.outHeight / sample > targetH * 2) sample *= 2;
+        BitmapFactory.Options scaled = new BitmapFactory.Options();
+        scaled.inSampleSize = sample;
+        scaled.inPreferredConfig = android.graphics.Bitmap.Config.RGB_565;
+        return BitmapFactory.decodeFile(file.getAbsolutePath(), scaled);
     }
 
     private final Runnable nextRunnable = this::nextSlide;
@@ -308,18 +332,49 @@ public class MainActivity extends Activity {
     }
 
     private void showStations() {
-        String[] names = new String[stations.size() + 1];
-        for (int i = 0; i < stations.size(); i++) names[i] = stations.get(i).name;
+        List<Station> all = new ArrayList<>(stations);
+        all.addAll(loadM3uStations());
+        String[] names = new String[all.size() + 1];
+        for (int i = 0; i < all.size(); i++) names[i] = all.get(i).name;
         names[names.length - 1] = "Добавить поток вручную…";
-        new AlertDialog.Builder(this).setTitle("Интернет-радио Monte Carlo")
+        new AlertDialog.Builder(this).setTitle("Интернет-радио Monte Carlo и плейлисты")
                 .setItems(names, (dialog, which) -> {
-                    if (which == stations.size()) {
+                    if (which == all.size()) {
                         addCustomStation();
                     } else {
-                        Station station = stations.get(which);
+                        Station station = all.get(which);
                         playMusic(station.url, station.name);
                     }
                 }).show();
+    }
+
+    private List<Station> loadM3uStations() {
+        List<Station> result = new ArrayList<>();
+        File folder = new File(new File(getFilesDir(), "media"), "playlist");
+        File[] playlists = folder.listFiles();
+        if (playlists == null) return result;
+        for (File playlist : playlists) {
+            if (!playlist.isFile()) continue;
+            String title = null;
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(playlist), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    line = line.trim();
+                    if (line.isEmpty()) continue;
+                    if (line.startsWith("#EXTINF")) {
+                        int comma = line.indexOf(',');
+                        title = comma >= 0 ? line.substring(comma + 1).trim() : playlist.getName();
+                    } else if (!line.startsWith("#") && (line.startsWith("http://") || line.startsWith("https://"))) {
+                        result.add(new Station(title == null || title.isEmpty() ? line : title, line));
+                        title = null;
+                    }
+                }
+            } catch (Exception e) {
+                android.util.Log.w("PhotoFrame", "Cannot read playlist " + playlist.getName(), e);
+            }
+        }
+        return result;
     }
 
     private void addCustomStation() {
@@ -346,16 +401,32 @@ public class MainActivity extends Activity {
             nowPlaying.setText("Музыка не загружена. Отправь MP3/M4A/FLAC с телефона.");
             return;
         }
+        tracks.sort(Comparator.comparing(File::getName, String.CASE_INSENSITIVE_ORDER));
         String[] names = new String[tracks.size()];
         for (int i = 0; i < tracks.size(); i++) names[i] = tracks.get(i).getName();
         new AlertDialog.Builder(this).setTitle("Моя музыка")
-                .setItems(names, (dialog, which) -> playMusic(Uri.fromFile(tracks.get(which)).toString(), tracks.get(which).getName()))
+                .setItems(names, (dialog, which) -> playMusicQueue(tracks, which))
                 .show();
+    }
+
+    private void playMusicQueue(List<File> tracks, int selectedIndex) {
+        try {
+            List<MediaItem> queue = new ArrayList<>();
+            for (File track : tracks) queue.add(MediaItem.fromUri(Uri.fromFile(track)));
+            musicPlayer.setMediaItems(queue, selectedIndex, 0);
+            musicPlayer.setRepeatMode(Player.REPEAT_MODE_ALL);
+            musicPlayer.prepare();
+            musicPlayer.play();
+            nowPlaying.setText("♫ Моя музыка: " + tracks.size() + " трек(ов) в очереди. Повтор плейлиста включён.");
+        } catch (Exception e) {
+            nowPlaying.setText("Не удалось запустить музыку: " + e.getMessage());
+        }
     }
 
     private void playMusic(String url, String title) {
         try {
             musicPlayer.setMediaItem(MediaItem.fromUri(url));
+            musicPlayer.setRepeatMode(Player.REPEAT_MODE_ONE);
             musicPlayer.prepare();
             musicPlayer.play();
             radioPlaying = true;
