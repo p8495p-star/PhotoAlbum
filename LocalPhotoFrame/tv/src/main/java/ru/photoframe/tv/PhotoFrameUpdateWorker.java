@@ -75,6 +75,7 @@ public final class PhotoFrameUpdateWorker extends Worker {
                     && !getApplicationContext().getPackageManager().canRequestPackageInstalls()) {
                 prefs.edit().putLong("pending_version_code", newCode)
                         .putBoolean("pending_install_permission", true).apply();
+                UpdateInstallReceiver.showInstallPermissionNotification(getApplicationContext());
                 return Result.success();
             }
 
@@ -144,7 +145,7 @@ public final class PhotoFrameUpdateWorker extends Worker {
             conn.setRequestProperty("Accept", "application/octet-stream");
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) throw new java.io.IOException("APK download HTTP " + code);
-            long declared = conn.getContentLengthLong();
+            long declared = conn.getContentLength();
             if (declared > MAX_APK_BYTES) throw new java.io.IOException("APK is too large");
             File parent = destination.getParentFile();
             if (parent != null && !parent.exists() && !parent.mkdirs()) {
