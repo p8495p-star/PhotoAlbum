@@ -351,7 +351,7 @@ public class MainActivity extends Activity {
         slideshowRunning = true;
         slideshowIndex = 0;
         controlPanel.setVisibility(View.GONE);
-        if (musicPlayer != null && !musicPlayer.isPlaying()) playSelectedStation();
+        playSelectedStation();
         showCurrent();
     }
 
