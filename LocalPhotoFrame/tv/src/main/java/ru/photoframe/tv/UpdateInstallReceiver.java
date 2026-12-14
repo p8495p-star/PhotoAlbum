@@ -7,7 +7,6 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
-import android.net.Uri;
 import android.os.Build;
 
 import androidx.core.app.NotificationCompat;
@@ -59,30 +58,52 @@ public final class UpdateInstallReceiver extends BroadcastReceiver {
         return source.getParcelableExtra(PackageInstaller.EXTRA_INTENT);
     }
 
+    public static void showInstallPermissionNotification(Context context) {
+        try {
+            Intent openApp = new Intent(context, MainActivity.class);
+            openApp.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent contentIntent = PendingIntent.getActivity(context, NOTIFICATION_ID + 1,
+                    openApp, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            showNotification(context,
+                    "Фотоальбом ТВ: разреши фоновое обновление",
+                    "Открой приложение на ТВ и разреши установку приложений из этого источника.",
+                    contentIntent, NOTIFICATION_ID + 1);
+        } catch (Exception e) {
+            android.util.Log.w("PhotoFrameUpdater", "Cannot show permission notification", e);
+        }
+    }
+
     private void showInstallNotification(Context context, Intent confirmation) {
         try {
-            NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (manager == null) return;
-            if (Build.VERSION.SDK_INT >= 26) {
-                NotificationChannel channel = new NotificationChannel(CHANNEL_ID,
-                        "Обновления Фотоальбома", NotificationManager.IMPORTANCE_HIGH);
-                channel.setDescription("Сообщения о фоновых обновлениях приложения на ТВ");
-                manager.createNotificationChannel(channel);
-            }
             PendingIntent openInstaller = PendingIntent.getActivity(context, NOTIFICATION_ID,
                     confirmation, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-            NotificationCompat.Builder notification = new NotificationCompat.Builder(context, CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                    .setContentTitle("Фотоальбом ТВ: нужно подтвердить обновление")
-                    .setContentText("Нажми, чтобы открыть системное окно установки.")
-                    .setStyle(new NotificationCompat.BigTextStyle().bigText(
-                            "Android запросил подтверждение установки обновления PhotoFrame. Нажми здесь, чтобы продолжить."))
-                    .setPriority(NotificationCompat.PRIORITY_HIGH)
-                    .setAutoCancel(true)
-                    .setContentIntent(openInstaller);
-            manager.notify(NOTIFICATION_ID, notification.build());
+            showNotification(context,
+                    "Фотоальбом ТВ: нужно подтвердить обновление",
+                    "Нажми, чтобы открыть системное окно установки.",
+                    openInstaller, NOTIFICATION_ID);
         } catch (Exception e) {
-            android.util.Log.w("PhotoFrameUpdater", "Cannot show update notification", e);
+            android.util.Log.w("PhotoFrameUpdater", "Cannot show install notification", e);
         }
+    }
+
+    private static void showNotification(Context context, String title, String body,
+                                         PendingIntent contentIntent, int notificationId) {
+        NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) return;
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel channel = new NotificationChannel(CHANNEL_ID,
+                    "Обновления Фотоальбома", NotificationManager.IMPORTANCE_HIGH);
+            channel.setDescription("Сообщения о фоновых обновлениях приложения на ТВ");
+            manager.createNotificationChannel(channel);
+        }
+        NotificationCompat.Builder notification = new NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(contentIntent);
+        manager.notify(notificationId, notification.build());
     }
 }
