@@ -1,0 +1,41 @@
+name: Build Local PhotoFrame APKs
+
+on:
+  push:
+    branches:
+      - feature/local-wifi-photo-frame
+    paths:
+      - 'LocalPhotoFrame/**'
+      - '.github/workflows/local-photo-frame.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Build phone and TV APKs
+        working-directory: LocalPhotoFrame
+        run: gradle assembleDebug --stacktrace
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoFrame-Android-APKs
+          path: |
+            LocalPhotoFrame/phone/build/outputs/apk/debug/phone-debug.apk
+            LocalPhotoFrame/tv/build/outputs/apk/debug/tv-debug.apk
+          if-no-files-found: error
+          retention-days: 30

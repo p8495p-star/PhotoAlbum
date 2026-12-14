@@ -1,0 +1,403 @@
+package ru.photoframe.tv;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiManager;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.graphics.Color;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
+
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.Player;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.ui.PlayerView;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.UUID;
+
+public class MainActivity extends Activity {
+    private static final String SERVICE_TYPE = "_photoframe._tcp.";
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final List<File> slideshow = new ArrayList<>();
+    private int slideshowIndex = 0;
+    private boolean slideshowRunning = false;
+    private ImageView image;
+    private PlayerView videoView;
+    private TextView info;
+    private TextView pinView;
+    private TextView nowPlaying;
+    private ExoPlayer videoPlayer;
+    private ExoPlayer musicPlayer;
+    private LocalHttpServer server;
+    private NsdManager nsd;
+    private WifiManager.MulticastLock multicastLock;
+    private NsdManager.RegistrationListener registration;
+    private String deviceId;
+    private String pin;
+    private boolean radioPlaying = false;
+
+    private static final class Station {
+        final String name;
+        final String url;
+        Station(String name, String url) { this.name = name; this.url = url; }
+    }
+
+    private final List<Station> stations = Arrays.asList(
+            new Station("Radio Monte Carlo — основной эфир, 128 кбит/с", "https://montecarlo.hostingradio.ru/montecarlo128.mp3"),
+            new Station("Monte Carlo — Bossa Nova", "https://montecarlo.hostingradio.ru/mcbossa96.aacp"),
+            new Station("Monte Carlo — Gold Collection", "https://mc-mcgold.hostingradio.ru/mcgold96.aacp")
+    );
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        deviceId = getPreferences(MODE_PRIVATE).getString("device_id", null);
+        if (deviceId == null) {
+            deviceId = UUID.randomUUID().toString();
+            getPreferences(MODE_PRIVATE).edit().putString("device_id", deviceId).apply();
+        }
+        pin = getPreferences(MODE_PRIVATE).getString("pair_pin", null);
+        if (pin == null) {
+            pin = String.format(java.util.Locale.US, "%06d", new java.security.SecureRandom().nextInt(1000000));
+            getPreferences(MODE_PRIVATE).edit().putString("pair_pin", pin).apply();
+        }
+        buildUi();
+        startPlayers();
+        startReceiver();
+    }
+
+    private void buildUi() {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+
+        image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        image.setBackgroundColor(Color.BLACK);
+        root.addView(image, new FrameLayout.LayoutParams(-1, -1));
+
+        videoView = new PlayerView(this);
+        videoView.setUseController(false);
+        videoView.setVisibility(View.GONE);
+        root.addView(videoView, new FrameLayout.LayoutParams(-1, -1));
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(24), dp(20), dp(24), dp(22));
+        panel.setBackgroundColor(0xCC101722);
+        FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
+        root.addView(panel, panelParams);
+
+        TextView title = new TextView(this);
+        title.setText("ФОТОАЛЬБОМ ТВ");
+        title.setTextSize(22);
+        title.setTextColor(Color.WHITE);
+        title.setTypeface(null, 1);
+        panel.addView(title);
+
+        pinView = new TextView(this);
+        pinView.setText("Код подключения: " + pin + "  •  Введи его на телефоне");
+        pinView.setTextSize(17);
+        pinView.setTextColor(0xFFFFD66B);
+        pinView.setPadding(0, dp(7), 0, dp(4));
+        panel.addView(pinView);
+
+        info = new TextView(this);
+        info.setText("Ожидание телефона в той же сети Wi‑Fi…");
+        info.setTextSize(14);
+        info.setTextColor(0xFFDAE2F0);
+        info.setPadding(0, dp(4), 0, dp(12));
+        panel.addView(info);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        panel.addView(row);
+
+        Button start = button("▶ Слайдшоу");
+        start.setOnClickListener(v -> startSlideshow());
+        row.addView(start, weight());
+
+        Button stop = button("■ Стоп");
+        stop.setOnClickListener(v -> stopSlideshow());
+        row.addView(stop, weight());
+
+        Button radio = button("♫ Интернет-радио");
+        radio.setOnClickListener(v -> showStations());
+        row.addView(radio, weight());
+
+        Button music = button("♪ Моя музыка");
+        music.setOnClickListener(v -> showLocalMusic());
+        row.addView(music, weight());
+
+        nowPlaying = new TextView(this);
+        nowPlaying.setText("Добавь фотографии, видео и аудио через приложение на телефоне.");
+        nowPlaying.setTextColor(0xFFDAE2F0);
+        nowPlaying.setTextSize(14);
+        nowPlaying.setPadding(0, dp(10), 0, 0);
+        panel.addView(nowPlaying);
+
+        setContentView(root);
+        start.requestFocus();
+    }
+
+    private LinearLayout.LayoutParams weight() {
+        return new LinearLayout.LayoutParams(0, -2, 1f);
+    }
+
+    private Button button(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        return b;
+    }
+
+    private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+
+    private void startPlayers() {
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                .build();
+        musicPlayer = new ExoPlayer.Builder(this).build();
+        musicPlayer.setAudioAttributes(attrs, true);
+        musicPlayer.setRepeatMode(Player.REPEAT_MODE_ONE);
+
+        videoPlayer = new ExoPlayer.Builder(this).build();
+        videoPlayer.setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), false);
+        videoPlayer.setVolume(0f); // Video sound is muted so the selected background music continues.
+        videoPlayer.addListener(new Player.Listener() {
+            @Override public void onPlaybackStateChanged(int state) {
+                if (state == Player.STATE_ENDED && slideshowRunning) nextSlide();
+            }
+            @Override public void onPlayerError(androidx.media3.common.PlaybackException error) {
+                if (slideshowRunning) nextSlide();
+            }
+        });
+        videoView.setPlayer(videoPlayer);
+    }
+
+    private void startReceiver() {
+        try {
+            server = new LocalHttpServer(this, deviceId, pin);
+            server.start();
+            nsd = (NsdManager) getSystemService(NSD_SERVICE);
+            WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wifi != null) {
+                multicastLock = wifi.createMulticastLock("PhotoFrame-mDNS");
+                multicastLock.setReferenceCounted(false);
+                multicastLock.acquire();
+            }
+            NsdServiceInfo service = new NsdServiceInfo();
+            service.setServiceName("PhotoFrame-TV-" + deviceId.substring(0, 5));
+            service.setServiceType(SERVICE_TYPE);
+            service.setPort(LocalHttpServer.PORT);
+            registration = new NsdManager.RegistrationListener() {
+                @Override public void onRegistrationFailed(NsdServiceInfo s, int error) {
+                    runOnUiThread(() -> info.setText("Приёмник запущен, ошибка объявления ТВ в сети: " + error));
+                }
+                @Override public void onServiceRegistered(NsdServiceInfo s) {
+                    runOnUiThread(() -> info.setText("ТВ найден в домашней сети. Открой приложение на телефоне и выбери его."));
+                }
+                @Override public void onServiceUnregistered(NsdServiceInfo s) { }
+                @Override public void onUnregistrationFailed(NsdServiceInfo s, int error) { }
+            };
+            nsd.registerService(service, NsdManager.PROTOCOL_DNS_SD, registration);
+        } catch (Exception e) {
+            info.setText("Не удалось запустить Wi‑Fi-приёмник: " + e.getMessage());
+        }
+    }
+
+    private void startSlideshow() {
+        stopSlideshow();
+        slideshow.clear();
+        File media = new File(getFilesDir(), "media");
+        for (String kind : new String[]{"photo", "video"}) {
+            File folder = new File(media, kind);
+            File[] files = folder.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (f.isFile() && isSupported(f, kind)) slideshow.add(f);
+                }
+            }
+        }
+        slideshow.sort(Comparator.comparingLong(File::lastModified));
+        if (slideshow.isEmpty()) {
+            nowPlaying.setText("Пока нет фото и видео. Отправь их с телефона.");
+            return;
+        }
+        slideshowRunning = true;
+        slideshowIndex = 0;
+        showCurrent();
+    }
+
+    private boolean isSupported(File f, String kind) {
+        String n = f.getName().toLowerCase(java.util.Locale.ROOT);
+        if ("photo".equals(kind)) return n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png") || n.endsWith(".webp") || n.endsWith(".bmp") || n.endsWith(".gif");
+        return n.endsWith(".mp4") || n.endsWith(".m4v") || n.endsWith(".mkv") || n.endsWith(".webm") || n.endsWith(".mov") || n.endsWith(".3gp");
+    }
+
+    private void showCurrent() {
+        handler.removeCallbacks(nextRunnable);
+        if (!slideshowRunning || slideshow.isEmpty()) return;
+        if (slideshowIndex >= slideshow.size()) slideshowIndex = 0;
+        File file = slideshow.get(slideshowIndex);
+        String n = file.getName().toLowerCase(java.util.Locale.ROOT);
+        boolean video = n.endsWith(".mp4") || n.endsWith(".m4v") || n.endsWith(".mkv") || n.endsWith(".webm") || n.endsWith(".mov") || n.endsWith(".3gp");
+        if (video) {
+            image.setVisibility(View.GONE);
+            videoView.setVisibility(View.VISIBLE);
+            videoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)));
+            videoPlayer.prepare();
+            videoPlayer.play();
+            nowPlaying.setText("Видео: " + file.getName() + "  •  фоновая музыка продолжает играть");
+        } else {
+            videoPlayer.stop();
+            videoView.setVisibility(View.GONE);
+            image.setVisibility(View.VISIBLE);
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = 1;
+            image.setImageBitmap(BitmapFactory.decodeFile(file.getAbsolutePath(), opts));
+            nowPlaying.setText("Фото " + (slideshowIndex + 1) + " из " + slideshow.size() + ": " + file.getName());
+            handler.postDelayed(nextRunnable, 9000);
+        }
+    }
+
+    private final Runnable nextRunnable = this::nextSlide;
+
+    private void nextSlide() {
+        if (!slideshowRunning || slideshow.isEmpty()) return;
+        slideshowIndex = (slideshowIndex + 1) % slideshow.size();
+        showCurrent();
+    }
+
+    private void previousSlide() {
+        if (!slideshowRunning || slideshow.isEmpty()) return;
+        slideshowIndex = (slideshowIndex - 1 + slideshow.size()) % slideshow.size();
+        showCurrent();
+    }
+
+    private void stopSlideshow() {
+        slideshowRunning = false;
+        handler.removeCallbacks(nextRunnable);
+        if (videoPlayer != null) videoPlayer.stop();
+        if (videoView != null) videoView.setVisibility(View.GONE);
+        if (image != null) image.setVisibility(View.VISIBLE);
+        if (nowPlaying != null) nowPlaying.setText("Слайдшоу остановлено.");
+    }
+
+    private void showStations() {
+        String[] names = new String[stations.size() + 1];
+        for (int i = 0; i < stations.size(); i++) names[i] = stations.get(i).name;
+        names[names.length - 1] = "Добавить поток вручную…";
+        new AlertDialog.Builder(this).setTitle("Интернет-радио Monte Carlo")
+                .setItems(names, (dialog, which) -> {
+                    if (which == stations.size()) {
+                        addCustomStation();
+                    } else {
+                        Station station = stations.get(which);
+                        playMusic(station.url, station.name);
+                    }
+                }).show();
+    }
+
+    private void addCustomStation() {
+        EditText url = new EditText(this);
+        url.setHint("https://адрес-потока");
+        url.setSingleLine(true);
+        new AlertDialog.Builder(this).setTitle("Добавить интернет-радио")
+                .setMessage("Вставь прямой URL аудиопотока (MP3, AAC или HLS).")
+                .setView(url)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Слушать", (d, w) -> {
+                    String stream = url.getText().toString().trim();
+                    if (stream.startsWith("http://") || stream.startsWith("https://")) playMusic(stream, "Пользовательский поток");
+                    else nowPlaying.setText("Нужен прямой адрес потока http или https.");
+                }).show();
+    }
+
+    private void showLocalMusic() {
+        File folder = new File(new File(getFilesDir(), "media"), "music");
+        File[] files = folder.listFiles();
+        List<File> tracks = new ArrayList<>();
+        if (files != null) for (File f : files) if (f.isFile()) tracks.add(f);
+        if (tracks.isEmpty()) {
+            nowPlaying.setText("Музыка не загружена. Отправь MP3/M4A/FLAC с телефона.");
+            return;
+        }
+        String[] names = new String[tracks.size()];
+        for (int i = 0; i < tracks.size(); i++) names[i] = tracks.get(i).getName();
+        new AlertDialog.Builder(this).setTitle("Моя музыка")
+                .setItems(names, (dialog, which) -> playMusic(Uri.fromFile(tracks.get(which)).toString(), tracks.get(which).getName()))
+                .show();
+    }
+
+    private void playMusic(String url, String title) {
+        try {
+            musicPlayer.setMediaItem(MediaItem.fromUri(url));
+            musicPlayer.prepare();
+            musicPlayer.play();
+            radioPlaying = true;
+            nowPlaying.setText("♫ Играет: " + title + "  •  звук остаётся фоном при смене фото");
+        } catch (Exception e) {
+            nowPlaying.setText("Не удалось запустить поток: " + e.getMessage());
+        }
+    }
+
+    @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            if (slideshowRunning) { nextSlide(); return true; }
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+            if (slideshowRunning) { previousSlide(); return true; }
+        }
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+            toggleMusic();
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK && slideshowRunning) {
+            stopSlideshow();
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    private void toggleMusic() {
+        if (musicPlayer == null) return;
+        if (musicPlayer.isPlaying()) musicPlayer.pause(); else musicPlayer.play();
+    }
+
+    @Override protected void onDestroy() {
+        stopSlideshow();
+        if (musicPlayer != null) { musicPlayer.release(); musicPlayer = null; }
+        if (videoView != null) videoView.setPlayer(null);
+        if (videoPlayer != null) { videoPlayer.release(); videoPlayer = null; }
+        if (nsd != null && registration != null) {
+            try { nsd.unregisterService(registration); } catch (Exception ignored) { }
+        }
+        if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
+        if (server != null) server.stop();
+        super.onDestroy();
+    }
+}

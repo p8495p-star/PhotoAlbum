@@ -1,0 +1,429 @@
+package ru.photoframe.phone;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.OpenableColumns;
+import android.provider.Settings;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends Activity {
+    private static final String SERVICE_TYPE = "_photoframe._tcp.";
+    private static final int PICK_FILES = 4102;
+
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final List<TvDevice> devices = new ArrayList<>();
+    private NsdManager nsd;
+    private NsdManager.DiscoveryListener discovery;
+    private TvDevice selected;
+    private String selectedDeviceId;
+    private String selectedToken;
+    private LinearLayout list;
+    private TextView status;
+    private TextView selectedLabel;
+    private Button sendButton;
+    private boolean discovering = false;
+
+    private static final class TvDevice {
+        final String name;
+        final String host;
+        final int port;
+        TvDevice(String name, String host, int port) {
+            this.name = name;
+            this.host = host;
+            this.port = port;
+        }
+        String base() { return "http://" + host + ":" + port; }
+    }
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        buildUi();
+        nsd = (NsdManager) getSystemService(NSD_SERVICE);
+        startDiscovery();
+    }
+
+    private void buildUi() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(20), dp(18), dp(20), dp(28));
+        root.setBackgroundColor(0xFFF4F6FA);
+        scroll.addView(root);
+
+        TextView title = new TextView(this);
+        title.setText("Фотоальбом");
+        title.setTextSize(28);
+        title.setTextColor(0xFF172033);
+        title.setTypeface(null, 1);
+        root.addView(title);
+
+        TextView subtitle = new TextView(this);
+        subtitle.setText("Передача фото, видео и музыки на телевизор по домашнему Wi‑Fi. QR-код и облако не нужны.");
+        subtitle.setTextSize(15);
+        subtitle.setTextColor(0xFF5C667A);
+        subtitle.setPadding(0, dp(6), 0, dp(18));
+        root.addView(subtitle);
+
+        status = new TextView(this);
+        status.setText("Ищем телевизоры в сети…");
+        status.setTextSize(14);
+        status.setTextColor(0xFF45536B);
+        root.addView(status);
+
+        Button refresh = button("Найти телевизоры");
+        refresh.setOnClickListener(v -> {
+            devices.clear();
+            list.removeAllViews();
+            startDiscovery();
+            status.setText("Повторный поиск устройств…");
+        });
+        root.addView(refresh);
+
+        list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        root.addView(list);
+
+        selectedLabel = new TextView(this);
+        selectedLabel.setText("Телевизор не выбран");
+        selectedLabel.setTextColor(0xFF172033);
+        selectedLabel.setTextSize(16);
+        selectedLabel.setPadding(0, dp(20), 0, dp(8));
+        root.addView(selectedLabel);
+
+        sendButton = button("Выбрать фото, видео или музыку");
+        sendButton.setEnabled(false);
+        sendButton.setOnClickListener(v -> pickFiles());
+        root.addView(sendButton);
+
+        TextView note = new TextView(this);
+        note.setText("При первом подключении введи код, который показан на экране ТВ. После сопряжения телефон запомнит телевизор. Передача идёт напрямую по локальной сети.");
+        note.setTextSize(13);
+        note.setTextColor(0xFF68758A);
+        note.setPadding(0, dp(14), 0, 0);
+        root.addView(note);
+
+        setContentView(scroll);
+    }
+
+    private Button button(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        return b;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void startDiscovery() {
+        if (nsd == null || discovering) return;
+        discovery = new NsdManager.DiscoveryListener() {
+            @Override public void onDiscoveryStarted(String type) { discovering = true; }
+            @Override public void onServiceFound(NsdServiceInfo service) {
+                if (!SERVICE_TYPE.equals(service.getServiceType())) return;
+                nsd.resolveService(service, new NsdManager.ResolveListener() {
+                    @Override public void onResolveFailed(NsdServiceInfo info, int error) { }
+                    @Override public void onServiceResolved(NsdServiceInfo info) {
+                        if (info.getHost() == null || info.getPort() <= 0) return;
+                        String host = info.getHost().getHostAddress();
+                        if (host == null) return;
+                        TvDevice device = new TvDevice(info.getServiceName(), host, info.getPort());
+                        runOnUiThread(() -> addDevice(device));
+                    }
+                });
+            }
+            @Override public void onServiceLost(NsdServiceInfo service) {
+                runOnUiThread(() -> status.setText("Поиск продолжается…"));
+            }
+            @Override public void onDiscoveryStopped(String type) { discovering = false; }
+            @Override public void onStartDiscoveryFailed(String type, int error) {
+                discovering = false;
+                runOnUiThread(() -> status.setText("Не удалось запустить поиск. Проверь Wi‑Fi."));
+                try { nsd.stopServiceDiscovery(this); } catch (Exception ignored) { }
+            }
+            @Override public void onStopDiscoveryFailed(String type, int error) {
+                try { nsd.stopServiceDiscovery(this); } catch (Exception ignored) { }
+            }
+        };
+        try {
+            nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discovery);
+            discovering = true;
+        } catch (Exception e) {
+            status.setText("Ошибка поиска: " + e.getMessage());
+        }
+    }
+
+    private void addDevice(TvDevice device) {
+        for (TvDevice d : devices) {
+            if (d.host.equals(device.host) && d.port == device.port) return;
+        }
+        devices.add(device);
+        status.setText("Найдено телевизоров: " + devices.size());
+        Button b = button("📺 " + device.name + "  •  " + device.host);
+        b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        list.addView(b);
+        b.setOnClickListener(v -> connect(device));
+    }
+
+    private void connect(TvDevice device) {
+        status.setText("Подключаемся к " + device.name + "…");
+        io.execute(() -> {
+            try {
+                JSONObject info = requestJson(device.base() + "/api/info", null, null);
+                String deviceId = info.optString("deviceId");
+                if (deviceId.isEmpty()) throw new IllegalStateException("Телевизор не вернул идентификатор");
+                String token = getPreferences(MODE_PRIVATE).getString("token_" + deviceId, null);
+                if (token != null && !token.isEmpty()) {
+                    runOnUiThread(() -> setSelected(device, deviceId, token));
+                } else {
+                    runOnUiThread(() -> askPin(device, deviceId));
+                }
+            } catch (Exception e) {
+                runOnUiThread(() -> status.setText("Не удалось подключиться: " + e.getMessage()));
+            }
+        });
+    }
+
+    private void askPin(TvDevice device, String deviceId) {
+        EditText code = new EditText(this);
+        code.setHint("6 цифр с экрана телевизора");
+        code.setInputType(2);
+        new AlertDialog.Builder(this)
+                .setTitle("Сопряжение с телевизором")
+                .setMessage("Введи код, показанный на экране ТВ. Это потребуется только один раз.")
+                .setView(code)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Подключить", (dialog, which) -> {
+                    String pin = code.getText().toString().trim();
+                    if (pin.length() != 6) {
+                        Toast.makeText(this, "Нужно ввести 6 цифр", Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    pair(device, deviceId, pin);
+                }).show();
+    }
+
+    private void pair(TvDevice device, String deviceId, String pin) {
+        status.setText("Подтверждаем сопряжение…");
+        io.execute(() -> {
+            try {
+                String url = device.base() + "/api/pair?pin=" + enc(pin)
+                        + "&deviceId=" + enc(androidId())
+                        + "&deviceName=" + enc(android.os.Build.MODEL);
+                JSONObject result = requestJson(url, null, null);
+                String token = result.optString("token");
+                if (token.isEmpty()) throw new IllegalStateException(result.optString("error", "Код не принят"));
+                getPreferences(MODE_PRIVATE).edit().putString("token_" + deviceId, token).apply();
+                runOnUiThread(() -> setSelected(device, deviceId, token));
+            } catch (Exception e) {
+                runOnUiThread(() -> status.setText("Сопряжение не выполнено: " + e.getMessage()));
+            }
+        });
+    }
+
+    private String androidId() {
+        String id = Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID);
+        return id == null ? "android-phone" : id;
+    }
+
+    private void setSelected(TvDevice device, String deviceId, String token) {
+        selected = device;
+        selectedDeviceId = deviceId;
+        selectedToken = token;
+        selectedLabel.setText("Подключено: " + device.name);
+        sendButton.setEnabled(true);
+        status.setText("Готов к передаче. Выбери файлы.");
+    }
+
+    private void pickFiles() {
+        if (selected == null || selectedToken == null) return;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*", "audio/*", "application/vnd.apple.mpegurl", "audio/x-mpegurl"});
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        startActivityForResult(intent, PICK_FILES);
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != PICK_FILES || resultCode != RESULT_OK || data == null || selected == null) return;
+        List<Uri> uris = new ArrayList<>();
+        if (data.getClipData() != null) {
+            for (int i = 0; i < data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (uris.isEmpty()) return;
+        TvDevice target = selected;
+        String token = selectedToken;
+        status.setText("Подготовка " + uris.size() + " файлов…");
+        io.execute(() -> uploadAll(target, token, uris));
+    }
+
+    private void uploadAll(TvDevice target, String token, List<Uri> uris) {
+        int ok = 0;
+        List<String> errors = new ArrayList<>();
+        for (int i = 0; i < uris.size(); i++) {
+            Uri uri = uris.get(i);
+            try {
+                String name = displayName(uri);
+                String mime = getContentResolver().getType(uri);
+                if (mime == null) mime = "application/octet-stream";
+                String kind = kindFor(mime, name);
+                if (kind == null) {
+                    errors.add(name + ": неподдерживаемый тип");
+                    continue;
+                }
+                runOnUiThread(() -> status.setText("Отправка " + (okCount.get() + 1) + " из " + uris.size() + "…"));
+                uploadOne(target, token, uri, name, mime, kind);
+                ok++;
+            } catch (Exception e) {
+                errors.add(displayNameSafe(uri) + ": " + e.getMessage());
+            }
+        }
+        final int uploaded = ok;
+        final String errorText = errors.isEmpty() ? "" : "\nОшибки: " + String.join("; ", errors);
+        runOnUiThread(() -> status.setText("Передано: " + uploaded + " из " + uris.size() + errorText));
+    }
+
+    private final java.util.concurrent.atomic.AtomicInteger okCount = new java.util.concurrent.atomic.AtomicInteger(0);
+
+    private String displayNameSafe(Uri uri) {
+        try { return displayName(uri); } catch (Exception e) { return uri.toString(); }
+    }
+
+    private String displayName(Uri uri) throws Exception {
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (i >= 0) return c.getString(i);
+            }
+        }
+        String last = uri.getLastPathSegment();
+        return last == null ? "file_" + System.currentTimeMillis() : last;
+    }
+
+    private String kindFor(String mime, String name) {
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (mime.startsWith("image/")) return "photo";
+        if (mime.startsWith("video/")) return "video";
+        if (mime.startsWith("audio/")) return "music";
+        if (lower.endsWith(".m3u") || lower.endsWith(".m3u8")) return "playlist";
+        return null;
+    }
+
+    private void uploadOne(TvDevice target, String token, Uri uri, String name, String mime, String kind) throws Exception {
+        long size = -1;
+        android.content.res.AssetFileDescriptor afd = null;
+        try {
+            afd = getContentResolver().openAssetFileDescriptor(uri, "r");
+            if (afd != null) size = afd.getLength();
+        } catch (Exception ignored) { }
+        File temp = null;
+        if (size < 0) {
+            temp = new File(getCacheDir(), "send_" + System.nanoTime());
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 OutputStream out = new FileOutputStream(temp)) {
+                if (in == null) throw new IllegalStateException("Не удалось открыть файл");
+                byte[] buffer = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+            }
+            size = temp.length();
+        }
+        if (afd != null) try { afd.close(); } catch (Exception ignored) { }
+
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(target.base() + "/api/upload");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(180000);
+            conn.setRequestProperty("X-Frame-Token", token);
+            conn.setRequestProperty("X-File-Name", enc(name));
+            conn.setRequestProperty("X-File-Kind", kind);
+            conn.setRequestProperty("Content-Type", mime);
+            conn.setFixedLengthStreamingMode(size);
+            try (InputStream in = temp != null ? new java.io.FileInputStream(temp) : getContentResolver().openInputStream(uri);
+                 OutputStream out = conn.getOutputStream()) {
+                if (in == null) throw new IllegalStateException("Не удалось открыть файл");
+                byte[] buffer = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+            }
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) throw new IllegalStateException("ТВ ответил HTTP " + code);
+        } finally {
+            if (conn != null) conn.disconnect();
+            if (temp != null) temp.delete();
+        }
+    }
+
+    private JSONObject requestJson(String url, String token, String method) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(15000);
+            if (method != null) conn.setRequestMethod(method);
+            if (token != null) conn.setRequestProperty("X-Frame-Token", token);
+            int code = conn.getResponseCode();
+            InputStream in = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
+            byte[] data = in == null ? new byte[0] : readAll(in);
+            JSONObject json = new JSONObject(new String(data, StandardCharsets.UTF_8));
+            if (code < 200 || code >= 300) throw new IllegalStateException(json.optString("error", "HTTP " + code));
+            return json;
+        } finally { conn.disconnect(); }
+    }
+
+    private byte[] readAll(InputStream in) throws Exception {
+        try (InputStream input = in; java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream()) {
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = input.read(b)) != -1) out.write(b, 0, n);
+            return out.toByteArray();
+        }
+    }
+
+    private String enc(String s) {
+        try { return URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; }
+    }
+
+    @Override protected void onDestroy() {
+        if (discovering && nsd != null && discovery != null) {
+            try { nsd.stopServiceDiscovery(discovery); } catch (Exception ignored) { }
+        }
+        io.shutdownNow();
+        super.onDestroy();
+    }
+}
