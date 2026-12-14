@@ -10,6 +10,7 @@ import android.os.Build;
 
 import androidx.annotation.NonNull;
 import androidx.work.Constraints;
+import androidx.work.Data;
 import androidx.work.NetworkType;
 import androidx.work.Worker;
 import androidx.work.WorkerParameters;
@@ -31,6 +32,12 @@ public final class PhotoFrameUpdateWorker extends Worker {
     private static final String RELEASES_API =
             "https://api.github.com/repos/p8495p-star/PhotoAlbum/releases?per_page=50";
     private static final String TAG_PREFIX = "photoframe-v";
+    public static final String INPUT_MANUAL_CHECK = "manual_check";
+    public static final String OUTPUT_RESULT = "update_result";
+    public static final String OUTPUT_VERSION = "update_version";
+    public static final String RESULT_UPDATE_READY = "update_ready";
+    public static final String RESULT_UP_TO_DATE = "up_to_date";
+    public static final String RESULT_ERROR = "error";
     private static final long MAX_APK_BYTES = 180L * 1024L * 1024L;
 
     public PhotoFrameUpdateWorker(@NonNull Context context, @NonNull WorkerParameters params) {
@@ -40,35 +47,59 @@ public final class PhotoFrameUpdateWorker extends Worker {
     @NonNull
     @Override
     public Result doWork() {
+        boolean manualCheck = getInputData().getBoolean(INPUT_MANUAL_CHECK, false);
         File apk = new File(getApplicationContext().getCacheDir(), "photoframe-tv-auto-update.apk");
         try {
             JSONObject release = findLatestRelease();
             String tag = release.optString("tag_name", "");
-            if (!tag.startsWith(TAG_PREFIX)) return Result.success();
+            if (!tag.startsWith(TAG_PREFIX)) {
+                return manualCheck
+                        ? Result.failure(resultData(RESULT_ERROR, "", "В GitHub не найден релиз PhotoFrame."))
+                        : Result.success();
+            }
 
             long installedCode = installedVersionCode();
             String assetUrl = findTvApkUrl(release);
-            if (assetUrl == null) return Result.success();
+            if (assetUrl == null) {
+                return manualCheck
+                        ? Result.failure(resultData(RESULT_ERROR, "", "В релизе отсутствует photoframe-tv.apk."))
+                        : Result.success();
+            }
 
             download(assetUrl, apk);
             PackageInfo archived = getApplicationContext().getPackageManager()
                     .getPackageArchiveInfo(apk.getAbsolutePath(), 0);
             if (archived == null || !getApplicationContext().getPackageName().equals(archived.packageName)) {
                 apk.delete();
-                return Result.failure();
+                return manualCheck
+                        ? Result.failure(resultData(RESULT_ERROR, "", "Скачанный файл не является APK Фотоальбома ТВ."))
+                        : Result.failure();
             }
 
             long newCode = versionCode(archived);
             if (newCode <= installedCode) {
                 apk.delete();
+                if (manualCheck) {
+                    String installedVersion = installedVersionName();
+                    return Result.success(resultData(RESULT_UP_TO_DATE, installedVersion,
+                            "На телевизоре уже установлена последняя версия " + installedVersion + "."));
+                }
                 return Result.success();
             }
 
             android.content.SharedPreferences prefs = getApplicationContext()
                     .getSharedPreferences("photoframe_updates", Context.MODE_PRIVATE);
             long pendingCode = prefs.getLong("pending_version_code", 0L);
-            if (pendingCode >= newCode && pendingCode > installedCode) {
+            if (!manualCheck && pendingCode >= newCode && pendingCode > installedCode) {
                 return Result.success();
+            }
+
+            if (manualCheck) {
+                prefs.edit().putLong("pending_version_code", newCode)
+                        .putBoolean("pending_install_permission", true).apply();
+                return Result.success(resultData(RESULT_UPDATE_READY,
+                        archived.versionName == null ? "новая версия" : archived.versionName,
+                        "Найдено обновление Фотоальбома ТВ."));
             }
 
             if (Build.VERSION.SDK_INT >= 26
@@ -84,12 +115,34 @@ public final class PhotoFrameUpdateWorker extends Worker {
         } catch (java.io.IOException e) {
             android.util.Log.w("PhotoFrameUpdater", "Background update check/download failed", e);
             apk.delete();
+            if (manualCheck) {
+                String message = e.getMessage() == null ? "Ошибка сети или GitHub." : e.getMessage();
+                return Result.failure(resultData(RESULT_ERROR, "", message));
+            }
             return Result.retry();
         } catch (Exception e) {
             android.util.Log.e("PhotoFrameUpdater", "Background update failed", e);
             apk.delete();
+            if (manualCheck) {
+                String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                return Result.failure(resultData(RESULT_ERROR, "", message));
+            }
             return Result.failure();
         }
+    }
+
+    private Data resultData(String result, String version, String message) {
+        return new Data.Builder()
+                .putString(OUTPUT_RESULT, result)
+                .putString(OUTPUT_VERSION, version)
+                .putString("message", message)
+                .build();
+    }
+
+    private String installedVersionName() throws Exception {
+        PackageInfo info = getApplicationContext().getPackageManager()
+                .getPackageInfo(getApplicationContext().getPackageName(), 0);
+        return info.versionName == null ? "неизвестно" : info.versionName;
     }
 
     private JSONObject findLatestRelease() throws Exception {
@@ -116,7 +169,7 @@ public final class PhotoFrameUpdateWorker extends Worker {
                     best = item;
                 }
             }
-            if (best == null) throw new java.io.IOException("No published PhotoFrame release found");
+            if (best == null) throw new java.io.IOException("Не найден опубликованный релиз PhotoFrame.");
             return best;
         } finally {
             conn.disconnect();

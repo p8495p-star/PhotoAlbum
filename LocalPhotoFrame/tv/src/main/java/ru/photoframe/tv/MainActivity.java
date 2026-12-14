@@ -37,6 +37,9 @@ import androidx.media3.common.C;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.PlayerView;
 import androidx.core.content.FileProvider;
+import androidx.lifecycle.Observer;
+import androidx.work.WorkInfo;
+import androidx.work.WorkManager;
 
 import java.io.File;
 import java.io.BufferedReader;
@@ -727,16 +730,95 @@ public class MainActivity extends Activity {
                             "Интервал смены фотографий: " + slideshowIntervalSeconds + " сек.");
                     choiceDialog.dismiss();
                 })
-                .setPositiveButton("Проверить обновления", (d, which) -> {
-                    PhotoFrameAutoUpdateScheduler.checkNow(getApplicationContext());
-                    Toast.makeText(this,
-                            "Проверка обновлений GitHub запущена. Если найдена новая версия, Android покажет установку.",
-                            Toast.LENGTH_LONG).show();
-                })
+                .setPositiveButton("Проверить обновления", (d, which) -> checkForUpdatesManually())
                 .setNegativeButton("Закрыть", null)
                 .create();
         dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
         dialog.show();
+    }
+
+    private void checkForUpdatesManually() {
+        java.util.UUID workId = PhotoFrameAutoUpdateScheduler.checkNow(getApplicationContext());
+        WorkManager workManager = WorkManager.getInstance(getApplicationContext());
+
+        AlertDialog progress = new AlertDialog.Builder(this)
+                .setTitle("Проверка обновлений")
+                .setMessage("Подключаемся к GitHub и проверяем версию телевизора…")
+                .setNegativeButton("Скрыть", null)
+                .create();
+        progress.show();
+
+        Observer<WorkInfo> observer = new Observer<WorkInfo>() {
+            @Override public void onChanged(WorkInfo info) {
+                if (info == null || !info.getState().isFinished()) return;
+                workManager.getWorkInfoByIdLiveData(workId).removeObserver(this);
+                if (progress.isShowing()) progress.dismiss();
+                if (isFinishing() || Build.VERSION.SDK_INT >= 17 && isDestroyed()) return;
+
+                String result = info.getOutputData().getString(PhotoFrameUpdateWorker.OUTPUT_RESULT);
+                String version = info.getOutputData().getString(PhotoFrameUpdateWorker.OUTPUT_VERSION);
+                String message = info.getOutputData().getString("message");
+
+                if (info.getState() == WorkInfo.State.SUCCEEDED
+                        && PhotoFrameUpdateWorker.RESULT_UPDATE_READY.equals(result)) {
+                    pendingUpdateFile = new File(getCacheDir(), "photoframe-tv-auto-update.apk");
+                    if (!pendingUpdateFile.isFile() || pendingUpdateFile.length() < 4096) {
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Ошибка обновления")
+                                .setMessage("GitHub сообщил об обновлении, но APK не найден в памяти телевизора. Повтори проверку.")
+                                .setPositiveButton("ОК", null)
+                                .show();
+                        return;
+                    }
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("Найдено обновление " + (version == null ? "" : version))
+                            .setMessage("Новая версия Фотоальбома ТВ скачана. Сейчас установлена версия "
+                                    + getInstalledVersionLabel() + ". Установить обновление?")
+                            .setNegativeButton("Позже", (d, which) -> {
+                                getSharedPreferences("photoframe_updates", MODE_PRIVATE).edit()
+                                        .putBoolean("pending_install_permission", true).apply();
+                            })
+                            .setPositiveButton("Установить", (d, which) -> {
+                                getSharedPreferences("photoframe_updates", MODE_PRIVATE).edit()
+                                        .remove("pending_install_permission").apply();
+                                launchTvInstaller();
+                            })
+                            .show();
+                    return;
+                }
+
+                String finalMessage;
+                if (info.getState() == WorkInfo.State.SUCCEEDED
+                        && PhotoFrameUpdateWorker.RESULT_UP_TO_DATE.equals(result)) {
+                    finalMessage = message == null || message.isEmpty()
+                            ? "На телевизоре установлена последняя версия " + getInstalledVersionLabel() + "."
+                            : message;
+                } else if (info.getState() == WorkInfo.State.SUCCEEDED) {
+                    finalMessage = message == null || message.isEmpty()
+                            ? "Проверка завершена. Новых обновлений нет."
+                            : message;
+                } else {
+                    finalMessage = message == null || message.isEmpty()
+                            ? "Не удалось проверить обновления. Проверь подключение к интернету и повтори попытку."
+                            : "Ошибка проверки обновлений: " + message;
+                }
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Результат проверки")
+                        .setMessage(finalMessage)
+                        .setPositiveButton("ОК", null)
+                        .show();
+            }
+        };
+        workManager.getWorkInfoByIdLiveData(workId).observeForever(observer);
+    }
+
+    private String getInstalledVersionLabel() {
+        try {
+            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return info.versionName == null ? "неизвестно" : info.versionName;
+        } catch (Exception ignored) {
+            return "неизвестно";
+        }
     }
 
     private void applyRandomTransition() {

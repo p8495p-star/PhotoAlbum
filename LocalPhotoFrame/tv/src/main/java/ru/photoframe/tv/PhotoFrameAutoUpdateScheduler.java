@@ -4,6 +4,7 @@ import android.content.Context;
 
 import androidx.work.BackoffPolicy;
 import androidx.work.Constraints;
+import androidx.work.Data;
 import androidx.work.ExistingPeriodicWorkPolicy;
 import androidx.work.ExistingWorkPolicy;
 import androidx.work.NetworkType;
@@ -11,6 +12,7 @@ import androidx.work.OneTimeWorkRequest;
 import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 public final class PhotoFrameAutoUpdateScheduler {
@@ -19,16 +21,20 @@ public final class PhotoFrameAutoUpdateScheduler {
 
     private PhotoFrameAutoUpdateScheduler() { }
 
-    public static void checkNow(Context context) {
+    public static UUID checkNow(Context context) {
         Constraints constraints = new Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build();
         OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(PhotoFrameUpdateWorker.class)
+                .setInputData(new Data.Builder()
+                        .putBoolean(PhotoFrameUpdateWorker.INPUT_MANUAL_CHECK, true)
+                        .build())
                 .setConstraints(constraints)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
                 .build();
         WorkManager.getInstance(context).enqueueUniqueWork(
-                "photoframe-manual-update-check", ExistingWorkPolicy.KEEP, request);
+                "photoframe-manual-update-check", ExistingWorkPolicy.REPLACE, request);
+        return request.getId();
     }
 
     public static void schedule(Context context) {

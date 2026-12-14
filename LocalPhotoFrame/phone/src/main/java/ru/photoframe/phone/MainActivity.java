@@ -317,9 +317,10 @@ public class MainActivity extends Activity {
     }
 
     private void performUpdate() {
-        status.setText("Проверяем обновления на GitHub…");
+        status.setText("Проверяем обновления телефона и телевизора на GitHub…");
         io.execute(() -> {
             File phoneApk = null;
+            File tvApk = null;
             try {
                 JSONObject release = findLatestPhotoFrameRelease();
                 String tag = release.optString("tag_name", "");
@@ -327,49 +328,91 @@ public class MainActivity extends Activity {
                     throw new IllegalStateException("В GitHub найден некорректный релиз PhotoFrame.");
                 }
                 String remoteVersion = tag.substring("photoframe-v".length());
+                StringBuilder report = new StringBuilder();
 
-                PackageInfo installed;
+                PackageInfo installedPhone;
                 try {
-                    installed = getPackageManager().getPackageInfo(getPackageName(), 0);
+                    installedPhone = getPackageManager().getPackageInfo(getPackageName(), 0);
                 } catch (Exception e) {
                     throw new IllegalStateException("Не удалось определить установленную версию телефона.", e);
                 }
-                String installedPhoneVersion = installed.versionName == null ? "0" : installed.versionName;
+                String installedPhoneVersion = installedPhone.versionName == null ? "0" : installedPhone.versionName;
+                long installedPhoneCode = Build.VERSION.SDK_INT >= 28
+                        ? installedPhone.getLongVersionCode() : installedPhone.versionCode;
 
-                if (compareVersions(remoteVersion, installedPhoneVersion) <= 0) {
-                    final String report = "Телефон уже обновлён: " + installedPhoneVersion
-                            + "\nТелевизор проверяет GitHub самостоятельно в фоновом режиме.";
-                    runOnUiThread(() -> {
-                        status.setText(report);
-                        Toast.makeText(this, "На телефоне установлена последняя версия.", Toast.LENGTH_LONG).show();
-                    });
-                    return;
+                if (compareVersions(remoteVersion, installedPhoneVersion) > 0) {
+                    String asset = releaseAsset(release, "photoframe-phone.apk");
+                    phoneApk = new File(getCacheDir(), "photoframe-phone-update.apk");
+                    downloadToFile(asset, phoneApk);
+
+                    PackageInfo archive = getPackageManager().getPackageArchiveInfo(phoneApk.getAbsolutePath(), 0);
+                    if (archive == null || !getPackageName().equals(archive.packageName)) {
+                        throw new IllegalStateException("Скачанный файл не является APK Фотоальбома для телефона.");
+                    }
+                    String archiveVersion = archive.versionName == null ? "0" : archive.versionName;
+                    long archiveCode = Build.VERSION.SDK_INT >= 28
+                            ? archive.getLongVersionCode() : archive.versionCode;
+                    if (compareVersions(archiveVersion, remoteVersion) != 0
+                            || archiveCode <= installedPhoneCode) {
+                        throw new IllegalStateException("Версия APK телефона не совпадает с опубликованным релизом.");
+                    }
+                    report.append("Телефон: подготовлено обновление ").append(archiveVersion)
+                            .append(" (сейчас ").append(installedPhoneVersion).append(").\n");
+                } else {
+                    report.append("Телефон: последняя версия ").append(installedPhoneVersion).append(".\n");
                 }
 
-                String asset = releaseAsset(release, "photoframe-phone.apk");
-                phoneApk = new File(getCacheDir(), "photoframe-phone-update.apk");
-                downloadToFile(asset, phoneApk);
+                TvDevice target = selected;
+                String token = selectedToken;
+                if (target == null || token == null || token.isEmpty()) {
+                    report.append("Телевизор: не подключён. Выбери телевизор на главном экране, чтобы передать обновление.\n");
+                } else {
+                    try {
+                        JSONObject tvInfo = requestJson(target.base() + "/api/info", null, null);
+                        String installedTvVersion = tvInfo.optString("versionName", "0");
+                        long installedTvCode = tvInfo.optLong("versionCode", 0L);
 
-                PackageInfo archive = getPackageManager().getPackageArchiveInfo(phoneApk.getAbsolutePath(), 0);
-                if (archive == null || !getPackageName().equals(archive.packageName)) {
-                    phoneApk.delete();
-                    throw new IllegalStateException("Скачанный файл не является APK Фотоальбома для телефона.");
-                }
-                String archiveVersion = archive.versionName == null ? "0" : archive.versionName;
-                if (compareVersions(archiveVersion, remoteVersion) != 0
-                        || compareVersions(archiveVersion, installedPhoneVersion) <= 0) {
-                    phoneApk.delete();
-                    throw new IllegalStateException("Версия скачанного APK не совпадает с опубликованным релизом.");
+                        if (compareVersions(remoteVersion, installedTvVersion) > 0) {
+                            String tvAsset = releaseAsset(release, "photoframe-tv.apk");
+                            tvApk = new File(getCacheDir(), "photoframe-tv-update.apk");
+                            downloadToFile(tvAsset, tvApk);
+
+                            PackageInfo tvArchive = getPackageManager()
+                                    .getPackageArchiveInfo(tvApk.getAbsolutePath(), 0);
+                            if (tvArchive == null || !"ru.photoframe.tv".equals(tvArchive.packageName)) {
+                                throw new IllegalStateException("GitHub вернул некорректный APK телевизора.");
+                            }
+                            String archiveTvVersion = tvArchive.versionName == null ? "0" : tvArchive.versionName;
+                            long archiveTvCode = Build.VERSION.SDK_INT >= 28
+                                    ? tvArchive.getLongVersionCode() : tvArchive.versionCode;
+                            if (compareVersions(archiveTvVersion, remoteVersion) != 0
+                                    || archiveTvCode <= installedTvCode) {
+                                throw new IllegalStateException("APK ТВ не новее установленной версии или не совпадает с релизом.");
+                            }
+
+                            uploadTvUpdate(target, token, tvApk);
+                            report.append("Телевизор: отправлено обновление ").append(archiveTvVersion)
+                                    .append(" на ").append(target.name)
+                                    .append(". Подтверди установку в окне на экране ТВ.\n");
+                        } else {
+                            report.append("Телевизор: последняя версия ").append(installedTvVersion).append(".\n");
+                        }
+                    } catch (Exception tvError) {
+                        String reason = tvError.getMessage() == null
+                                ? tvError.getClass().getSimpleName() : tvError.getMessage();
+                        report.append("Телевизор: ошибка проверки/передачи — ").append(reason).append(".\n");
+                    }
                 }
 
                 final File finalPhoneApk = phoneApk;
-                final String report = "Найдена версия: " + remoteVersion
-                        + "\nУстановлена на телефоне: " + installedPhoneVersion
-                        + "\nAPK телефона скачан."
-                        + "\nТелевизор проверяет GitHub и обновляется отдельно в фоне.";
+                final String finalReport = report.toString().trim();
                 runOnUiThread(() -> {
-                    status.setText(report);
-                    installPhoneUpdate(finalPhoneApk);
+                    status.setText(finalReport);
+                    if (finalPhoneApk != null) {
+                        installPhoneUpdate(finalPhoneApk);
+                    } else {
+                        Toast.makeText(this, finalReport, Toast.LENGTH_LONG).show();
+                    }
                 });
             } catch (Exception e) {
                 if (phoneApk != null) phoneApk.delete();
@@ -378,6 +421,8 @@ public class MainActivity extends Activity {
                     status.setText("Не удалось обновить: " + message);
                     Toast.makeText(this, "Ошибка обновления: " + message, Toast.LENGTH_LONG).show();
                 });
+            } finally {
+                if (tvApk != null) tvApk.delete();
             }
         });
     }
