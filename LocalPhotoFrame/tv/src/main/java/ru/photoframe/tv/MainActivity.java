@@ -655,26 +655,52 @@ public class MainActivity extends Activity {
         }
         tracks.sort(Comparator.comparing(File::getName, String.CASE_INSENSITIVE_ORDER));
 
-        String[] choices = new String[tracks.size() + 1];
-        choices[0] = "♫ Интернет-радио";
-        for (int i = 0; i < tracks.size(); i++) {
-            choices[i + 1] = tracks.get(i).getName();
+        // Use an explicit custom layout instead of combining AlertDialog message and items:
+        // on some Android TV builds that combination hides the item list completely.
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(12), dp(20), dp(8));
+
+        Button radio = button("♫ Интернет-радио");
+        radio.setOnClickListener(v -> {
+            AlertDialog current = (AlertDialog) v.getTag();
+            if (current != null) current.dismiss();
+            showStations();
+        });
+        content.addView(radio, new LinearLayout.LayoutParams(-1, dp(52)));
+
+        TextView heading = new TextView(this);
+        heading.setText("Локальная музыка");
+        heading.setTextColor(Color.WHITE);
+        heading.setTextSize(16);
+        heading.setPadding(0, dp(14), 0, dp(8));
+        content.addView(heading);
+
+        if (tracks.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("Музыка ещё не загружена. Добавь аудиофайлы с телефона.");
+            empty.setTextColor(0xFFCCD6E3);
+            empty.setTextSize(14);
+            empty.setPadding(0, dp(4), 0, dp(8));
+            content.addView(empty);
+        } else {
+            for (int i = 0; i < tracks.size(); i++) {
+                final int trackIndex = i;
+                Button track = button("▶ " + tracks.get(i).getName());
+                track.setOnClickListener(v -> playMusicQueue(tracks, trackIndex));
+                content.addView(track, new LinearLayout.LayoutParams(-1, dp(48)));
+            }
         }
 
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        scroll.addView(content);
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Моя музыка")
-                .setMessage(tracks.isEmpty()
-                        ? "Музыка ещё не загружена. Интернет-радио доступно ниже."
-                        : "Выбери радиостанцию или локальную музыку.")
-                .setItems(choices, (d, which) -> {
-                    if (which == 0) {
-                        d.dismiss();
-                        showStations();
-                    } else {
-                        playMusicQueue(tracks, which - 1);
-                    }
-                })
+                .setView(scroll)
+                .setNegativeButton("Закрыть", null)
                 .create();
+        radio.setTag(dialog);
         dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
         dialog.show();
     }
