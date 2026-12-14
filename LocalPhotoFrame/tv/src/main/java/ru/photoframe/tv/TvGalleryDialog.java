@@ -42,7 +42,17 @@ final class TvGalleryDialog {
     private final Activity activity;
     private final ExoPlayer sharedVideoPlayer;
     private final PlayerView slideshowPlayerView;
-    private final ExecutorService background = Executors.newFixedThreadPool(2);
+    // Thumbnail extraction is serialized and suspended during full-screen video playback.
+    private ExecutorService background = Executors.newSingleThreadExecutor();
+    private Dialog previewDialog;
+    private FrameLayout previewContent;
+    private List<GalleryItem> previewItems = new ArrayList<>();
+    private int previewIndex = -1;
+    private ViewGroup previewPlayerParent;
+    private ViewGroup.LayoutParams previewPlayerLayoutParams;
+    private int previewPlayerChildIndex = -1;
+    private int previewPlayerVisibility = View.GONE;
+    private float previewPreviousVolume = 0f;
     private final List<GalleryItem> photos = new ArrayList<>();
     private final List<GalleryItem> videos = new ArrayList<>();
 
@@ -210,6 +220,7 @@ final class TvGalleryDialog {
         footerClose.setNextFocusLeftId(deleteButton.getId());
 
         // Short OK/click opens the selected media. Selection is reserved for a long press.
+        // Short touch/OK opens media; a touch long-press toggles selection.
         grid.setOnItemClickListener((parent, view, position, id) -> {
             if (position < 0 || position >= visibleItems.size()) return;
             GalleryItem item = visibleItems.get(position);
@@ -223,8 +234,8 @@ final class TvGalleryDialog {
             return true;
         });
 
-        // Some TV remotes report a held OK key as repeated DPAD_CENTER/ENTER events
-        // rather than a touch long-click. Detect both repeat events and elapsed hold time.
+        // Consume DOWN and UP for remote OK. Android's default item click/long-click
+        // is bypassed, preventing the same held key from changing selection twice.
         grid.setOnKeyListener((view, keyCode, event) -> {
             if (keyCode != android.view.KeyEvent.KEYCODE_DPAD_CENTER
                     && keyCode != android.view.KeyEvent.KEYCODE_ENTER
@@ -235,9 +246,9 @@ final class TvGalleryDialog {
                 if (event.getRepeatCount() == 0) {
                     centerKeyDownAt = event.getDownTime();
                     centerKeyLongPressHandled = false;
-                    return false;
+                } else {
+                    centerKeyLongPressHandled = true;
                 }
-                centerKeyLongPressHandled = true;
                 return true;
             }
             if (event.getAction() == android.view.KeyEvent.ACTION_UP) {
@@ -246,17 +257,22 @@ final class TvGalleryDialog {
                         && event.getEventTime() - centerKeyDownAt >= 600L);
                 centerKeyDownAt = 0L;
                 centerKeyLongPressHandled = false;
-                if (longPress) {
-                    int position = grid.getSelectedItemPosition();
-                    if (position >= 0 && position < visibleItems.size()) {
-                        View itemView = grid.getChildAt(position - grid.getFirstVisiblePosition());
+                int position = grid.getSelectedItemPosition();
+                if (position >= 0 && position < visibleItems.size()) {
+                    View itemView = grid.getChildAt(position - grid.getFirstVisiblePosition());
+                    if (longPress) {
                         toggleItemSelection(position, itemView);
+                    } else {
+                        GalleryItem item = visibleItems.get(position);
+                        setFocusedItem(item, itemView);
+                        showPreview(item);
                     }
-                    return true;
                 }
+                return true;
             }
-            return false;
+            return true;
         });
+
         grid.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 if (position < 0 || position >= visibleItems.size()) return;
@@ -294,7 +310,10 @@ final class TvGalleryDialog {
         });
 
         dialog.setContentView(page);
-        dialog.setOnDismissListener(d -> background.shutdownNow());
+        dialog.setOnDismissListener(d -> {
+            if (background != null) background.shutdownNow();
+            background = null;
+        });
         dialog.show();
         if (dialog.getWindow() != null) {
             dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
@@ -494,91 +513,191 @@ final class TvGalleryDialog {
     }
 
     private void showPreview(GalleryItem item) {
-        if (item.video && sharedVideoPlayer == null) {
-            Toast.makeText(activity, "Видеоплеер недоступен. Перезапусти приложение.", Toast.LENGTH_LONG).show();
-            return;
+        if (item == null || (previewDialog != null && previewDialog.isShowing())) return;
+
+        previewItems = getAllMediaItems();
+        previewIndex = previewItems.indexOf(item);
+        if (previewIndex < 0) {
+            previewItems.add(item);
+            previewIndex = previewItems.size() - 1;
         }
 
-        final Dialog preview = new Dialog(activity);
-        LinearLayout page = new LinearLayout(activity);
-        page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(dp(24), dp(16), dp(24), dp(16));
-        page.setBackgroundColor(Color.BLACK);
+        // MediaMetadataRetriever thumbnail jobs compete with video decoding on many TV SoCs.
+        // Suspend thumbnail work for the whole time the full-screen viewer is open.
+        if (background != null) {
+            background.shutdownNow();
+            background = null;
+        }
 
-        TextView title = new TextView(activity);
-        title.setText(item.file.getName());
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(17);
-        title.setSingleLine(true);
-        title.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        page.addView(title, new LinearLayout.LayoutParams(-1, dp(42)));
+        previewPreviousVolume = sharedVideoPlayer == null ? 0f : sharedVideoPlayer.getVolume();
+        previewPlayerParent = null;
+        previewPlayerLayoutParams = null;
+        previewPlayerChildIndex = -1;
+        previewPlayerVisibility = slideshowPlayerView == null ? View.GONE : slideshowPlayerView.getVisibility();
+        if (slideshowPlayerView != null && slideshowPlayerView.getParent() instanceof ViewGroup) {
+            previewPlayerParent = (ViewGroup) slideshowPlayerView.getParent();
+            previewPlayerLayoutParams = slideshowPlayerView.getLayoutParams();
+            previewPlayerChildIndex = previewPlayerParent.indexOfChild(slideshowPlayerView);
+        }
 
-        PlayerView playerView = null;
-        final float previousVideoVolume = item.video ? sharedVideoPlayer.getVolume() : 1f;
+        previewDialog = new Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        FrameLayout screen = new FrameLayout(activity);
+        screen.setBackgroundColor(Color.BLACK);
+        screen.setFocusable(true);
+        screen.setFocusableInTouchMode(true);
+        screen.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+
+        previewContent = new FrameLayout(activity);
+        screen.addView(previewContent, new FrameLayout.LayoutParams(-1, -1));
+        screen.setOnKeyListener((v, keyCode, event) -> handlePreviewKey(keyCode, event));
+        previewDialog.setContentView(screen);
+        previewDialog.setOnDismissListener(d -> closePreview());
+
+        previewDialog.show();
+        if (previewDialog.getWindow() != null) {
+            previewDialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.BLACK));
+            previewDialog.getWindow().setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT);
+            previewDialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        }
+        displayPreviewItem(previewItems.get(previewIndex));
+        screen.requestFocus();
+    }
+
+    private List<GalleryItem> getAllMediaItems() {
+        List<GalleryItem> all = new ArrayList<>(photos.size() + videos.size());
+        all.addAll(photos);
+        all.addAll(videos);
+        all.sort((a, b) -> Long.compare(b.file.lastModified(), a.file.lastModified()));
+        return all;
+    }
+
+    private boolean handlePreviewKey(int keyCode, android.view.KeyEvent event) {
+        if (event.getAction() != android.view.KeyEvent.ACTION_DOWN) {
+            return keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT
+                    || keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT
+                    || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                    || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_NEXT;
+        }
+        if (event.getRepeatCount() > 0) {
+            return keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT
+                    || keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT
+                    || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                    || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_NEXT;
+        }
+        if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT
+                || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+            navigatePreview(-1);
+            return true;
+        }
+        if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT
+                || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_NEXT) {
+            navigatePreview(1);
+            return true;
+        }
+        return false;
+    }
+
+    private void navigatePreview(int delta) {
+        if (previewItems.isEmpty()) return;
+        previewIndex = Math.floorMod(previewIndex + delta, previewItems.size());
+        displayPreviewItem(previewItems.get(previewIndex));
+    }
+
+    private void displayPreviewItem(GalleryItem item) {
+        if (previewContent == null || item == null) return;
+        previewContent.removeAllViews();
+
+        String kind = item.video ? "video" : "photo";
+        if (!kind.equals(currentKind)) switchKind(kind);
+        int selectedPosition = visibleItems.indexOf(item);
+        if (selectedPosition >= 0 && grid != null) {
+            grid.setSelection(selectedPosition);
+            focusedItem = item;
+            item.focused = true;
+            if (adapter != null) adapter.notifyDataSetChanged();
+        }
+
         if (item.video) {
-            // Reuse the slideshow ExoPlayer so the gallery uses the same decoder/rendering path.
-            // Only one PlayerView may own its video surface at a time.
-            if (slideshowPlayerView != null) slideshowPlayerView.setPlayer(null);
-            playerView = new PlayerView(activity);
-            playerView.setUseController(true);
-            playerView.setPlayer(sharedVideoPlayer);
+            if (sharedVideoPlayer == null || slideshowPlayerView == null) {
+                TextView unavailable = new TextView(activity);
+                unavailable.setText("Видеоплеер недоступен.");
+                unavailable.setTextColor(Color.WHITE);
+                unavailable.setGravity(Gravity.CENTER);
+                previewContent.addView(unavailable, new FrameLayout.LayoutParams(-1, -1));
+                return;
+            }
+
+            // Reparent the existing slideshow PlayerView instead of creating a second
+            // ExoPlayer or SurfaceView. This is the exact playback surface used by slideshow.
+            android.view.ViewParent parent = slideshowPlayerView.getParent();
+            if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(slideshowPlayerView);
+            slideshowPlayerView.setUseController(false);
+            slideshowPlayerView.setPlayer(sharedVideoPlayer);
+            slideshowPlayerView.setVisibility(View.VISIBLE);
+            previewContent.addView(slideshowPlayerView, new FrameLayout.LayoutParams(-1, -1));
+
             sharedVideoPlayer.setVolume(1f);
             sharedVideoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(item.file)));
             sharedVideoPlayer.prepare();
             sharedVideoPlayer.play();
-            page.addView(playerView, new LinearLayout.LayoutParams(-1, 0, 1f));
         } else {
+            stopPreviewVideoAndRestoreSurface();
             ImageView image = new ImageView(activity);
+            image.setBackgroundColor(Color.BLACK);
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            image.setImageBitmap(loadBitmap(item.file, 1920, 1080));
-            page.addView(image, new LinearLayout.LayoutParams(-1, 0, 1f));
+            Bitmap bitmap = loadBitmap(item.file, 2560, 1440);
+            if (bitmap != null) image.setImageBitmap(bitmap);
+            previewContent.addView(image, new FrameLayout.LayoutParams(-1, -1));
         }
+    }
 
-        LinearLayout buttons = new LinearLayout(activity);
-        buttons.setGravity(Gravity.CENTER);
-        Button back = button("Назад в галерею");
-        back.setId(View.generateViewId());
-        Button delete = button("Удалить файл");
-        delete.setId(View.generateViewId());
-        back.setNextFocusRightId(delete.getId());
-        delete.setNextFocusLeftId(back.getId());
-        LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(0, dp(58), 1f);
-        buttonParams.setMargins(0, dp(10), dp(8), 0);
-        buttons.addView(back, buttonParams);
-        LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(0, dp(58), 1f);
-        deleteParams.setMargins(dp(8), dp(10), 0, 0);
-        buttons.addView(delete, deleteParams);
-        page.addView(buttons);
+    private void stopPreviewVideoAndRestoreSurface() {
+        if (sharedVideoPlayer != null) {
+            sharedVideoPlayer.pause();
+            sharedVideoPlayer.stop();
+        }
+        restoreSlideshowPlayerView();
+    }
 
-        final PlayerView previewPlayerView = playerView;
-        preview.setContentView(page);
-        preview.setOnDismissListener(d -> {
-            if (item.video) {
-                sharedVideoPlayer.pause();
-                sharedVideoPlayer.stop();
-                if (previewPlayerView != null) previewPlayerView.setPlayer(null);
-                sharedVideoPlayer.setVolume(previousVideoVolume);
-                if (slideshowPlayerView != null) slideshowPlayerView.setPlayer(sharedVideoPlayer);
+    private void restoreSlideshowPlayerView() {
+        if (slideshowPlayerView == null) return;
+        android.view.ViewParent currentParent = slideshowPlayerView.getParent();
+        if (currentParent instanceof ViewGroup) {
+            ((ViewGroup) currentParent).removeView(slideshowPlayerView);
+        }
+        slideshowPlayerView.setUseController(false);
+        slideshowPlayerView.setVisibility(previewPlayerVisibility);
+        if (previewPlayerParent != null && previewPlayerLayoutParams != null) {
+            int index = previewPlayerChildIndex < 0
+                    ? previewPlayerParent.getChildCount()
+                    : Math.min(previewPlayerChildIndex, previewPlayerParent.getChildCount());
+            previewPlayerParent.addView(slideshowPlayerView, index, previewPlayerLayoutParams);
+        }
+    }
+
+    private void closePreview() {
+        if (sharedVideoPlayer != null) {
+            sharedVideoPlayer.pause();
+            sharedVideoPlayer.stop();
+            sharedVideoPlayer.setVolume(previewPreviousVolume);
+        }
+        restoreSlideshowPlayerView();
+
+        previewContent = null;
+        previewDialog = null;
+        previewItems.clear();
+        previewIndex = -1;
+
+        // Resume lazy thumbnail work only after the video surface is back on the TV page.
+        if (dialog != null && dialog.isShowing()) {
+            background = Executors.newSingleThreadExecutor();
+            for (GalleryItem media : visibleItems) {
+                if (media.thumbnail == null) media.loading = false;
             }
-        });
-        back.setOnClickListener(v -> preview.dismiss());
-        delete.setOnClickListener(v -> new AlertDialog.Builder(activity)
-                .setTitle("Удалить файл?")
-                .setMessage(item.file.getName())
-                .setNegativeButton("Отмена", null)
-                .setPositiveButton("Удалить", (d, which) -> {
-                    preview.dismiss();
-                    performDelete(Collections.singletonList(item));
-                }).show());
-
-        preview.show();
-        if (preview.getWindow() != null) {
-            preview.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            preview.getWindow().setLayout(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT);
+            if (adapter != null) adapter.notifyDataSetChanged();
         }
-        back.requestFocus();
     }
 
     private Bitmap loadThumbnail(GalleryItem item) {
@@ -757,7 +876,7 @@ final class TvGalleryDialog {
                 image.setImageBitmap(item.thumbnail);
             } else {
                 image.setImageResource(android.R.drawable.ic_menu_gallery);
-                if (!item.loading) {
+                if (!item.loading && background != null && !background.isShutdown()) {
                     item.loading = true;
                     background.execute(() -> {
                         Bitmap thumbnail = loadThumbnail(item);
