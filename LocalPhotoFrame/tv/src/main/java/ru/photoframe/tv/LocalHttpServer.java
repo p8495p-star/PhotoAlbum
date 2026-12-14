@@ -67,9 +67,11 @@ final class LocalHttpServer {
     private final Runnable onPaired;
     private final PairRequestListener onPairRequest;
     private final UpdateListener onUpdateReady;
+    private final Runnable onDeviceNameChanged;
 
     LocalHttpServer(Context context, String deviceId, String pin, Runnable onPaired,
-                    PairRequestListener onPairRequest, UpdateListener onUpdateReady) {
+                    PairRequestListener onPairRequest, UpdateListener onUpdateReady,
+                    Runnable onDeviceNameChanged) {
         this.context = context.getApplicationContext();
         this.prefs = this.context.getSharedPreferences("photo_frame_pairing", Context.MODE_PRIVATE);
         this.deviceId = deviceId;
@@ -77,6 +79,7 @@ final class LocalHttpServer {
         this.onPaired = onPaired;
         this.onPairRequest = onPairRequest;
         this.onUpdateReady = onUpdateReady;
+        this.onDeviceNameChanged = onDeviceNameChanged;
     }
 
     void start() throws Exception {
@@ -235,6 +238,28 @@ final class LocalHttpServer {
             }
             if (route.startsWith("/api/") && !authorized(headers.get("x-frame-token"))) {
                 respond(out, 401, "Unauthorized", "{\"error\":\"Сначала сопрягите телефон с ТВ\"}");
+                return;
+            }
+            if ("POST".equals(method) && "/api/device/name".equals(route)) {
+                String name = query.get("name");
+                name = name == null ? "" : name.replaceAll("[\\p{Cntrl}]", " ").trim();
+                if (name.isEmpty()) {
+                    respond(out, 400, "Bad Request", "{\\\"error\\\":\\\"Укажи название телевизора\\\"}");
+                    return;
+                }
+                if (name.length() > 40) {
+                    respond(out, 400, "Bad Request", "{\\\"error\\\":\\\"Название не должно быть длиннее 40 символов\\\"}");
+                    return;
+                }
+                context.getSharedPreferences("photoframe_device", Context.MODE_PRIVATE)
+                        .edit().putString("device_name", name).apply();
+                if (onDeviceNameChanged != null) {
+                    new android.os.Handler(android.os.Looper.getMainLooper()).post(onDeviceNameChanged);
+                }
+                JSONObject result = new JSONObject();
+                result.put("ok", true);
+                result.put("deviceName", name);
+                respond(out, 200, "OK", result.toString());
                 return;
             }
             if ("POST".equals(method) && "/api/update".equals(route)) {
