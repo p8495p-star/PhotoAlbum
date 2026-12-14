@@ -37,13 +37,17 @@ public final class UpdateInstallReceiver extends BroadcastReceiver {
 
         if (status == PackageInstaller.STATUS_SUCCESS) {
             prefs.edit().remove("pending_install_confirmation")
+                    .remove("pending_install_permission")
+                    .remove("pending_version_code")
                     .putString("last_update_result", "Обновление Фотоальбома ТВ установлено.")
                     .apply();
             return;
         }
 
         String detail = message == null || message.isEmpty() ? "Код ошибки " + status : message;
-        prefs.edit().putString("last_update_result", "Не удалось установить обновление: " + detail).apply();
+        prefs.edit().remove("pending_install_confirmation")
+                .remove("pending_version_code")
+                .putString("last_update_result", "Не удалось установить обновление: " + detail).apply();
         android.util.Log.e("PhotoFrameUpdater", "Install failed: " + detail);
     }
 
