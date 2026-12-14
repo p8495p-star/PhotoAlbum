@@ -233,21 +233,21 @@ final class LocalHttpServer {
             if ("GET".equals(method) && "/api/thumbnail".equals(route)) {
                 String requestedName = query.get("name");
                 if (requestedName == null || requestedName.isEmpty() || !safeName(requestedName).equals(requestedName)) {
-                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Некорректное имя фотографии\\"}");
+                    respond(out, 400, "Bad Request", "{\"error\":\"Некорректное имя фотографии\"}");
                     return;
                 }
                 File folder = new File(new File(context.getFilesDir(), "media"), "photo");
                 File canonicalFolder = folder.getCanonicalFile();
                 File photo = new File(folder, requestedName).getCanonicalFile();
                 if (!canonicalFolder.equals(photo.getParentFile()) || !photo.isFile()) {
-                    respond(out, 404, "Not Found", "{\\"error\\":\\"Фото не найдено\\"}");
+                    respond(out, 404, "Not Found", "{\"error\":\"Фото не найдено\"}");
                     return;
                 }
                 BitmapFactory.Options bounds = new BitmapFactory.Options();
                 bounds.inJustDecodeBounds = true;
                 BitmapFactory.decodeFile(photo.getAbsolutePath(), bounds);
                 if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                    respond(out, 415, "Unsupported Media Type", "{\\"error\\":\\"Не удалось прочитать изображение\\"}");
+                    respond(out, 415, "Unsupported Media Type", "{\"error\":\"Не удалось прочитать изображение\"}");
                     return;
                 }
                 int sample = 1;
@@ -257,7 +257,7 @@ final class LocalHttpServer {
                 options.inPreferredConfig = Bitmap.Config.RGB_565;
                 Bitmap decoded = BitmapFactory.decodeFile(photo.getAbsolutePath(), options);
                 if (decoded == null) {
-                    respond(out, 415, "Unsupported Media Type", "{\\"error\\":\\"Не удалось декодировать изображение\\"}");
+                    respond(out, 415, "Unsupported Media Type", "{\"error\":\"Не удалось декодировать изображение\"}");
                     return;
                 }
                 float scale = Math.max(360f / decoded.getWidth(), 240f / decoded.getHeight());
@@ -400,11 +400,11 @@ final class LocalHttpServer {
     }
 
     private void respondBinary(OutputStream out, int code, String message, String contentType, byte[] bytes) throws Exception {
-        String header = "HTTP/1.1 " + code + " " + message + "\\r\\n"
-                + "Content-Type: " + contentType + "\\r\\n"
-                + "Content-Length: " + bytes.length + "\\r\\n"
-                + "Cache-Control: no-store\\r\\n"
-                + "Connection: close\\r\\n\\r\\n";
+        String header = "HTTP/1.1 " + code + " " + message + "\r\n"
+                + "Content-Type: " + contentType + "\r\n"
+                + "Content-Length: " + bytes.length + "\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "Connection: close\r\n\r\n";
         out.write(header.getBytes(StandardCharsets.US_ASCII));
         out.write(bytes);
         out.flush();
