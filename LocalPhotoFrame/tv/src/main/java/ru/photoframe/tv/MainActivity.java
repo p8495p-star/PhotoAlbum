@@ -675,10 +675,10 @@ public class MainActivity extends Activity {
         String[] choices = {"1 секунда", "3 секунды", "5 секунд"};
         int checked = slideshowIntervalSeconds == 1 ? 0 : slideshowIntervalSeconds == 5 ? 2 : 1;
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Настройки слайдшоу")
-                .setSingleChoiceItems(choices, checked, (dialog, which) -> {
+                .setSingleChoiceItems(choices, checked, (choiceDialog, which) -> {
                     slideshowIntervalSeconds = which == 0 ? 1 : which == 1 ? 3 : 5;
                     getPreferences(MODE_PRIVATE).edit().putInt("slideshow_interval", slideshowIntervalSeconds).apply();
-                    dialog.dismiss();
+                    choiceDialog.dismiss();
                     nowPlaying.setText("Интервал смены фотографий: " + slideshowIntervalSeconds + " сек.");
                 }).setNegativeButton("Закрыть", null).create();
         dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
