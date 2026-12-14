@@ -186,7 +186,7 @@ public class MainActivity extends Activity {
     private GradientDrawable buttonShape(int top, int bottom, int border) {
         GradientDrawable shape = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM, new int[]{top, bottom});
-        shape.setCornerRadius(dp(17));
+        shape.setCornerRadius(dp(21));
         shape.setStroke(dp(2), border);
         return shape;
     }

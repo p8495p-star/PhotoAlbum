@@ -108,36 +108,21 @@ public class MainActivity extends Activity {
         scroll.setFillViewport(true);
         scroll.setClipToPadding(false);
         GradientDrawable pageGradient = pageBackground();
-        scroll.setBackground(pageGradient);
+        scroll.setBackgroundColor(Color.TRANSPARENT);
         getWindow().setBackgroundDrawable(pageBackground());
+        getWindow().getDecorView().setBackground(pageBackground());
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(20), dp(18), dp(20), dp(28));
-        root.setBackground(pageBackground());
+        root.setBackgroundColor(Color.TRANSPARENT);
         root.setMinimumHeight(dp(1));
         getWindow().setStatusBarColor(0xFF080D18);
         getWindow().setNavigationBarColor(0xFF080D18);
         scroll.addView(root);
 
-        TextView title = new TextView(this);
-        title.setText("Фотоальбом");
-        title.setTextSize(28);
-        title.setTextColor(0xFFF4F7FC);
-        title.setTypeface(null, 1);
-        root.addView(title);
-
-        TextView subtitle = new TextView(this);
-        subtitle.setText("Фото, видео и музыка — напрямую по Wi‑Fi.");
-        subtitle.setTextSize(15);
-        subtitle.setTextColor(0xFF9AA9BE);
-        subtitle.setPadding(0, dp(6), 0, dp(18));
-        root.addView(subtitle);
-
+        // Internal status is kept for background operations, but the main screen shows buttons only.
         status = new TextView(this);
-        status.setText("Ищем телевизоры в сети…");
-        status.setTextSize(14);
-        status.setTextColor(0xFFC1CCDA);
-        root.addView(status);
+        status.setVisibility(View.GONE);
 
         Button refresh = button("Найти телевизоры");
         refresh.setOnClickListener(v -> {
@@ -146,11 +131,11 @@ public class MainActivity extends Activity {
             startDiscovery();
             status.setText("Повторный поиск устройств…");
         });
-        root.addView(refresh);
+        root.addView(refresh, phoneButtonLayout());
 
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
-        root.addView(list);
+        root.addView(list, new LinearLayout.LayoutParams(-1, -2));
 
         selectedLabel = new TextView(this);
         selectedLabel.setText("Телевизор не выбран");
@@ -158,21 +143,21 @@ public class MainActivity extends Activity {
         selectedLabel.setTextSize(16);
         selectedLabel.setPadding(0, dp(20), 0, dp(8));
         selectedLabel.setVisibility(View.GONE);
-        root.addView(selectedLabel);
+        // Selected TV name is represented by its button in the device list.
 
         sendButton = button("Выбрать фото, видео или музыку");
         sendButton.setEnabled(false);
         sendButton.setOnClickListener(v -> pickFiles());
-        root.addView(sendButton);
+        root.addView(sendButton, phoneButtonLayout());
 
         managePhotosButton = button("Управление фото на ТВ");
         managePhotosButton.setEnabled(false);
         managePhotosButton.setOnClickListener(v -> showPhotoManager());
-        root.addView(managePhotosButton);
+        root.addView(managePhotosButton, phoneButtonLayout());
 
         Button settings = button("⚙ Настройки");
         settings.setOnClickListener(v -> showSettingsDialog());
-        root.addView(settings);
+        root.addView(settings, phoneButtonLayout());
 
         setContentView(scroll);
         scroll.post(() -> {
@@ -187,6 +172,12 @@ public class MainActivity extends Activity {
         return new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{0xFF0A1426, 0xFF10345A, 0xFF16466D, 0xFF102E4D, 0xFF081523});
+    }
+
+    private LinearLayout.LayoutParams phoneButtonLayout() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.setMargins(0, dp(5), 0, dp(5));
+        return params;
     }
 
     private GradientDrawable buttonShape(int top, int bottom, int border) {
@@ -215,7 +206,8 @@ public class MainActivity extends Activity {
         b.setText(text);
         b.setTextColor(0xFFF4F8FF);
         b.setAllCaps(false);
-        b.setMinHeight(dp(52));
+        b.setMinHeight(dp(54));
+        b.setGravity(Gravity.CENTER);
         b.setPadding(dp(16), dp(10), dp(16), dp(10));
         b.setBackgroundTintList(null);
         b.setBackground(buttonBackground());
@@ -493,7 +485,7 @@ public class MainActivity extends Activity {
         status.setText("Найдено телевизоров: " + devices.size());
         Button b = button("📺 " + device.name + "  •  " + device.host);
         b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        list.addView(b);
+        list.addView(b, phoneButtonLayout());
         b.setOnClickListener(v -> connect(device));
     }
 
