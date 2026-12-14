@@ -1097,7 +1097,7 @@ public class MainActivity extends Activity {
         final int errorsCount = errors.size();
         final String report = "Завершено: передано " + sentFiles + " из " + totalFiles
                 + " · 100%" + (errorsCount == 0 ? "" : " · ошибок: " + errorsCount)
-                + (errors.isEmpty() ? "" : "\\n" + String.join("; ", errors));
+                + (errors.isEmpty() ? "" : "\n" + String.join("; ", errors));
         runOnUiThread(() -> {
             uploadProgressPanel.setVisibility(View.VISIBLE);
             uploadProgressBar.setIndeterminate(false);
@@ -1123,7 +1123,7 @@ public class MainActivity extends Activity {
         }
 
         File temp = null;
-        if (size < 0L) {
+        if (size <= 0L) {
             temp = new File(getCacheDir(), "send_" + System.nanoTime());
             try (InputStream in = getContentResolver().openInputStream(uri);
                  OutputStream out = new FileOutputStream(temp)) {
@@ -1149,7 +1149,7 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> {
             uploadProgressPanel.setVisibility(View.VISIBLE);
             uploadProgressBar.setIndeterminate(true);
-            uploadProgressText.setText("Подготовка " + index + " из " + total + "\\n" + name);
+            uploadProgressText.setText("Подготовка " + index + " из " + total + "\n" + name);
         });
     }
 
@@ -1162,7 +1162,7 @@ public class MainActivity extends Activity {
             uploadProgressBar.setIndeterminate(false);
             uploadProgressBar.setProgress(percent);
             uploadProgressText.setText("Передача " + fileIndex + " из " + fileCount
-                    + " · " + percent + "%\\n" + name);
+                    + " · " + percent + "%\n" + name);
         });
     }
 
