@@ -44,15 +44,15 @@ final class TvGalleryDialog {
     private final PlayerView slideshowPlayerView;
     // Thumbnail extraction is serialized and suspended during full-screen video playback.
     private ExecutorService background = Executors.newSingleThreadExecutor();
-    private Dialog previewDialog;
-    private FrameLayout previewContent;
-    private List<GalleryItem> previewItems = new ArrayList<>();
-    private int previewIndex = -1;
-    private ViewGroup previewPlayerParent;
-    private ViewGroup.LayoutParams previewPlayerLayoutParams;
-    private int previewPlayerChildIndex = -1;
+    private FrameLayout previewOverlay;
+    private ViewGroup previewRoot;
+    private View mainControlPanel;
+    private int previousControlPanelVisibility = View.VISIBLE;
     private int previewPlayerVisibility = View.GONE;
     private float previewPreviousVolume = 0f;
+    private boolean galleryHiddenForPreview = false;
+    private List<GalleryItem> previewItems = new ArrayList<>();
+    private int previewIndex = -1;
     private final List<GalleryItem> photos = new ArrayList<>();
     private final List<GalleryItem> videos = new ArrayList<>();
 
@@ -85,10 +85,12 @@ final class TvGalleryDialog {
         }
     }
 
-    TvGalleryDialog(Activity activity, ExoPlayer sharedVideoPlayer, PlayerView slideshowPlayerView) {
+    TvGalleryDialog(Activity activity, ExoPlayer sharedVideoPlayer,
+                    PlayerView slideshowPlayerView, View mainControlPanel) {
         this.activity = activity;
         this.sharedVideoPlayer = sharedVideoPlayer;
         this.slideshowPlayerView = slideshowPlayerView;
+        this.mainControlPanel = mainControlPanel;
         loadItems("photo", photos);
         loadItems("video", videos);
     }
@@ -513,7 +515,7 @@ final class TvGalleryDialog {
     }
 
     private void showPreview(GalleryItem item) {
-        if (item == null || (previewDialog != null && previewDialog.isShowing())) return;
+        if (item == null || previewOverlay != null) return;
 
         previewItems = getAllMediaItems();
         previewIndex = previewItems.indexOf(item);
@@ -522,47 +524,37 @@ final class TvGalleryDialog {
             previewIndex = previewItems.size() - 1;
         }
 
-        // MediaMetadataRetriever thumbnail jobs compete with video decoding on many TV SoCs.
-        // Suspend thumbnail work for the whole time the full-screen viewer is open.
+        // Suspend MediaMetadataRetriever while video plays. It can occupy the same
+        // limited decoder/CPU resources that the TV needs for smooth playback.
         if (background != null) {
             background.shutdownNow();
             background = null;
         }
 
         previewPreviousVolume = sharedVideoPlayer == null ? 0f : sharedVideoPlayer.getVolume();
-        previewPlayerParent = null;
-        previewPlayerLayoutParams = null;
-        previewPlayerChildIndex = -1;
         previewPlayerVisibility = slideshowPlayerView == null ? View.GONE : slideshowPlayerView.getVisibility();
-        if (slideshowPlayerView != null && slideshowPlayerView.getParent() instanceof ViewGroup) {
-            previewPlayerParent = (ViewGroup) slideshowPlayerView.getParent();
-            previewPlayerLayoutParams = slideshowPlayerView.getLayoutParams();
-            previewPlayerChildIndex = previewPlayerParent.indexOfChild(slideshowPlayerView);
+        previousControlPanelVisibility = mainControlPanel == null
+                ? View.GONE : mainControlPanel.getVisibility();
+        previewRoot = slideshowPlayerView != null && slideshowPlayerView.getParent() instanceof ViewGroup
+                ? (ViewGroup) slideshowPlayerView.getParent()
+                : (ViewGroup) activity.findViewById(android.R.id.content);
+
+        // Hide the gallery Dialog, but keep its grid and current position alive.
+        galleryHiddenForPreview = dialog != null && dialog.isShowing();
+        if (galleryHiddenForPreview) dialog.hide();
+
+        previewOverlay = new FrameLayout(activity);
+        previewOverlay.setBackgroundColor(Color.BLACK);
+        previewOverlay.setFocusable(true);
+        previewOverlay.setFocusableInTouchMode(true);
+        previewOverlay.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        previewOverlay.setOnKeyListener((v, keyCode, event) -> handlePreviewKey(keyCode, event));
+        if (previewRoot != null) {
+            previewRoot.addView(previewOverlay, new ViewGroup.LayoutParams(-1, -1));
         }
 
-        previewDialog = new Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
-        FrameLayout screen = new FrameLayout(activity);
-        screen.setBackgroundColor(Color.BLACK);
-        screen.setFocusable(true);
-        screen.setFocusableInTouchMode(true);
-        screen.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-
-        previewContent = new FrameLayout(activity);
-        screen.addView(previewContent, new FrameLayout.LayoutParams(-1, -1));
-        screen.setOnKeyListener((v, keyCode, event) -> handlePreviewKey(keyCode, event));
-        previewDialog.setContentView(screen);
-        previewDialog.setOnDismissListener(d -> closePreview());
-
-        previewDialog.show();
-        if (previewDialog.getWindow() != null) {
-            previewDialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.BLACK));
-            previewDialog.getWindow().setLayout(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT);
-            previewDialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        }
         displayPreviewItem(previewItems.get(previewIndex));
-        screen.requestFocus();
+        previewOverlay.requestFocus();
     }
 
     private List<GalleryItem> getAllMediaItems() {
@@ -574,11 +566,20 @@ final class TvGalleryDialog {
     }
 
     private boolean handlePreviewKey(int keyCode, android.view.KeyEvent event) {
-        if (event.getAction() != android.view.KeyEvent.ACTION_DOWN) {
+        if (event.getAction() == android.view.KeyEvent.ACTION_UP) {
             return keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT
                     || keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT
                     || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS
-                    || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_NEXT;
+                    || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_NEXT
+                    || keyCode == android.view.KeyEvent.KEYCODE_BACK
+                    || keyCode == android.view.KeyEvent.KEYCODE_ESCAPE;
+        }
+        if (event.getAction() != android.view.KeyEvent.ACTION_DOWN) return false;
+
+        if (keyCode == android.view.KeyEvent.KEYCODE_BACK
+                || keyCode == android.view.KeyEvent.KEYCODE_ESCAPE) {
+            closeFullscreenPreview();
+            return true;
         }
         if (event.getRepeatCount() > 0) {
             return keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT
@@ -606,8 +607,8 @@ final class TvGalleryDialog {
     }
 
     private void displayPreviewItem(GalleryItem item) {
-        if (previewContent == null || item == null) return;
-        previewContent.removeAllViews();
+        if (previewOverlay == null || item == null) return;
+        previewOverlay.removeAllViews();
 
         String kind = item.video ? "video" : "photo";
         if (!kind.equals(currentKind)) switchKind(kind);
@@ -625,78 +626,69 @@ final class TvGalleryDialog {
                 unavailable.setText("Видеоплеер недоступен.");
                 unavailable.setTextColor(Color.WHITE);
                 unavailable.setGravity(Gravity.CENTER);
-                previewContent.addView(unavailable, new FrameLayout.LayoutParams(-1, -1));
+                previewOverlay.setBackgroundColor(Color.BLACK);
+                previewOverlay.addView(unavailable, new FrameLayout.LayoutParams(-1, -1));
                 return;
             }
 
-            // Reparent the existing slideshow PlayerView instead of creating a second
-            // ExoPlayer or SurfaceView. This is the exact playback surface used by slideshow.
-            android.view.ViewParent parent = slideshowPlayerView.getParent();
-            if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(slideshowPlayerView);
+            // Keep the original slideshow PlayerView attached to the original Activity window.
+            // Reusing its existing SurfaceView avoids a second decoder and surface re-creation.
+            previewOverlay.setBackgroundColor(Color.TRANSPARENT);
             slideshowPlayerView.setUseController(false);
-            slideshowPlayerView.setPlayer(sharedVideoPlayer);
             slideshowPlayerView.setVisibility(View.VISIBLE);
-            previewContent.addView(slideshowPlayerView, new FrameLayout.LayoutParams(-1, -1));
+            if (mainControlPanel != null) mainControlPanel.setVisibility(View.GONE);
 
             sharedVideoPlayer.setVolume(1f);
             sharedVideoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(item.file)));
             sharedVideoPlayer.prepare();
             sharedVideoPlayer.play();
         } else {
-            stopPreviewVideoAndRestoreSurface();
+            if (sharedVideoPlayer != null) {
+                sharedVideoPlayer.pause();
+                sharedVideoPlayer.stop();
+            }
+            if (slideshowPlayerView != null) slideshowPlayerView.setVisibility(View.GONE);
+            previewOverlay.setBackgroundColor(Color.BLACK);
+
             ImageView image = new ImageView(activity);
             image.setBackgroundColor(Color.BLACK);
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
             Bitmap bitmap = loadBitmap(item.file, 2560, 1440);
             if (bitmap != null) image.setImageBitmap(bitmap);
-            previewContent.addView(image, new FrameLayout.LayoutParams(-1, -1));
+            previewOverlay.addView(image, new FrameLayout.LayoutParams(-1, -1));
         }
     }
 
-    private void stopPreviewVideoAndRestoreSurface() {
-        if (sharedVideoPlayer != null) {
-            sharedVideoPlayer.pause();
-            sharedVideoPlayer.stop();
-        }
-        restoreSlideshowPlayerView();
-    }
-
-    private void restoreSlideshowPlayerView() {
-        if (slideshowPlayerView == null) return;
-        android.view.ViewParent currentParent = slideshowPlayerView.getParent();
-        if (currentParent instanceof ViewGroup) {
-            ((ViewGroup) currentParent).removeView(slideshowPlayerView);
-        }
-        slideshowPlayerView.setUseController(false);
-        slideshowPlayerView.setVisibility(previewPlayerVisibility);
-        if (previewPlayerParent != null && previewPlayerLayoutParams != null) {
-            int index = previewPlayerChildIndex < 0
-                    ? previewPlayerParent.getChildCount()
-                    : Math.min(previewPlayerChildIndex, previewPlayerParent.getChildCount());
-            previewPlayerParent.addView(slideshowPlayerView, index, previewPlayerLayoutParams);
-        }
-    }
-
-    private void closePreview() {
+    private void closeFullscreenPreview() {
+        if (previewOverlay == null) return;
         if (sharedVideoPlayer != null) {
             sharedVideoPlayer.pause();
             sharedVideoPlayer.stop();
             sharedVideoPlayer.setVolume(previewPreviousVolume);
         }
-        restoreSlideshowPlayerView();
+        if (slideshowPlayerView != null) {
+            slideshowPlayerView.setUseController(false);
+            slideshowPlayerView.setVisibility(previewPlayerVisibility);
+        }
+        if (mainControlPanel != null) {
+            mainControlPanel.setVisibility(previousControlPanelVisibility);
+        }
+        if (previewRoot != null) previewRoot.removeView(previewOverlay);
 
-        previewContent = null;
-        previewDialog = null;
+        previewOverlay = null;
+        previewRoot = null;
         previewItems.clear();
         previewIndex = -1;
 
-        // Resume lazy thumbnail work only after the video surface is back on the TV page.
-        if (dialog != null && dialog.isShowing()) {
+        if (galleryHiddenForPreview && dialog != null) {
+            galleryHiddenForPreview = false;
+            dialog.show();
             background = Executors.newSingleThreadExecutor();
             for (GalleryItem media : visibleItems) {
                 if (media.thumbnail == null) media.loading = false;
             }
             if (adapter != null) adapter.notifyDataSetChanged();
+            if (grid != null) grid.requestFocus();
         }
     }
 
