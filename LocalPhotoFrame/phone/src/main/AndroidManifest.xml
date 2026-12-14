@@ -6,9 +6,11 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <application
+        android:icon="@drawable/ic_photo_frame"
+        android:roundIcon="@drawable/ic_photo_frame"
         android:allowBackup="false"
-        android:label="Фотоальбом — отправитель"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:label="Фотоальбом"
+        android:theme="@android:style/Theme.Material.NoActionBar"
         android:usesCleartextTraffic="true">
         <provider
             android:name="androidx.core.content.FileProvider"

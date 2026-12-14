@@ -54,10 +54,9 @@ public class MainActivity extends Activity {
     private boolean slideshowRunning = false;
     private ImageView image;
     private LinearLayout controlPanel;
-    private LinearLayout radioOverlay;
-    private TextView radioOverlayTitle;
-    private Button radioOverlayPrevious;
-    private Button radioOverlayNext;
+    private Button radioMenuButton;
+    private Button settingsMenuButton;
+    private boolean menuOpen = false;
     private int slideshowIntervalSeconds = 3;
     private int currentStationIndex = 0;
     private List<Station> stationCatalog = new ArrayList<>();
@@ -168,38 +167,30 @@ public class MainActivity extends Activity {
         panel.addView(info);
 
         LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setOrientation(LinearLayout.VERTICAL);
         panel.addView(row);
 
         Button start = button("▶ Слайдшоу");
         start.setOnClickListener(v -> startSlideshow());
-        row.addView(start, weight());
+        row.addView(start, menuButtonLayout());
 
         Button stop = button("■ Стоп");
         stop.setOnClickListener(v -> stopSlideshow());
-        row.addView(stop, weight());
+        row.addView(stop, menuButtonLayout());
 
         Button radio = button("♫ Интернет-радио");
+        radioMenuButton = radio;
         radio.setOnClickListener(v -> showStations());
-        row.addView(radio, weight());
+        row.addView(radio, menuButtonLayout());
 
         Button music = button("♪ Моя музыка");
         music.setOnClickListener(v -> showLocalMusic());
-        row.addView(music, weight());
+        row.addView(music, menuButtonLayout());
 
         Button settings = button("⚙ Настройки");
+        settingsMenuButton = settings;
         settings.setOnClickListener(v -> showSettings());
-        row.addView(settings, weight());
-
-        LinearLayout radioRow = new LinearLayout(this);
-        radioRow.setOrientation(LinearLayout.HORIZONTAL);
-        panel.addView(radioRow);
-        Button radioPrev = button("◀ Радио");
-        radioPrev.setOnClickListener(v -> changeStation(-1));
-        radioRow.addView(radioPrev, weight());
-        Button radioNext = button("Радио ▶");
-        radioNext.setOnClickListener(v -> changeStation(1));
-        radioRow.addView(radioNext, weight());
+        row.addView(settings, menuButtonLayout());
 
         nowPlaying = new TextView(this);
         nowPlaying.setText("Добавь фотографии, видео и аудио через приложение на телефоне.");
@@ -208,39 +199,18 @@ public class MainActivity extends Activity {
         nowPlaying.setPadding(0, dp(10), 0, 0);
         panel.addView(nowPlaying);
 
-        radioOverlay = new LinearLayout(this);
-        radioOverlay.setOrientation(LinearLayout.HORIZONTAL);
-        radioOverlay.setGravity(Gravity.CENTER_VERTICAL);
-        radioOverlay.setPadding(dp(18), dp(8), dp(18), dp(8));
-        radioOverlay.setBackgroundColor(0xD9101722);
-        radioOverlay.setElevation(dp(8));
-        FrameLayout.LayoutParams radioParams = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        radioParams.setMargins(dp(24), 0, dp(24), dp(18));
-        root.addView(radioOverlay, radioParams);
-
-        radioOverlayTitle = new TextView(this);
-        radioOverlayTitle.setText("♫ Радио");
-        radioOverlayTitle.setTextColor(Color.WHITE);
-        radioOverlayTitle.setTextSize(15);
-        radioOverlayTitle.setSingleLine(true);
-        radioOverlayTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        radioOverlay.addView(radioOverlayTitle, new LinearLayout.LayoutParams(0, -2, 1f));
-
-        radioOverlayPrevious = button("◀ Назад");
-        radioOverlayPrevious.setOnClickListener(v -> changeStation(-1));
-        radioOverlay.addView(radioOverlayPrevious);
-
-        radioOverlayNext = button("Вперёд ▶");
-        radioOverlayNext.setOnClickListener(v -> changeStation(1));
-        radioOverlay.addView(radioOverlayNext);
-
-        radioOverlay.setVisibility(View.GONE);
         setContentView(root);
         start.requestFocus();
     }
 
     private LinearLayout.LayoutParams weight() {
         return new LinearLayout.LayoutParams(0, -2, 1f);
+    }
+
+    private LinearLayout.LayoutParams menuButtonLayout() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(54));
+        params.setMargins(0, 0, 0, dp(8));
+        return params;
     }
 
     private Button button(String label) {
@@ -455,12 +425,10 @@ public class MainActivity extends Activity {
         }
         slideshowRunning = true;
         slideshowIndex = 0;
+        menuOpen = false;
         controlPanel.setVisibility(View.GONE);
-        radioOverlay.setVisibility(View.VISIBLE);
-        updateRadioOverlayTitle();
         playSelectedStation();
         showCurrent();
-        radioOverlayPrevious.requestFocus();
     }
 
     private boolean isSupported(File f, String kind) {
@@ -527,8 +495,8 @@ public class MainActivity extends Activity {
     private void stopSlideshow() {
         slideshowRunning = false;
         handler.removeCallbacks(nextRunnable);
+        menuOpen = false;
         if (controlPanel != null) controlPanel.setVisibility(View.VISIBLE);
-        if (radioOverlay != null) radioOverlay.setVisibility(View.GONE);
         if (videoPlayer != null) videoPlayer.stop();
         if (videoView != null) videoView.setVisibility(View.GONE);
         if (image != null) image.setVisibility(View.VISIBLE);
@@ -590,10 +558,12 @@ public class MainActivity extends Activity {
                         Station station = all.get(which);
                         playMusic(station.url, station.name);
                         d.dismiss();
+                        dialog.dismiss();
                         refresh.run();
                     }).setNegativeButton("Отмена", null).show();
         });
         custom.setOnClickListener(v -> { dialog.dismiss(); addCustomStation(); });
+        dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
         refresh.run();
         dialog.show();
     }
@@ -631,7 +601,7 @@ public class MainActivity extends Activity {
         EditText url = new EditText(this);
         url.setHint("https://адрес-потока");
         url.setSingleLine(true);
-        new AlertDialog.Builder(this).setTitle("Добавить интернет-радио")
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Добавить интернет-радио")
                 .setMessage("Вставь прямой URL аудиопотока (MP3, AAC или HLS).")
                 .setView(url)
                 .setNegativeButton("Отмена", null)
@@ -639,7 +609,9 @@ public class MainActivity extends Activity {
                     String stream = url.getText().toString().trim();
                     if (stream.startsWith("http://") || stream.startsWith("https://")) playMusic(stream, "Пользовательский поток");
                     else nowPlaying.setText("Нужен прямой адрес потока http или https.");
-                }).show();
+                }).create();
+        dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
+        dialog.show();
     }
 
     private void showLocalMusic() {
@@ -654,9 +626,11 @@ public class MainActivity extends Activity {
         tracks.sort(Comparator.comparing(File::getName, String.CASE_INSENSITIVE_ORDER));
         String[] names = new String[tracks.size()];
         for (int i = 0; i < tracks.size(); i++) names[i] = tracks.get(i).getName();
-        new AlertDialog.Builder(this).setTitle("Моя музыка")
-                .setItems(names, (dialog, which) -> playMusicQueue(tracks, which))
-                .show();
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Моя музыка")
+                .setItems(names, (d, which) -> playMusicQueue(tracks, which))
+                .create();
+        dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
+        dialog.show();
     }
 
     private void playMusicQueue(List<File> tracks, int selectedIndex) {
@@ -695,31 +669,20 @@ public class MainActivity extends Activity {
         getPreferences(MODE_PRIVATE).edit().putInt("station_index", currentStationIndex).apply();
         Station station = all.get(currentStationIndex);
         playMusic(station.url, station.name);
-        updateRadioOverlayTitle();
-    }
-
-    private void updateRadioOverlayTitle() {
-        if (radioOverlayTitle == null) return;
-        List<Station> all = getStationCatalog();
-        if (all.isEmpty()) {
-            radioOverlayTitle.setText("♫ Радиостанции не добавлены");
-            return;
-        }
-        currentStationIndex = Math.floorMod(currentStationIndex, all.size());
-        radioOverlayTitle.setText("♫ " + all.get(currentStationIndex).name
-                + "  (" + (currentStationIndex + 1) + "/" + all.size() + ")");
     }
 
     private void showSettings() {
         String[] choices = {"1 секунда", "3 секунды", "5 секунд"};
         int checked = slideshowIntervalSeconds == 1 ? 0 : slideshowIntervalSeconds == 5 ? 2 : 1;
-        new AlertDialog.Builder(this).setTitle("Настройки слайдшоу")
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Настройки слайдшоу")
                 .setSingleChoiceItems(choices, checked, (dialog, which) -> {
                     slideshowIntervalSeconds = which == 0 ? 1 : which == 1 ? 3 : 5;
                     getPreferences(MODE_PRIVATE).edit().putInt("slideshow_interval", slideshowIntervalSeconds).apply();
                     dialog.dismiss();
                     nowPlaying.setText("Интервал смены фотографий: " + slideshowIntervalSeconds + " сек.");
-                }).setNegativeButton("Закрыть", null).show();
+                }).setNegativeButton("Закрыть", null).create();
+        dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
+        dialog.show();
     }
 
     private void applyRandomTransition() {
@@ -746,7 +709,6 @@ public class MainActivity extends Activity {
             musicPlayer.play();
             radioPlaying = true;
             nowPlaying.setText("♫ Играет: " + title + "  •  звук остаётся фоном при смене фото");
-            updateRadioOverlayTitle();
         } catch (Exception e) {
             nowPlaying.setText("Не удалось запустить поток: " + e.getMessage());
         }
@@ -761,26 +723,53 @@ public class MainActivity extends Activity {
             changeStation(-1);
             return true;
         }
-        boolean radioControlHasFocus = radioOverlay != null && radioOverlay.hasFocus();
-        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
-            if (slideshowRunning && !radioControlHasFocus) { nextSlide(); return true; }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && slideshowRunning) {
+            previousSlide();
+            return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
-            if (slideshowRunning && !radioControlHasFocus) { previousSlide(); return true; }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && slideshowRunning) {
+            nextSlide();
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_UP && slideshowRunning && !menuOpen) {
+            menuOpen = true;
+            controlPanel.setVisibility(View.VISIBLE);
+            if (radioMenuButton != null) radioMenuButton.requestFocus();
+            return true;
         }
         if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
             toggleMusic();
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_INFO) {
-            if (controlPanel != null) controlPanel.setVisibility(controlPanel.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+            if (slideshowRunning) {
+                if (menuOpen) closeMainMenu();
+                else {
+                    menuOpen = true;
+                    controlPanel.setVisibility(View.VISIBLE);
+                    if (radioMenuButton != null) radioMenuButton.requestFocus();
+                }
+            } else if (controlPanel != null) {
+                controlPanel.setVisibility(controlPanel.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+            }
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_BACK && slideshowRunning) {
-            stopSlideshow();
+            if (menuOpen) closeMainMenu();
+            else stopSlideshow();
             return true;
         }
         return super.onKeyDown(keyCode, event);
+    }
+
+    private void closeMainMenu() {
+        menuOpen = false;
+        if (controlPanel != null) controlPanel.setVisibility(View.GONE);
+        if (image != null) image.requestFocus();
+    }
+
+    private void closeMainMenuAfterDialog() {
+        if (slideshowRunning) closeMainMenu();
     }
 
     private void toggleMusic() {

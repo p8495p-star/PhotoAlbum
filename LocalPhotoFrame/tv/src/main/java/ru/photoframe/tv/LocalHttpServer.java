@@ -3,10 +3,14 @@ package ru.photoframe.tv;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -226,6 +230,51 @@ final class LocalHttpServer {
                 respond(out, 201, "Created", result.toString());
                 return;
             }
+            if ("GET".equals(method) && "/api/thumbnail".equals(route)) {
+                String requestedName = query.get("name");
+                if (requestedName == null || requestedName.isEmpty() || !safeName(requestedName).equals(requestedName)) {
+                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Некорректное имя фотографии\\"}");
+                    return;
+                }
+                File folder = new File(new File(context.getFilesDir(), "media"), "photo");
+                File canonicalFolder = folder.getCanonicalFile();
+                File photo = new File(folder, requestedName).getCanonicalFile();
+                if (!canonicalFolder.equals(photo.getParentFile()) || !photo.isFile()) {
+                    respond(out, 404, "Not Found", "{\\"error\\":\\"Фото не найдено\\"}");
+                    return;
+                }
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(photo.getAbsolutePath(), bounds);
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    respond(out, 415, "Unsupported Media Type", "{\\"error\\":\\"Не удалось прочитать изображение\\"}");
+                    return;
+                }
+                int sample = 1;
+                while (bounds.outWidth / (sample * 2) >= 480 && bounds.outHeight / (sample * 2) >= 320) sample *= 2;
+                BitmapFactory.Options options = new BitmapFactory.Options();
+                options.inSampleSize = sample;
+                options.inPreferredConfig = Bitmap.Config.RGB_565;
+                Bitmap decoded = BitmapFactory.decodeFile(photo.getAbsolutePath(), options);
+                if (decoded == null) {
+                    respond(out, 415, "Unsupported Media Type", "{\\"error\\":\\"Не удалось декодировать изображение\\"}");
+                    return;
+                }
+                float scale = Math.max(360f / decoded.getWidth(), 240f / decoded.getHeight());
+                int scaledWidth = Math.max(360, Math.round(decoded.getWidth() * scale));
+                int scaledHeight = Math.max(240, Math.round(decoded.getHeight() * scale));
+                Bitmap scaled = Bitmap.createScaledBitmap(decoded, scaledWidth, scaledHeight, true);
+                if (scaled != decoded) decoded.recycle();
+                int left = Math.max(0, (scaledWidth - 360) / 2);
+                int top = Math.max(0, (scaledHeight - 240) / 2);
+                Bitmap thumbnail = Bitmap.createBitmap(scaled, left, top, 360, 240);
+                if (thumbnail != scaled) scaled.recycle();
+                ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
+                thumbnail.compress(Bitmap.CompressFormat.JPEG, 76, jpeg);
+                thumbnail.recycle();
+                respondBinary(out, 200, "OK", "image/jpeg", jpeg.toByteArray());
+                return;
+            }
             if ("DELETE".equals(method) && "/api/files".equals(route)) {
                 String kind = query.get("kind");
                 if (!"photo".equals(kind)) {
@@ -348,6 +397,17 @@ final class LocalHttpServer {
 
     private long parseLong(String value, long fallback) {
         try { return Long.parseLong(value); } catch (Exception e) { return fallback; }
+    }
+
+    private void respondBinary(OutputStream out, int code, String message, String contentType, byte[] bytes) throws Exception {
+        String header = "HTTP/1.1 " + code + " " + message + "\\r\\n"
+                + "Content-Type: " + contentType + "\\r\\n"
+                + "Content-Length: " + bytes.length + "\\r\\n"
+                + "Cache-Control: no-store\\r\\n"
+                + "Connection: close\\r\\n\\r\\n";
+        out.write(header.getBytes(StandardCharsets.US_ASCII));
+        out.write(bytes);
+        out.flush();
     }
 
     private void respond(OutputStream out, int code, String message, String body) throws Exception {
