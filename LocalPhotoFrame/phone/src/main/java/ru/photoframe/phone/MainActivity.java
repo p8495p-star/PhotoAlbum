@@ -63,6 +63,7 @@ public class MainActivity extends Activity {
     private static final String SERVICE_TYPE = "_photoframe._tcp.";
     private static final int PICK_FILES = 4102;
     private static final String RELEASES_API = "https://api.github.com/repos/p8495p-star/PhotoAlbum/releases?per_page=50";
+    private static final String TV_NAMES_PREFS = "photoframe_tv_names";
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final List<TvDevice> devices = new ArrayList<>();
@@ -131,6 +132,7 @@ public class MainActivity extends Activity {
 
     private static final class TvDevice {
         String name;
+        String deviceId;
         final String host;
         final int port;
         TvDevice(String name, String host, int port) {
@@ -235,18 +237,19 @@ public class MainActivity extends Activity {
 
         LinearLayout deviceRow = new LinearLayout(this);
         deviceRow.setOrientation(LinearLayout.HORIZONTAL);
+        deviceRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams selectorParams = new LinearLayout.LayoutParams(0, dp(60), 1f);
-        selectorParams.setMargins(0, dp(5), dp(6), dp(5));
+        selectorParams.setMargins(0, 0, dp(6), 0);
         deviceRow.addView(deviceSelector, selectorParams);
+        deviceSelector.setGravity(Gravity.CENTER_VERTICAL);
 
         renameButton = button("✎");
         renameButton.setTextSize(22);
         renameButton.setEnabled(false);
         renameButton.setOnClickListener(v -> showRenameTvDialog());
         LinearLayout.LayoutParams renameParams = new LinearLayout.LayoutParams(dp(64), dp(60));
-        renameParams.setMargins(0, dp(5), 0, dp(5));
         deviceRow.addView(renameButton, renameParams);
-        root.addView(deviceRow, new LinearLayout.LayoutParams(-1, -2));
+        root.addView(deviceRow, phoneButtonLayout());
 
         selectedLabel = new TextView(this);
         selectedLabel.setText("Телевизор не выбран");
@@ -689,8 +692,15 @@ public class MainActivity extends Activity {
                 JSONObject info = requestJson(device.base() + "/api/info", null, null);
                 String deviceId = info.optString("deviceId");
                 if (deviceId.isEmpty()) throw new IllegalStateException("Телевизор не вернул идентификатор");
+                device.deviceId = deviceId;
                 String remoteName = info.optString("deviceName", "").trim();
-                if (!remoteName.isEmpty()) device.name = remoteName;
+                String localAlias = getSharedPreferences(TV_NAMES_PREFS, MODE_PRIVATE)
+                        .getString(deviceId, null);
+                if (localAlias != null && !localAlias.trim().isEmpty()) {
+                    device.name = localAlias.trim();
+                } else if (!remoteName.isEmpty()) {
+                    device.name = remoteName;
+                }
                 String token = getPreferences(MODE_PRIVATE).getString("token_" + deviceId, null);
                 if (token != null && !token.isEmpty()) {
                     runOnUiThread(() -> setSelected(device, deviceId, token));
@@ -749,6 +759,7 @@ public class MainActivity extends Activity {
         selectedLabel.setText("Подключено: " + device.name);
         selectedLabel.setVisibility(View.VISIBLE);
         renameButton.setEnabled(true);
+        updateDeviceSelectorLabel(device);
         sendButton.setEnabled(true);
         managePhotosButton.setEnabled(true);
         status.setText("Готов к передаче. Выбери файлы.");
@@ -756,8 +767,7 @@ public class MainActivity extends Activity {
 
     private void showRenameTvDialog() {
         final TvDevice target = selected;
-        final String token = selectedToken;
-        if (target == null || token == null) {
+        if (target == null || target.deviceId == null || target.deviceId.isEmpty()) {
             Toast.makeText(this, "Сначала выбери и подключи телевизор.", Toast.LENGTH_LONG).show();
             return;
         }
@@ -769,7 +779,7 @@ public class MainActivity extends Activity {
         input.setHint("Например: Гостиная");
         new AlertDialog.Builder(this)
                 .setTitle("Переименовать телевизор")
-                .setMessage("Новое имя будет отображаться в списке устройств.")
+                .setMessage("Имя сохраняется только в этом приложении на телефоне. Русский язык поддерживается.")
                 .setView(input)
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Сохранить", (dialog, which) -> {
@@ -780,29 +790,16 @@ public class MainActivity extends Activity {
                         return;
                     }
                     if (name.length() > 40) name = name.substring(0, 40).trim();
-                    final String newName = name;
-                    status.setText("Сохраняем имя телевизора…");
-                    io.execute(() -> {
-                        try {
-                            JSONObject result = requestJson(target.base()
-                                    + "/api/device/name?name=" + enc(newName), token, "POST");
-                            String savedName = result.optString("deviceName", newName);
-                            runOnUiThread(() -> {
-                                target.name = savedName;
-                                if (selected == target) {
-                                    selectedLabel.setText("Подключено: " + savedName);
-                                }
-                                updateDeviceSelectorLabel(target);
-                                status.setText("Имя телевизора изменено: " + savedName);
-                                Toast.makeText(this, "Телевизор переименован", Toast.LENGTH_SHORT).show();
-                            });
-                        } catch (Exception e) {
-                            runOnUiThread(() -> {
-                                status.setText("Не удалось переименовать ТВ: " + e.getMessage());
-                                Toast.makeText(this, "Не удалось изменить имя телевизора", Toast.LENGTH_LONG).show();
-                            });
-                        }
-                    });
+                    target.name = name;
+                    getSharedPreferences(TV_NAMES_PREFS, MODE_PRIVATE).edit()
+                            .putString(target.deviceId, name)
+                            .apply();
+                    if (selected == target) {
+                        selectedLabel.setText("Подключено: " + name);
+                    }
+                    updateDeviceSelectorLabel(target);
+                    status.setText("Имя телевизора сохранено на телефоне: " + name);
+                    Toast.makeText(this, "Название сохранено", Toast.LENGTH_SHORT).show();
                 })
                 .show();
     }
