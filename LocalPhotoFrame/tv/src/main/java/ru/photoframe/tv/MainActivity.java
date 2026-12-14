@@ -526,7 +526,6 @@ public class MainActivity extends Activity {
             videoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)));
             videoPlayer.prepare();
             videoPlayer.play();
-            setNowPlaying("Видео: " + file.getName() + "  •  фоновая музыка продолжает играть");
         } else {
             videoPlayer.stop();
             videoView.setVisibility(View.GONE);
@@ -535,7 +534,6 @@ public class MainActivity extends Activity {
             opts.inSampleSize = 1;
             image.setImageBitmap(loadScaledBitmap(file));
             applyRandomTransition();
-            setNowPlaying("Фото " + (slideshowIndex + 1) + " из " + slideshow.size() + ": " + file.getName());
             handler.postDelayed(nextRunnable, slideshowIntervalSeconds * 1000L);
         }
     }
