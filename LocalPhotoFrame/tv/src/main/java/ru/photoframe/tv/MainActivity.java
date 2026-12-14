@@ -241,7 +241,7 @@ public class MainActivity extends Activity {
     private void showGallery() {
         // Avoid keeping a slideshow player attached to a file while the user manages the library.
         stopSlideshow();
-        new TvGalleryDialog(this, videoPlayer, videoView).show();
+        new TvGalleryDialog(this, videoPlayer, videoView, controlPanel).show();
     }
 
     private void startPlayers() {
