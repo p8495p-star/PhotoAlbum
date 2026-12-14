@@ -130,7 +130,7 @@ public class MainActivity extends Activity {
     private boolean discovering = false;
 
     private static final class TvDevice {
-        final String name;
+        String name;
         final String host;
         final int port;
         TvDevice(String name, String host, int port) {
