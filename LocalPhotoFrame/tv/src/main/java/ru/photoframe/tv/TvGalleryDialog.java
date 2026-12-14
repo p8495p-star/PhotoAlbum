@@ -15,6 +15,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.AdapterView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -62,6 +63,7 @@ final class TvGalleryDialog {
         Bitmap thumbnail;
         boolean loading;
         boolean selected;
+        boolean focused;
 
         GalleryItem(File file, boolean video) {
             this.file = file;
@@ -86,15 +88,17 @@ final class TvGalleryDialog {
         LinearLayout header = new LinearLayout(activity);
         header.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(activity);
-        title.setText("Галерея телевизора");
+        title.setText("Галерея");
         title.setTextSize(22);
         title.setTypeface(null, 1);
         title.setTextColor(0xFFF4F7FC);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
 
         selectAllButton = button("Выбрать все");
+        selectAllButton.setId(View.generateViewId());
         header.addView(selectAllButton, new LinearLayout.LayoutParams(dp(180), dp(46)));
         Button closeButton = button("Закрыть");
+        closeButton.setId(View.generateViewId());
         LinearLayout.LayoutParams closeParams = new LinearLayout.LayoutParams(dp(150), dp(46));
         closeParams.leftMargin = dp(8);
         header.addView(closeButton, closeParams);
@@ -105,7 +109,9 @@ final class TvGalleryDialog {
         tabs.setGravity(Gravity.CENTER);
         tabs.setPadding(0, dp(12), 0, dp(10));
         photosTab = button("Фото (" + photos.size() + ")");
+        photosTab.setId(View.generateViewId());
         videosTab = button("Видео (" + videos.size() + ")");
+        videosTab.setId(View.generateViewId());
         LinearLayout.LayoutParams tabParams = new LinearLayout.LayoutParams(0, dp(48), 1f);
         tabParams.setMargins(0, 0, dp(8), 0);
         tabs.addView(photosTab, tabParams);
@@ -116,6 +122,10 @@ final class TvGalleryDialog {
 
         FrameLayout content = new FrameLayout(activity);
         grid = new GridView(activity);
+        grid.setId(View.generateViewId());
+        grid.setFocusable(true);
+        grid.setFocusableInTouchMode(true);
+        grid.setItemsCanFocus(false);
         grid.setNumColumns(5);
         grid.setHorizontalSpacing(dp(12));
         grid.setVerticalSpacing(dp(12));
@@ -138,8 +148,11 @@ final class TvGalleryDialog {
         footer.setGravity(Gravity.CENTER_VERTICAL);
         footer.setPadding(0, dp(12), 0, 0);
         previewButton = button("Просмотреть");
+        previewButton.setId(View.generateViewId());
         deleteButton = button("Удалить (0)");
+        deleteButton.setId(View.generateViewId());
         Button footerClose = button("Назад");
+        footerClose.setId(View.generateViewId());
         LinearLayout.LayoutParams footerParams = new LinearLayout.LayoutParams(0, dp(52), 1f);
         footerParams.setMargins(0, 0, dp(8), 0);
         footer.addView(previewButton, footerParams);
@@ -154,13 +167,85 @@ final class TvGalleryDialog {
         adapter = new GalleryAdapter(visibleItems);
         grid.setAdapter(adapter);
 
-        photosTab.setOnClickListener(v -> switchKind("photo"));
-        videosTab.setOnClickListener(v -> switchKind("video"));
+        photosTab.setOnClickListener(v -> {
+            switchKind("photo");
+            grid.requestFocus();
+        });
+        videosTab.setOnClickListener(v -> {
+            switchKind("video");
+            grid.requestFocus();
+        });
         selectAllButton.setOnClickListener(v -> toggleSelectAll());
         previewButton.setOnClickListener(v -> previewSelected());
         deleteButton.setOnClickListener(v -> confirmDeleteSelected());
         closeButton.setOnClickListener(v -> dialog.dismiss());
         footerClose.setOnClickListener(v -> dialog.dismiss());
+
+        // Make the D-pad path deterministic instead of relying on Android's spatial guess.
+        selectAllButton.setNextFocusDownId(photosTab.getId());
+        selectAllButton.setNextFocusRightId(closeButton.getId());
+        closeButton.setNextFocusLeftId(selectAllButton.getId());
+        closeButton.setNextFocusDownId(videosTab.getId());
+        photosTab.setNextFocusRightId(videosTab.getId());
+        videosTab.setNextFocusLeftId(photosTab.getId());
+        photosTab.setNextFocusUpId(selectAllButton.getId());
+        videosTab.setNextFocusUpId(closeButton.getId());
+        photosTab.setNextFocusDownId(grid.getId());
+        videosTab.setNextFocusDownId(grid.getId());
+        grid.setNextFocusUpId(photosTab.getId());
+        grid.setNextFocusDownId(previewButton.getId());
+        previewButton.setNextFocusUpId(grid.getId());
+        previewButton.setNextFocusRightId(deleteButton.getId());
+        deleteButton.setNextFocusLeftId(previewButton.getId());
+        deleteButton.setNextFocusRightId(footerClose.getId());
+        footerClose.setNextFocusLeftId(deleteButton.getId());
+
+        grid.setOnItemClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= visibleItems.size()) return;
+            GalleryItem item = visibleItems.get(position);
+            if (focusedItem != null && focusedItem != item) focusedItem.focused = false;
+            focusedItem = item;
+            item.focused = true;
+            item.selected = !item.selected;
+            if (view != null) view.setBackground(itemBackground(item.selected, true));
+            if (adapter != null) adapter.notifyDataSetChanged();
+            updateControls();
+        });
+        grid.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (position < 0 || position >= visibleItems.size()) return;
+                GalleryItem next = visibleItems.get(position);
+                if (focusedItem != null && focusedItem != next) {
+                    GalleryItem previous = focusedItem;
+                    previous.focused = false;
+                    int oldPosition = visibleItems.indexOf(previous);
+                    int firstVisible = grid.getFirstVisiblePosition();
+                    if (oldPosition >= firstVisible
+                            && oldPosition < firstVisible + grid.getChildCount()) {
+                        View oldView = grid.getChildAt(oldPosition - firstVisible);
+                        if (oldView != null) oldView.setBackground(itemBackground(previous.selected, false));
+                    }
+                }
+                focusedItem = next;
+                next.focused = true;
+                if (view != null) view.setBackground(itemBackground(next.selected, true));
+            }
+
+            @Override public void onNothingSelected(AdapterView<?> parent) {
+                if (focusedItem != null) {
+                    GalleryItem previous = focusedItem;
+                    previous.focused = false;
+                    int oldPosition = visibleItems.indexOf(previous);
+                    int firstVisible = grid.getFirstVisiblePosition();
+                    if (oldPosition >= firstVisible
+                            && oldPosition < firstVisible + grid.getChildCount()) {
+                        View oldView = grid.getChildAt(oldPosition - firstVisible);
+                        if (oldView != null) oldView.setBackground(itemBackground(previous.selected, false));
+                    }
+                    focusedItem = null;
+                }
+            }
+        });
 
         dialog.setContentView(page);
         dialog.setOnDismissListener(d -> background.shutdownNow());
@@ -172,7 +257,7 @@ final class TvGalleryDialog {
                     WindowManager.LayoutParams.MATCH_PARENT);
         }
         switchKind("photo");
-        page.requestFocus();
+        photosTab.requestFocus();
     }
 
     private void loadItems(String kind, List<GalleryItem> destination) {
@@ -198,9 +283,15 @@ final class TvGalleryDialog {
     }
 
     private void switchKind(String kind) {
+        if (focusedItem != null) focusedItem.focused = false;
+        focusedItem = null;
         currentKind = kind;
         visibleItems = "video".equals(kind) ? videos : photos;
+        if (grid != null && photosTab != null && videosTab != null) {
+            grid.setNextFocusUpId("video".equals(kind) ? videosTab.getId() : photosTab.getId());
+        }
         if (adapter != null) adapter.setItems(visibleItems);
+        if (grid != null && !visibleItems.isEmpty()) grid.setSelection(0);
         if (photosTab != null && videosTab != null) {
             boolean showPhotos = "photo".equals(kind);
             photosTab.setBackground(tabBackground(showPhotos));
@@ -484,6 +575,18 @@ final class TvGalleryDialog {
             button.setScaleX(focused ? 1.02f : 1f);
             button.setScaleY(focused ? 1.02f : 1f);
         });
+        button.setOnKeyListener((view, event) -> {
+            int key = event.getKeyCode();
+            if (key == android.view.KeyEvent.KEYCODE_DPAD_CENTER
+                    || key == android.view.KeyEvent.KEYCODE_ENTER
+                    || key == android.view.KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_UP) {
+                    view.performClick();
+                }
+                return true;
+            }
+            return false;
+        });
         return button;
     }
 
@@ -520,11 +623,9 @@ final class TvGalleryDialog {
             LinearLayout cell = new LinearLayout(activity);
             cell.setOrientation(LinearLayout.VERTICAL);
             cell.setPadding(dp(5), dp(5), dp(5), dp(5));
-            cell.setFocusable(true);
+            cell.setFocusable(false);
             cell.setFocusableInTouchMode(false);
-            cell.setBackground(itemBackground(item.selected, false));
-            cell.setOnFocusChangeListener((view, focused) ->
-                    cell.setBackground(itemBackground(item.selected, focused)));
+            cell.setBackground(itemBackground(item.selected, item.focused));
 
             FrameLayout frame = new FrameLayout(activity);
             frame.setBackgroundColor(0xFF111C2B);
@@ -593,16 +694,6 @@ final class TvGalleryDialog {
             nameParams.topMargin = dp(3);
             cell.addView(name, nameParams);
 
-            cell.setOnClickListener(v -> {
-                focusedItem = item;
-                item.selected = !item.selected;
-                notifyDataSetChanged();
-                updateControls();
-            });
-            cell.setOnFocusChangeListener((view, focused) -> {
-                if (focused) focusedItem = item;
-                cell.setBackground(itemBackground(item.selected, focused));
-            });
             return cell;
         }
     }

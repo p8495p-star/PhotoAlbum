@@ -60,7 +60,7 @@ public class MainActivity extends Activity {
     private boolean slideshowRunning = false;
     private ImageView image;
     private LinearLayout controlPanel;
-    private Button radioMenuButton;
+    private Button musicMenuButton;
     private Button settingsMenuButton;
     private boolean menuOpen = false;
     private int slideshowIntervalSeconds = 3;
@@ -99,7 +99,11 @@ public class MainActivity extends Activity {
             deviceId = UUID.randomUUID().toString();
             getPreferences(MODE_PRIVATE).edit().putString("device_id", deviceId).apply();
         }
-        slideshowIntervalSeconds = getPreferences(MODE_PRIVATE).getInt("slideshow_interval", 3);
+        int savedInterval = getPreferences(MODE_PRIVATE).getInt("slideshow_interval", 3);
+        slideshowIntervalSeconds = (savedInterval == 3 || savedInterval == 5
+                || savedInterval == 10 || savedInterval == 15) ? savedInterval : 3;
+        getPreferences(MODE_PRIVATE).edit()
+                .putInt("slideshow_interval", slideshowIntervalSeconds).apply();
         currentStationIndex = getPreferences(MODE_PRIVATE).getInt("station_index", 0);
         pin = getPreferences(MODE_PRIVATE).getString("pair_pin", null);
         if (pin == null) {
@@ -163,30 +167,19 @@ public class MainActivity extends Activity {
         stop.setOnClickListener(v -> stopSlideshow());
         row.addView(stop, compactMenuButtonLayout());
 
-        Button radio = button("♫ Радио");
-        radioMenuButton = radio;
-        radio.setOnClickListener(v -> showStations());
-        row.addView(radio, compactMenuButtonLayout());
-
-        Button music = button("♪ Моя музыка");
+        Button music = button("♫ Моя музыка");
+        musicMenuButton = music;
         music.setOnClickListener(v -> showLocalMusic());
         row.addView(music, compactMenuButtonLayout());
+
+        Button gallery = button("▦ Галерея");
+        gallery.setOnClickListener(v -> showGallery());
+        row.addView(gallery, compactMenuButtonLayout());
 
         Button settings = button("⚙");
         settingsMenuButton = settings;
         settings.setOnClickListener(v -> showSettings());
         row.addView(settings, compactMenuButtonLayout());
-
-        LinearLayout galleryRow = new LinearLayout(this);
-        galleryRow.setGravity(Gravity.CENTER_HORIZONTAL);
-        LinearLayout.LayoutParams galleryRowParams =
-                new LinearLayout.LayoutParams(-1, dp(42));
-        galleryRowParams.setMargins(0, dp(8), 0, 0);
-        panel.addView(galleryRow, galleryRowParams);
-
-        Button gallery = button("▦ Галерея фото и видео");
-        gallery.setOnClickListener(v -> showGallery());
-        galleryRow.addView(gallery, new LinearLayout.LayoutParams(dp(280), dp(42)));
 
         setContentView(root);
         start.requestFocus();
@@ -655,16 +648,32 @@ public class MainActivity extends Activity {
         File folder = new File(new File(getFilesDir(), "media"), "music");
         File[] files = folder.listFiles();
         List<File> tracks = new ArrayList<>();
-        if (files != null) for (File f : files) if (f.isFile()) tracks.add(f);
-        if (tracks.isEmpty()) {
-            android.util.Log.i("PhotoFrameTV", String.valueOf("Музыка не загружена. Отправь MP3/M4A/FLAC с телефона."));
-            return;
+        if (files != null) {
+            for (File file : files) {
+                if (file.isFile()) tracks.add(file);
+            }
         }
         tracks.sort(Comparator.comparing(File::getName, String.CASE_INSENSITIVE_ORDER));
-        String[] names = new String[tracks.size()];
-        for (int i = 0; i < tracks.size(); i++) names[i] = tracks.get(i).getName();
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Моя музыка")
-                .setItems(names, (d, which) -> playMusicQueue(tracks, which))
+
+        String[] choices = new String[tracks.size() + 1];
+        choices[0] = "♫ Интернет-радио";
+        for (int i = 0; i < tracks.size(); i++) {
+            choices[i + 1] = tracks.get(i).getName();
+        }
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Моя музыка")
+                .setMessage(tracks.isEmpty()
+                        ? "Музыка ещё не загружена. Интернет-радио доступно ниже."
+                        : "Выбери радиостанцию или локальную музыку.")
+                .setItems(choices, (d, which) -> {
+                    if (which == 0) {
+                        d.dismiss();
+                        showStations();
+                    } else {
+                        playMusicQueue(tracks, which - 1);
+                    }
+                })
                 .create();
         dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
         dialog.show();
@@ -709,8 +718,10 @@ public class MainActivity extends Activity {
     }
 
     private void showSettings() {
-        String[] choices = {"1 секунда", "3 секунды", "5 секунд"};
-        int checked = slideshowIntervalSeconds == 1 ? 0 : slideshowIntervalSeconds == 5 ? 2 : 1;
+        String[] choices = {"3 секунды", "5 секунд", "10 секунд", "15 секунд"};
+        int checked = slideshowIntervalSeconds == 5 ? 1
+                : slideshowIntervalSeconds == 10 ? 2
+                : slideshowIntervalSeconds == 15 ? 3 : 0;
         String version = "неизвестно";
         try {
             android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
@@ -723,7 +734,8 @@ public class MainActivity extends Activity {
                         + "\\nАвтоматическая проверка GitHub выполняется в фоне. "
                         + "Можно также проверить обновление вручную.")
                 .setSingleChoiceItems(choices, checked, (choiceDialog, which) -> {
-                    slideshowIntervalSeconds = which == 0 ? 1 : which == 1 ? 3 : 5;
+                    int[] intervals = {3, 5, 10, 15};
+                    slideshowIntervalSeconds = intervals[which];
                     getPreferences(MODE_PRIVATE).edit()
                             .putInt("slideshow_interval", slideshowIntervalSeconds).apply();
                     android.util.Log.i("PhotoFrameTV",
@@ -877,7 +889,7 @@ public class MainActivity extends Activity {
             else {
                 menuOpen = true;
                 controlPanel.setVisibility(View.VISIBLE);
-                if (radioMenuButton != null) radioMenuButton.requestFocus();
+                if (musicMenuButton != null) musicMenuButton.requestFocus();
             }
             return true;
         }
@@ -891,7 +903,7 @@ public class MainActivity extends Activity {
                 else {
                     menuOpen = true;
                     controlPanel.setVisibility(View.VISIBLE);
-                    if (radioMenuButton != null) radioMenuButton.requestFocus();
+                    if (musicMenuButton != null) musicMenuButton.requestFocus();
                 }
             } else if (controlPanel != null) {
                 controlPanel.setVisibility(controlPanel.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
