@@ -217,6 +217,11 @@ public class MainActivity extends Activity {
         if (nowPlaying != null) nowPlaying.setVisibility(View.GONE);
     };
 
+    private void hideNowPlaying() {
+        handler.removeCallbacks(hideNowPlayingRunnable);
+        if (nowPlaying != null) nowPlaying.setVisibility(View.GONE);
+    }
+
     private void showInfo(String message) {
         if (info == null) return;
         handler.removeCallbacks(hideInfoRunnable);
@@ -509,6 +514,7 @@ public class MainActivity extends Activity {
 
     private void showCurrent() {
         handler.removeCallbacks(nextRunnable);
+        hideNowPlaying();
         if (!slideshowRunning || slideshow.isEmpty()) return;
         if (slideshowIndex >= slideshow.size()) slideshowIndex = 0;
         File file = slideshow.get(slideshowIndex);
