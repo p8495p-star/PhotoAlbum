@@ -667,30 +667,58 @@ public class MainActivity extends Activity {
         dialog.show();
     }
 
-    private List<Station> loadM3uStations() {
-        List<Station> result = new ArrayList<>();
-        File folder = new File(new File(getFilesDir(), "media"), "playlist");
-        File[] playlists = folder.listFiles();
-        if (playlists == null) return result;
-        for (File playlist : playlists) {
-            if (!playlist.isFile()) continue;
-            String title = null;
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                    new FileInputStream(playlist), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    line = line.trim();
-                    if (line.isEmpty()) continue;
-                    if (line.startsWith("#EXTINF")) {
-                        int comma = line.indexOf(',');
-                        title = comma >= 0 ? line.substring(comma + 1).trim() : playlist.getName();
-                    } else if (!line.startsWith("#") && (line.startsWith("http://") || line.startsWith("https://"))) {
-                        result.add(new Station(title == null || title.isEmpty() ? line : title, line));
-                        title = null;
+    private void appendM3uStations(BufferedReader reader, String fallbackTitle,
+                                   List<Station> result) throws Exception {
+        String title = null;
+        String line;
+        while ((line = reader.readLine()) != null) {
+            line = line.trim();
+            if (line.isEmpty()) continue;
+            if (line.startsWith("#EXTINF")) {
+                int comma = line.indexOf(',');
+                title = comma >= 0 ? line.substring(comma + 1).trim() : fallbackTitle;
+            } else if (!line.startsWith("#")
+                    && (line.startsWith("http://") || line.startsWith("https://"))) {
+                String stream = line.trim();
+                boolean duplicate = false;
+                for (Station existing : result) {
+                    if (existing.url.equalsIgnoreCase(stream)) {
+                        duplicate = true;
+                        break;
                     }
                 }
-            } catch (Exception e) {
-                android.util.Log.w("PhotoFrame", "Cannot read playlist " + playlist.getName(), e);
+                if (!duplicate) {
+                    String stationName = title == null || title.isEmpty() ? fallbackTitle : title;
+                    result.add(new Station(stationName, stream));
+                }
+                title = null;
+            }
+        }
+    }
+
+    private List<Station> loadM3uStations() {
+        List<Station> result = new ArrayList<>();
+
+        // Built-in Monte Carlo stations extracted from the supplied app's catalogue.
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                getAssets().open("monte-carlo.m3u"), StandardCharsets.UTF_8))) {
+            appendM3uStations(reader, "Monte Carlo", result);
+        } catch (Exception e) {
+            android.util.Log.w("PhotoFrame", "Cannot read built-in Monte Carlo playlist", e);
+        }
+
+        // User playlists uploaded from the phone remain supported.
+        File folder = new File(new File(getFilesDir(), "media"), "playlist");
+        File[] playlists = folder.listFiles();
+        if (playlists != null) {
+            for (File playlist : playlists) {
+                if (!playlist.isFile()) continue;
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                        new FileInputStream(playlist), StandardCharsets.UTF_8))) {
+                    appendM3uStations(reader, playlist.getName(), result);
+                } catch (Exception e) {
+                    android.util.Log.w("PhotoFrame", "Cannot read playlist " + playlist.getName(), e);
+                }
             }
         }
         return result;
