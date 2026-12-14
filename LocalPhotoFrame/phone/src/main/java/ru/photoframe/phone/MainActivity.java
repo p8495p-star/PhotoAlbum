@@ -589,7 +589,7 @@ public class MainActivity extends Activity {
                     }
                 }
                 final int deletedCount = deleted;
-                final String errorText = errors.isEmpty() ? "" : "\\nНе удалось удалить: " + String.join("; ", errors);
+                final String errorText = errors.isEmpty() ? "" : "\nНе удалось удалить: " + String.join("; ", errors);
                 runOnUiThread(() -> {
                     status.setText("Удалено фотографий на ТВ: " + deletedCount + errorText);
                     Toast.makeText(this, "Удалено фото: " + deletedCount, Toast.LENGTH_LONG).show();
