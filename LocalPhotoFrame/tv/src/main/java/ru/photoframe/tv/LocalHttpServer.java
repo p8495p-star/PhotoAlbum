@@ -123,7 +123,10 @@ final class LocalHttpServer {
             if ("GET".equals(method) && "/api/info".equals(route)) {
                 JSONObject info = new JSONObject();
                 info.put("deviceId", deviceId);
-                info.put("deviceName", android.os.Build.MODEL == null ? "Android TV" : android.os.Build.MODEL);
+                String customName = context.getSharedPreferences("photoframe_device", Context.MODE_PRIVATE)
+                        .getString("device_name", "").trim();
+                String modelName = android.os.Build.MODEL == null ? "Android TV" : android.os.Build.MODEL;
+                info.put("deviceName", customName.isEmpty() ? modelName : customName);
                 info.put("pinRequired", prefs.getAll().isEmpty());
                 try {
                     android.content.pm.PackageInfo app = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
