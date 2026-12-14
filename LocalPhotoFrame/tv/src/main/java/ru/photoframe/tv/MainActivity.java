@@ -107,6 +107,12 @@ public class MainActivity extends Activity {
         buildUi();
         startPlayers();
         startReceiver();
+        PhotoFrameAutoUpdateScheduler.schedule(getApplicationContext());
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 5104);
+        }
     }
 
     private void buildUi() {
@@ -358,6 +364,33 @@ public class MainActivity extends Activity {
             } else {
                 info.setText("Разрешение на установку не выдано. APK сохранён в памяти ТВ.");
             }
+        }
+        handler.post(this::showPendingBackgroundUpdateConfirmation);
+    }
+
+    private void showPendingBackgroundUpdateConfirmation() {
+        if (isFinishing() || Build.VERSION.SDK_INT >= 17 && isDestroyed()) return;
+        android.content.SharedPreferences prefs = getSharedPreferences("photoframe_updates", MODE_PRIVATE);
+        String encoded = prefs.getString("pending_install_confirmation", null);
+        if (encoded == null || encoded.isEmpty()) return;
+        try {
+            Intent confirmation = Intent.parseUri(encoded, Intent.URI_INTENT_SCHEME);
+            new AlertDialog.Builder(this)
+                    .setTitle("Обновление Фотоальбома ТВ")
+                    .setMessage("Обновление скачано в фоновом режиме. Android просит подтвердить установку.")
+                    .setNegativeButton("Позже", null)
+                    .setPositiveButton("Открыть установку", (dialog, which) -> {
+                        prefs.edit().remove("pending_install_confirmation").apply();
+                        try {
+                            startActivity(confirmation);
+                        } catch (Exception e) {
+                            info.setText("Не удалось открыть подтверждение установки: " + e.getMessage());
+                        }
+                    })
+                    .show();
+        } catch (Exception e) {
+            prefs.edit().remove("pending_install_confirmation").apply();
+            android.util.Log.e("PhotoFrameUpdater", "Cannot restore pending installer confirmation", e);
         }
     }
 
