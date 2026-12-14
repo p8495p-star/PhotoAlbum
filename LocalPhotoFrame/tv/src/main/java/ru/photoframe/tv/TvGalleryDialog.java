@@ -58,6 +58,8 @@ final class TvGalleryDialog {
     private String currentKind = "photo";
     private List<GalleryItem> visibleItems = photos;
     private GalleryItem focusedItem;
+    private long centerKeyDownAt;
+    private boolean centerKeyLongPressHandled;
 
     private static final class GalleryItem {
         final File file;
@@ -207,16 +209,53 @@ final class TvGalleryDialog {
         deleteButton.setNextFocusRightId(footerClose.getId());
         footerClose.setNextFocusLeftId(deleteButton.getId());
 
+        // Short OK/click opens the selected media. Selection is reserved for a long press.
         grid.setOnItemClickListener((parent, view, position, id) -> {
             if (position < 0 || position >= visibleItems.size()) return;
             GalleryItem item = visibleItems.get(position);
-            if (focusedItem != null && focusedItem != item) focusedItem.focused = false;
-            focusedItem = item;
-            item.focused = true;
-            item.selected = !item.selected;
-            if (view != null) view.setBackground(itemBackground(item.selected, true));
-            if (adapter != null) adapter.notifyDataSetChanged();
-            updateControls();
+            setFocusedItem(item, view);
+            showPreview(item);
+        });
+        grid.setLongClickable(true);
+        grid.setOnItemLongClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= visibleItems.size()) return true;
+            toggleItemSelection(position, view);
+            return true;
+        });
+
+        // Some TV remotes report a held OK key as repeated DPAD_CENTER/ENTER events
+        // rather than a touch long-click. Detect both repeat events and elapsed hold time.
+        grid.setOnKeyListener((view, keyCode, event) -> {
+            if (keyCode != android.view.KeyEvent.KEYCODE_DPAD_CENTER
+                    && keyCode != android.view.KeyEvent.KEYCODE_ENTER
+                    && keyCode != android.view.KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                return false;
+            }
+            if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                if (event.getRepeatCount() == 0) {
+                    centerKeyDownAt = event.getDownTime();
+                    centerKeyLongPressHandled = false;
+                    return false;
+                }
+                centerKeyLongPressHandled = true;
+                return true;
+            }
+            if (event.getAction() == android.view.KeyEvent.ACTION_UP) {
+                boolean longPress = centerKeyLongPressHandled
+                        || (centerKeyDownAt > 0L
+                        && event.getEventTime() - centerKeyDownAt >= 600L);
+                centerKeyDownAt = 0L;
+                centerKeyLongPressHandled = false;
+                if (longPress) {
+                    int position = grid.getSelectedItemPosition();
+                    if (position >= 0 && position < visibleItems.size()) {
+                        View itemView = grid.getChildAt(position - grid.getFirstVisiblePosition());
+                        toggleItemSelection(position, itemView);
+                    }
+                    return true;
+                }
+            }
+            return false;
         });
         grid.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
@@ -309,6 +348,32 @@ final class TvGalleryDialog {
                     ? "На телевизоре пока нет видео."
                     : "На телевизоре пока нет фотографий.");
         }
+        updateControls();
+    }
+
+    private void setFocusedItem(GalleryItem item, View view) {
+        if (focusedItem != null && focusedItem != item) {
+            GalleryItem previous = focusedItem;
+            previous.focused = false;
+            int oldPosition = visibleItems.indexOf(previous);
+            int firstVisible = grid.getFirstVisiblePosition();
+            if (oldPosition >= firstVisible && oldPosition < firstVisible + grid.getChildCount()) {
+                View oldView = grid.getChildAt(oldPosition - firstVisible);
+                if (oldView != null) oldView.setBackground(itemBackground(previous.selected, false));
+            }
+        }
+        focusedItem = item;
+        item.focused = true;
+        if (view != null) view.setBackground(itemBackground(item.selected, true));
+    }
+
+    private void toggleItemSelection(int position, View view) {
+        if (position < 0 || position >= visibleItems.size()) return;
+        GalleryItem item = visibleItems.get(position);
+        setFocusedItem(item, view);
+        item.selected = !item.selected;
+        if (view != null) view.setBackground(itemBackground(item.selected, true));
+        if (adapter != null) adapter.notifyDataSetChanged();
         updateControls();
     }
 
