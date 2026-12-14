@@ -362,6 +362,8 @@ public class MainActivity extends Activity {
                         .setPositiveButton("Установить", (dialog, which) -> launchTvInstaller())
                         .show();
             } else {
+                getSharedPreferences("photoframe_updates", MODE_PRIVATE).edit()
+                        .putBoolean("pending_install_permission", true).apply();
                 info.setText("Разрешение на установку не выдано. APK сохранён в памяти ТВ.");
             }
         }
@@ -371,6 +373,21 @@ public class MainActivity extends Activity {
     private void showPendingBackgroundUpdateConfirmation() {
         if (isFinishing() || Build.VERSION.SDK_INT >= 17 && isDestroyed()) return;
         android.content.SharedPreferences prefs = getSharedPreferences("photoframe_updates", MODE_PRIVATE);
+        if (prefs.getBoolean("pending_install_permission", false)) {
+            pendingUpdateFile = new File(getCacheDir(), "photoframe-tv-auto-update.apk");
+            if (pendingUpdateFile.exists()) {
+                new AlertDialog.Builder(this)
+                        .setTitle("Фоновое обновление готово")
+                        .setMessage("APK скачан, но Android ещё не разрешил Фотоальбому устанавливать обновления. Открой разрешение для установки приложений.")
+                        .setNegativeButton("Позже", null)
+                        .setPositiveButton("Разрешить установку", (dialog, which) -> {
+                            prefs.edit().remove("pending_install_permission").apply();
+                            launchTvInstaller();
+                        })
+                        .show();
+                return;
+            }
+        }
         String encoded = prefs.getString("pending_install_confirmation", null);
         if (encoded == null || encoded.isEmpty()) return;
         try {
