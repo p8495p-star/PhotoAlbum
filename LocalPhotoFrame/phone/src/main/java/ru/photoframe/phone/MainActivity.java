@@ -55,6 +55,7 @@ public class MainActivity extends Activity {
     private TextView status;
     private TextView selectedLabel;
     private Button sendButton;
+    private Button managePhotosButton;
     private File pendingPhoneUpdate;
     private boolean waitingForInstallPermission = false;
     private boolean discovering = false;
@@ -130,6 +131,11 @@ public class MainActivity extends Activity {
         sendButton.setEnabled(false);
         sendButton.setOnClickListener(v -> pickFiles());
         root.addView(sendButton);
+
+        managePhotosButton = button("Управление фото на ТВ");
+        managePhotosButton.setEnabled(false);
+        managePhotosButton.setOnClickListener(v -> showPhotoManager());
+        root.addView(managePhotosButton);
 
         Button settings = button("⚙ Настройки");
         settings.setOnClickListener(v -> showSettingsDialog());
@@ -481,7 +487,117 @@ public class MainActivity extends Activity {
         selectedToken = token;
         selectedLabel.setText("Подключено: " + device.name);
         sendButton.setEnabled(true);
+        managePhotosButton.setEnabled(true);
         status.setText("Готов к передаче. Выбери файлы.");
+    }
+
+    private void showPhotoManager() {
+        final TvDevice target = selected;
+        final String token = selectedToken;
+        if (target == null || token == null) {
+            Toast.makeText(this, "Сначала подключись к телевизору.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        status.setText("Загружаем список фотографий с ТВ…");
+        io.execute(() -> {
+            try {
+                JSONObject response = requestJson(target.base() + "/api/files", token, null);
+                JSONArray items = response.optJSONArray("items");
+                List<String> photos = new ArrayList<>();
+                if (items != null) {
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject item = items.optJSONObject(i);
+                        if (item != null && "photo".equals(item.optString("kind"))) {
+                            String name = item.optString("name");
+                            if (!name.isEmpty()) photos.add(name);
+                        }
+                    }
+                }
+                String[] names = photos.toArray(new String[0]);
+                runOnUiThread(() -> showPhotoSelectionDialog(target, token, names));
+            } catch (Exception e) {
+                runOnUiThread(() -> status.setText("Не удалось получить список фото: " + e.getMessage()));
+            }
+        });
+    }
+
+    private void showPhotoSelectionDialog(TvDevice target, String token, String[] names) {
+        status.setText("На телевизоре фотографий: " + names.length);
+        if (names.length == 0) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Фотографии на ТВ")
+                    .setMessage("На выбранном телевизоре пока нет фотографий.")
+                    .setPositiveButton("ОК", null)
+                    .show();
+            return;
+        }
+        boolean[] checked = new boolean[names.length];
+        new AlertDialog.Builder(this)
+                .setTitle("Фото на ТВ — " + names.length)
+                .setMultiChoiceItems(names, checked, (dialog, which, selectedNow) -> checked[which] = selectedNow)
+                .setPositiveButton("Удалить выбранные", (dialog, which) -> {
+                    List<String> selectedNames = new ArrayList<>();
+                    for (int i = 0; i < names.length; i++) {
+                        if (checked[i]) selectedNames.add(names[i]);
+                    }
+                    if (selectedNames.isEmpty()) {
+                        Toast.makeText(this, "Сначала отметь фотографии.", Toast.LENGTH_LONG).show();
+                    } else {
+                        confirmDeleteSelected(target, token, selectedNames);
+                    }
+                })
+                .setNeutralButton("Удалить все фото", (dialog, which) -> confirmDeleteAll(target, token, names.length))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void confirmDeleteSelected(TvDevice target, String token, List<String> names) {
+        new AlertDialog.Builder(this)
+                .setTitle("Удалить выбранные фото?")
+                .setMessage("Будет удалено фотографий: " + names.size() + ". Видео и музыка не затрагиваются.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Удалить", (dialog, which) -> deleteRemotePhotos(target, token, names, false))
+                .show();
+    }
+
+    private void confirmDeleteAll(TvDevice target, String token, int count) {
+        new AlertDialog.Builder(this)
+                .setTitle("Удалить все фотографии?")
+                .setMessage("На телевизоре будет удалено " + count + " фотографий. Видео, музыка и плейлисты останутся.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Удалить всё", (dialog, which) -> deleteRemotePhotos(target, token, new ArrayList<>(), true))
+                .show();
+    }
+
+    private void deleteRemotePhotos(TvDevice target, String token, List<String> names, boolean all) {
+        status.setText(all ? "Удаляем все фотографии на ТВ…" : "Удаляем выбранные фотографии…");
+        io.execute(() -> {
+            int deleted = 0;
+            List<String> errors = new ArrayList<>();
+            try {
+                if (all) {
+                    JSONObject result = requestJson(target.base() + "/api/files?kind=photo", token, "DELETE");
+                    deleted = result.optInt("deleted", 0);
+                } else {
+                    for (String name : names) {
+                        try {
+                            JSONObject result = requestJson(target.base() + "/api/files?kind=photo&name=" + enc(name), token, "DELETE");
+                            deleted += result.optInt("deleted", 0);
+                        } catch (Exception e) {
+                            errors.add(name + ": " + e.getMessage());
+                        }
+                    }
+                }
+                final int deletedCount = deleted;
+                final String errorText = errors.isEmpty() ? "" : "\\nНе удалось удалить: " + String.join("; ", errors);
+                runOnUiThread(() -> {
+                    status.setText("Удалено фотографий на ТВ: " + deletedCount + errorText);
+                    Toast.makeText(this, "Удалено фото: " + deletedCount, Toast.LENGTH_LONG).show();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> status.setText("Ошибка удаления фото: " + e.getMessage()));
+            }
+        });
     }
 
     private void pickFiles() {
