@@ -3,6 +3,7 @@ package ru.photoframe.tv;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
@@ -52,6 +53,10 @@ public class MainActivity extends Activity {
     private int slideshowIndex = 0;
     private boolean slideshowRunning = false;
     private ImageView image;
+    private LinearLayout controlPanel;
+    private int slideshowIntervalSeconds = 3;
+    private int currentStationIndex = 0;
+    private List<Station> stationCatalog = new ArrayList<>();
     private PlayerView videoView;
     private TextView info;
     private TextView pinView;
@@ -88,6 +93,8 @@ public class MainActivity extends Activity {
             deviceId = UUID.randomUUID().toString();
             getPreferences(MODE_PRIVATE).edit().putString("device_id", deviceId).apply();
         }
+        slideshowIntervalSeconds = getPreferences(MODE_PRIVATE).getInt("slideshow_interval", 3);
+        currentStationIndex = getPreferences(MODE_PRIVATE).getInt("station_index", 0);
         pin = getPreferences(MODE_PRIVATE).getString("pair_pin", null);
         if (pin == null) {
             pin = String.format(java.util.Locale.US, "%06d", new java.security.SecureRandom().nextInt(1000000));
@@ -113,6 +120,7 @@ public class MainActivity extends Activity {
         root.addView(videoView, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout panel = new LinearLayout(this);
+        controlPanel = panel;
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(24), dp(20), dp(24), dp(22));
         panel.setBackgroundColor(0xCC101722);
@@ -166,6 +174,20 @@ public class MainActivity extends Activity {
         music.setOnClickListener(v -> showLocalMusic());
         row.addView(music, weight());
 
+        Button settings = button("⚙ Настройки");
+        settings.setOnClickListener(v -> showSettings());
+        row.addView(settings, weight());
+
+        LinearLayout radioRow = new LinearLayout(this);
+        radioRow.setOrientation(LinearLayout.HORIZONTAL);
+        panel.addView(radioRow);
+        Button radioPrev = button("◀ Радио");
+        radioPrev.setOnClickListener(v -> changeStation(-1));
+        radioRow.addView(radioPrev, weight());
+        Button radioNext = button("Радио ▶");
+        radioNext.setOnClickListener(v -> changeStation(1));
+        radioRow.addView(radioNext, weight());
+
         nowPlaying = new TextView(this);
         nowPlaying.setText("Добавь фотографии, видео и аудио через приложение на телефоне.");
         nowPlaying.setTextColor(0xFFDAE2F0);
@@ -184,6 +206,19 @@ public class MainActivity extends Activity {
     private Button button(String label) {
         Button b = new Button(this);
         b.setText(label);
+        b.setTextColor(Color.WHITE);
+        b.setAllCaps(false);
+        b.setFocusable(true);
+        b.setFocusableInTouchMode(true);
+        b.setBackgroundTintList(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_focused}, new int[]{android.R.attr.state_pressed}, new int[]{}},
+                new int[]{0xFFFFC857, 0xFFFFD978, 0xFF59677F}));
+        b.setOnFocusChangeListener((v, focused) -> {
+            b.setTextColor(focused ? Color.BLACK : Color.WHITE);
+            b.setScaleX(focused ? 1.06f : 1f);
+            b.setScaleY(focused ? 1.06f : 1f);
+            b.setElevation(focused ? dp(10) : 0);
+        });
         return b;
     }
 
@@ -315,6 +350,8 @@ public class MainActivity extends Activity {
         }
         slideshowRunning = true;
         slideshowIndex = 0;
+        controlPanel.setVisibility(View.GONE);
+        if (musicPlayer != null && !musicPlayer.isPlaying()) playSelectedStation();
         showCurrent();
     }
 
@@ -345,8 +382,9 @@ public class MainActivity extends Activity {
             BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inSampleSize = 1;
             image.setImageBitmap(loadScaledBitmap(file));
+            applyRandomTransition();
             nowPlaying.setText("Фото " + (slideshowIndex + 1) + " из " + slideshow.size() + ": " + file.getName());
-            handler.postDelayed(nextRunnable, 9000);
+            handler.postDelayed(nextRunnable, slideshowIntervalSeconds * 1000L);
         }
     }
 
@@ -381,6 +419,7 @@ public class MainActivity extends Activity {
     private void stopSlideshow() {
         slideshowRunning = false;
         handler.removeCallbacks(nextRunnable);
+        if (controlPanel != null) controlPanel.setVisibility(View.VISIBLE);
         if (videoPlayer != null) videoPlayer.stop();
         if (videoView != null) videoView.setVisibility(View.GONE);
         if (image != null) image.setVisibility(View.VISIBLE);
@@ -388,8 +427,7 @@ public class MainActivity extends Activity {
     }
 
     private void showStations() {
-        List<Station> all = new ArrayList<>(stations);
-        all.addAll(loadM3uStations());
+        List<Station> all = getStationCatalog();
         String[] names = new String[all.size() + 1];
         for (int i = 0; i < all.size(); i++) names[i] = all.get(i).name;
         names[names.length - 1] = "Добавить поток вручную…";
@@ -399,6 +437,8 @@ public class MainActivity extends Activity {
                         addCustomStation();
                     } else {
                         Station station = all.get(which);
+                        currentStationIndex = which;
+                        getPreferences(MODE_PRIVATE).edit().putInt("station_index", currentStationIndex).apply();
                         playMusic(station.url, station.name);
                     }
                 }).show();
@@ -479,6 +519,58 @@ public class MainActivity extends Activity {
         }
     }
 
+    private List<Station> getStationCatalog() {
+        List<Station> all = new ArrayList<>(stations);
+        all.addAll(loadM3uStations());
+        stationCatalog = all;
+        return all;
+    }
+
+    private void playSelectedStation() {
+        List<Station> all = getStationCatalog();
+        if (all.isEmpty()) return;
+        currentStationIndex = Math.floorMod(currentStationIndex, all.size());
+        Station station = all.get(currentStationIndex);
+        playMusic(station.url, station.name);
+    }
+
+    private void changeStation(int delta) {
+        List<Station> all = getStationCatalog();
+        if (all.isEmpty()) { nowPlaying.setText("Сначала добавь радиостанции или M3U-плейлист."); return; }
+        currentStationIndex = Math.floorMod(currentStationIndex + delta, all.size());
+        getPreferences(MODE_PRIVATE).edit().putInt("station_index", currentStationIndex).apply();
+        Station station = all.get(currentStationIndex);
+        playMusic(station.url, station.name);
+    }
+
+    private void showSettings() {
+        String[] choices = {"1 секунда", "3 секунды", "5 секунд"};
+        int checked = slideshowIntervalSeconds == 1 ? 0 : slideshowIntervalSeconds == 5 ? 2 : 1;
+        new AlertDialog.Builder(this).setTitle("Настройки слайдшоу")
+                .setSingleChoiceItems(choices, checked, (dialog, which) -> {
+                    slideshowIntervalSeconds = which == 0 ? 1 : which == 1 ? 3 : 5;
+                    getPreferences(MODE_PRIVATE).edit().putInt("slideshow_interval", slideshowIntervalSeconds).apply();
+                    dialog.dismiss();
+                    nowPlaying.setText("Интервал смены фотографий: " + slideshowIntervalSeconds + " сек.");
+                }).setNegativeButton("Закрыть", null).show();
+    }
+
+    private void applyRandomTransition() {
+        if (image == null) return;
+        image.animate().cancel();
+        image.setAlpha(0f);
+        image.setScaleX(1f);
+        image.setScaleY(1f);
+        image.setTranslationX(0f);
+        image.setTranslationY(0f);
+        int effect = new java.util.Random().nextInt(4);
+        if (effect == 1) image.setTranslationX(dp(70));
+        else if (effect == 2) { image.setScaleX(1.12f); image.setScaleY(1.12f); }
+        else if (effect == 3) image.setTranslationY(dp(55));
+        image.animate().alpha(1f).translationX(0f).translationY(0f).scaleX(1f).scaleY(1f)
+                .setDuration(650).start();
+    }
+
     private void playMusic(String url, String title) {
         try {
             musicPlayer.setMediaItem(MediaItem.fromUri(url));
@@ -501,6 +593,10 @@ public class MainActivity extends Activity {
         }
         if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
             toggleMusic();
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_INFO) {
+            if (controlPanel != null) controlPanel.setVisibility(controlPanel.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_BACK && slideshowRunning) {
