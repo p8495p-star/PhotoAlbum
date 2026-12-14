@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.ColorStateList;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
@@ -135,7 +137,11 @@ public class MainActivity extends Activity {
         controlPanel = panel;
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(12), dp(8), dp(12), dp(8));
-        panel.setBackgroundColor(0xCC101722);
+        GradientDrawable panelGradient = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xE6101B2C, 0xE61B3555, 0xE6101B2C});
+        panelGradient.setCornerRadius(dp(14));
+        panel.setBackground(panelGradient);
         FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
         root.addView(panel, panelParams);
 
@@ -207,22 +213,42 @@ public class MainActivity extends Activity {
         return params;
     }
 
+    private GradientDrawable buttonShape(int top, int bottom, int border) {
+        GradientDrawable shape = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM, new int[]{top, bottom});
+        shape.setCornerRadius(dp(12));
+        shape.setStroke(dp(2), border);
+        return shape;
+    }
+
+    private StateListDrawable buttonBackground() {
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{-android.R.attr.state_enabled},
+                buttonShape(0xFF26344A, 0xFF1E293B, 0xFF34435B));
+        states.addState(new int[]{android.R.attr.state_pressed},
+                buttonShape(0xFF2BC5AD, 0xFF147F8D, 0xFF80F0D8));
+        states.addState(new int[]{android.R.attr.state_focused},
+                buttonShape(0xFF70B7F1, 0xFF347EC3, 0xFFFFD36E));
+        states.addState(new int[]{},
+                buttonShape(0xFF6D96C7, 0xFF426A9A, 0xFF86B5E5));
+        return states;
+    }
+
     private Button button(String label) {
         Button b = new Button(this);
         b.setText(label);
         b.setTextColor(Color.WHITE);
         b.setAllCaps(false);
         b.setTextSize(13);
-        b.setPadding(dp(4), 0, dp(4), 0);
+        b.setPadding(dp(8), 0, dp(8), 0);
         b.setFocusable(true);
         b.setFocusableInTouchMode(true);
-        b.setBackgroundTintList(new ColorStateList(
-                new int[][]{new int[]{android.R.attr.state_focused}, new int[]{android.R.attr.state_pressed}, new int[]{}},
-                new int[]{0xFFFFC857, 0xFFFFD978, 0xFF59677F}));
+        b.setBackgroundTintList(null);
+        b.setBackground(buttonBackground());
         b.setOnFocusChangeListener((v, focused) -> {
             b.setTextColor(focused ? Color.BLACK : Color.WHITE);
-            b.setScaleX(focused ? 1.06f : 1f);
-            b.setScaleY(focused ? 1.06f : 1f);
+            b.setScaleX(focused ? 1.04f : 1f);
+            b.setScaleY(focused ? 1.04f : 1f);
             b.setElevation(focused ? dp(10) : 0);
         });
         return b;

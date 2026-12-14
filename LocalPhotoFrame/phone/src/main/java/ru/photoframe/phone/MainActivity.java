@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
@@ -104,10 +105,16 @@ public class MainActivity extends Activity {
 
     private void buildUi() {
         ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        GradientDrawable pageGradient = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF0B1426, 0xFF142F4D, 0xFF0D1A2D, 0xFF08111F});
+        scroll.setBackground(pageGradient);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(20), dp(18), dp(20), dp(28));
-        root.setBackgroundColor(0xFF0B1220);
+        root.setBackgroundColor(Color.TRANSPARENT);
         getWindow().setStatusBarColor(0xFF080D18);
         getWindow().setNavigationBarColor(0xFF080D18);
         scroll.addView(root);
@@ -120,7 +127,7 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("Передача фото, видео и музыки на телевизор по домашнему Wi‑Fi. QR-код и облако не нужны.");
+        subtitle.setText("Фото, видео и музыка — напрямую по Wi‑Fi.");
         subtitle.setTextSize(15);
         subtitle.setTextColor(0xFF9AA9BE);
         subtitle.setPadding(0, dp(6), 0, dp(18));
@@ -166,30 +173,40 @@ public class MainActivity extends Activity {
         settings.setOnClickListener(v -> showSettingsDialog());
         root.addView(settings);
 
-        TextView note = new TextView(this);
-        note.setText("При первом подключении введи код, который показан на экране ТВ. После сопряжения телефон запомнит телевизор. Передача идёт напрямую по локальной сети.");
-        note.setTextSize(13);
-        note.setTextColor(0xFF8594AA);
-        note.setPadding(0, dp(14), 0, 0);
-        root.addView(note);
-
         setContentView(scroll);
+    }
+
+    private GradientDrawable buttonShape(int top, int bottom, int border) {
+        GradientDrawable shape = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM, new int[]{top, bottom});
+        shape.setCornerRadius(dp(15));
+        shape.setStroke(dp(1), border);
+        return shape;
+    }
+
+    private StateListDrawable buttonBackground() {
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{-android.R.attr.state_enabled},
+                buttonShape(0xFF202C3D, 0xFF1A2637, 0xFF27354A));
+        states.addState(new int[]{android.R.attr.state_pressed},
+                buttonShape(0xFF28B8A0, 0xFF147C86, 0xFF4ADAC0));
+        states.addState(new int[]{android.R.attr.state_focused},
+                buttonShape(0xFF398DCE, 0xFF225E9C, 0xFF77BDF2));
+        states.addState(new int[]{},
+                buttonShape(0xFF304E73, 0xFF203D60, 0xFF41648D));
+        return states;
     }
 
     private Button button(String text) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextColor(Color.WHITE);
+        b.setTextColor(0xFFF4F8FF);
         b.setAllCaps(false);
-        b.setMinHeight(dp(48));
-        b.setBackgroundTintList(new ColorStateList(
-                new int[][]{
-                        new int[]{-android.R.attr.state_enabled},
-                        new int[]{android.R.attr.state_pressed},
-                        new int[]{}
-                },
-                new int[]{0xFF253247, 0xFF137D70, 0xFF26384F}
-        ));
+        b.setMinHeight(dp(52));
+        b.setPadding(dp(16), dp(10), dp(16), dp(10));
+        b.setBackgroundTintList(null);
+        b.setBackground(buttonBackground());
+        b.setElevation(dp(2));
         return b;
     }
 
