@@ -25,7 +25,7 @@ public final class PhotoFrameAutoUpdateScheduler {
                 .build();
 
         PeriodicWorkRequest periodic = new PeriodicWorkRequest.Builder(
-                PhotoFrameUpdateWorker.class, 24, TimeUnit.HOURS)
+                PhotoFrameUpdateWorker.class, 15, TimeUnit.MINUTES)
                 .setConstraints(constraints)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
                 .build();
