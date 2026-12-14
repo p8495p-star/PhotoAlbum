@@ -532,7 +532,7 @@ public class MainActivity extends Activity {
                 .create();
         Runnable refresh = () -> {
             Station station = all.get(currentStationIndex);
-            current.setText((currentStationIndex + 1) + " / " + all.size() + "\\n" + station.name);
+            current.setText((currentStationIndex + 1) + " / " + all.size() + "\n" + station.name);
         };
         previous.setOnClickListener(v -> {
             currentStationIndex = Math.floorMod(currentStationIndex - 1, all.size());
