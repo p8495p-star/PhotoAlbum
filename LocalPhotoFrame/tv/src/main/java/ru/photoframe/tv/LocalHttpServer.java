@@ -134,11 +134,11 @@ final class LocalHttpServer {
                 String phoneId = query.get("deviceId");
                 String phoneName = query.get("deviceName");
                 if (phoneId == null || phoneId.trim().isEmpty() || phoneId.length() > 128) {
-                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Не указан идентификатор телефона\\"}");
+                    respond(out, 400, "Bad Request", "{\"error\":\"Не указан идентификатор телефона\"}");
                     return;
                 }
                 if (phoneName == null) phoneName = "Новый телефон";
-                phoneName = phoneName.replaceAll("[\\\\p{Cntrl}]", " ").trim();
+                phoneName = phoneName.replaceAll("[\\p{Cntrl}]", " ").trim();
                 if (phoneName.length() > 80) phoneName = phoneName.substring(0, 80);
                 long now = System.currentTimeMillis();
                 PairRequest existing = null;
@@ -161,7 +161,7 @@ final class LocalHttpServer {
                     return;
                 }
                 if (activeCount >= 3) {
-                    respond(out, 429, "Too Many Requests", "{\\"error\\":\\"На телевизоре уже ожидают подтверждения другие телефоны\\"}");
+                    respond(out, 429, "Too Many Requests", "{\"error\":\"На телевизоре уже ожидают подтверждения другие телефоны\"}");
                     return;
                 }
                 String requestId = UUID.randomUUID().toString().replace("-", "")
@@ -186,7 +186,7 @@ final class LocalHttpServer {
                 PairRequest request = requestId == null ? null : pendingPairRequests.get(requestId);
                 if (request == null || request.expiresAt <= System.currentTimeMillis()) {
                     if (request != null) pendingPairRequests.remove(requestId);
-                    respond(out, 410, "Gone", "{\\"status\\":\\"expired\\",\\"error\\":\\"Время подтверждения истекло\\"}");
+                    respond(out, 410, "Gone", "{\"status\":\"expired\",\"error\":\"Время подтверждения истекло\"}");
                     return;
                 }
                 JSONObject result = new JSONObject();
