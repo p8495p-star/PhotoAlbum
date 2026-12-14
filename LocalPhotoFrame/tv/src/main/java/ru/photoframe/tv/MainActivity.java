@@ -428,20 +428,65 @@ public class MainActivity extends Activity {
 
     private void showStations() {
         List<Station> all = getStationCatalog();
-        String[] names = new String[all.size() + 1];
-        for (int i = 0; i < all.size(); i++) names[i] = all.get(i).name;
-        names[names.length - 1] = "Добавить поток вручную…";
-        new AlertDialog.Builder(this).setTitle("Интернет-радио Monte Carlo и плейлисты")
-                .setItems(names, (dialog, which) -> {
-                    if (which == all.size()) {
-                        addCustomStation();
-                    } else {
-                        Station station = all.get(which);
+        if (all.isEmpty()) { addCustomStation(); return; }
+        currentStationIndex = Math.floorMod(currentStationIndex, all.size());
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(12), dp(20), dp(8));
+        TextView current = new TextView(this);
+        current.setTextSize(17);
+        current.setTextColor(Color.WHITE);
+        current.setGravity(Gravity.CENTER);
+        content.addView(current, new LinearLayout.LayoutParams(-1, dp(58)));
+        LinearLayout controls = new LinearLayout(this);
+        Button previous = button("◀ Назад");
+        Button next = button("Вперёд ▶");
+        controls.addView(previous, weight());
+        controls.addView(next, weight());
+        content.addView(controls);
+        Button choose = button("Выбрать станцию из списка");
+        content.addView(choose);
+        Button custom = button("Добавить поток вручную");
+        content.addView(custom);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Интернет-радио")
+                .setView(content)
+                .setNegativeButton("Закрыть", null)
+                .create();
+        Runnable refresh = () -> {
+            Station station = all.get(currentStationIndex);
+            current.setText((currentStationIndex + 1) + " / " + all.size() + "\\n" + station.name);
+        };
+        previous.setOnClickListener(v -> {
+            currentStationIndex = Math.floorMod(currentStationIndex - 1, all.size());
+            getPreferences(MODE_PRIVATE).edit().putInt("station_index", currentStationIndex).apply();
+            Station station = all.get(currentStationIndex);
+            playMusic(station.url, station.name);
+            refresh.run();
+        });
+        next.setOnClickListener(v -> {
+            currentStationIndex = (currentStationIndex + 1) % all.size();
+            getPreferences(MODE_PRIVATE).edit().putInt("station_index", currentStationIndex).apply();
+            Station station = all.get(currentStationIndex);
+            playMusic(station.url, station.name);
+            refresh.run();
+        });
+        choose.setOnClickListener(v -> {
+            String[] names = new String[all.size()];
+            for (int i = 0; i < all.size(); i++) names[i] = all.get(i).name;
+            new AlertDialog.Builder(this).setTitle("Выбери радиостанцию")
+                    .setSingleChoiceItems(names, currentStationIndex, (d, which) -> {
                         currentStationIndex = which;
-                        getPreferences(MODE_PRIVATE).edit().putInt("station_index", currentStationIndex).apply();
+                        getPreferences(MODE_PRIVATE).edit().putInt("station_index", which).apply();
+                        Station station = all.get(which);
                         playMusic(station.url, station.name);
-                    }
-                }).show();
+                        d.dismiss();
+                        refresh.run();
+                    }).setNegativeButton("Отмена", null).show();
+        });
+        custom.setOnClickListener(v -> { dialog.dismiss(); addCustomStation(); });
+        refresh.run();
+        dialog.show();
     }
 
     private List<Station> loadM3uStations() {
