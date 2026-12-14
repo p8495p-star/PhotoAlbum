@@ -234,7 +234,7 @@ public class MainActivity extends Activity {
 
         root.addView(uploadProgressPanel, phoneButtonLayout());
 
-        managePhotosButton = button("Управление фото на ТВ");
+        managePhotosButton = button("Управление медиа на ТВ");
         managePhotosButton.setEnabled(false);
         managePhotosButton.setOnClickListener(v -> showPhotoManager());
         root.addView(managePhotosButton, phoneButtonLayout());

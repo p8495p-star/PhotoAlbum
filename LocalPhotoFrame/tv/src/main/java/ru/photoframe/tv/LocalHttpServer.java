@@ -6,6 +6,10 @@ import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.MediaMetadataRetriever;
+import android.media.ThumbnailUtils;
+import android.os.Build;
+import android.os.CancellationSignal;
+import android.util.Size;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -341,51 +345,42 @@ final class LocalHttpServer {
                     return;
                 }
 
-                Bitmap decoded = null;
                 if ("video".equals(kind)) {
-                    MediaMetadataRetriever retriever = new MediaMetadataRetriever();
-                    try {
-                        retriever.setDataSource(mediaFile.getAbsolutePath());
-                        decoded = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-                        if (decoded == null) {
-                            decoded = retriever.getFrameAtTime(1000000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-                        }
-                    } finally {
-                        try { retriever.release(); } catch (Exception ignored) { }
+                    byte[] videoThumbnail = getOrCreateVideoThumbnail(mediaFile, requestedName);
+                    if (videoThumbnail == null || videoThumbnail.length == 0) {
+                        respond(out, 415, "Unsupported Media Type",
+                                "{\"error\":\"Не удалось извлечь кадр из видео на ТВ\"}");
+                        return;
                     }
-                } else {
-                    BitmapFactory.Options bounds = new BitmapFactory.Options();
-                    bounds.inJustDecodeBounds = true;
-                    BitmapFactory.decodeFile(mediaFile.getAbsolutePath(), bounds);
-                    if (bounds.outWidth > 0 && bounds.outHeight > 0) {
-                        int sample = 1;
-                        while (bounds.outWidth / (sample * 2) >= 480
-                                && bounds.outHeight / (sample * 2) >= 320) sample *= 2;
-                        BitmapFactory.Options options = new BitmapFactory.Options();
-                        options.inSampleSize = sample;
-                        options.inPreferredConfig = Bitmap.Config.RGB_565;
-                        decoded = BitmapFactory.decodeFile(mediaFile.getAbsolutePath(), options);
-                    }
-                }
-                if (decoded == null) {
-                    respond(out, 415, "Unsupported Media Type",
-                            "{\"error\":\"Не удалось создать миниатюру медиафайла\"}");
+                    respondBinary(out, 200, "OK", "image/jpeg", videoThumbnail);
                     return;
                 }
 
-                float scale = Math.max(360f / decoded.getWidth(), 240f / decoded.getHeight());
-                int scaledWidth = Math.max(360, Math.round(decoded.getWidth() * scale));
-                int scaledHeight = Math.max(240, Math.round(decoded.getHeight() * scale));
-                Bitmap scaled = Bitmap.createScaledBitmap(decoded, scaledWidth, scaledHeight, true);
-                if (scaled != decoded) decoded.recycle();
-                int left = Math.max(0, (scaledWidth - 360) / 2);
-                int top = Math.max(0, (scaledHeight - 240) / 2);
-                Bitmap thumbnail = Bitmap.createBitmap(scaled, left, top, 360, 240);
-                if (thumbnail != scaled) scaled.recycle();
-                ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
-                thumbnail.compress(Bitmap.CompressFormat.JPEG, 76, jpeg);
-                thumbnail.recycle();
-                respondBinary(out, 200, "OK", "image/jpeg", jpeg.toByteArray());
+                Bitmap decoded = null;
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(mediaFile.getAbsolutePath(), bounds);
+                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    int sample = 1;
+                    while (bounds.outWidth / (sample * 2) >= 480
+                            && bounds.outHeight / (sample * 2) >= 320) sample *= 2;
+                    BitmapFactory.Options options = new BitmapFactory.Options();
+                    options.inSampleSize = sample;
+                    options.inPreferredConfig = Bitmap.Config.RGB_565;
+                    decoded = BitmapFactory.decodeFile(mediaFile.getAbsolutePath(), options);
+                }
+                if (decoded == null) {
+                    respond(out, 415, "Unsupported Media Type",
+                            "{\"error\":\"Не удалось создать миниатюру фотографии\"}");
+                    return;
+                }
+                byte[] jpeg = encodeThumbnail(decoded);
+                if (jpeg == null || jpeg.length == 0) {
+                    respond(out, 415, "Unsupported Media Type",
+                            "{\"error\":\"Не удалось создать JPEG миниатюру\"}");
+                    return;
+                }
+                respondBinary(out, 200, "OK", "image/jpeg", jpeg);
                 return;
             }
             if ("DELETE".equals(method) && "/api/files".equals(route)) {
@@ -496,6 +491,132 @@ final class LocalHttpServer {
         }
         if (c == -1 && b.length() == 0) return null;
         return b.toString();
+    }
+
+    private byte[] getOrCreateVideoThumbnail(File videoFile, String displayName) throws Exception {
+        File cacheDir = new File(context.getFilesDir(), "media-thumbnails");
+        if (!cacheDir.exists() && !cacheDir.mkdirs()) {
+            android.util.Log.w("PhotoFrameTV", "Cannot create video thumbnail cache");
+        }
+        String cacheKey = Integer.toHexString((displayName + ":"
+                + videoFile.length() + ":" + videoFile.lastModified()).hashCode()) + ".jpg";
+        File cacheFile = new File(cacheDir, cacheKey);
+        if (cacheFile.isFile() && cacheFile.length() > 0 && cacheFile.length() < 4L * 1024L * 1024L) {
+            try {
+                return readThumbnailBytes(cacheFile);
+            } catch (Exception e) {
+                android.util.Log.w("PhotoFrameTV", "Cached video thumbnail is invalid: " + displayName, e);
+                cacheFile.delete();
+            }
+        }
+
+        Bitmap frame = extractVideoFrame(videoFile, displayName);
+        if (frame == null) return null;
+        byte[] jpeg = encodeThumbnail(frame);
+        if (jpeg == null || jpeg.length == 0) return null;
+
+        if (cacheDir.isDirectory()) {
+            try (FileOutputStream out = new FileOutputStream(cacheFile)) {
+                out.write(jpeg);
+                out.getFD().sync();
+            } catch (Exception e) {
+                android.util.Log.w("PhotoFrameTV", "Cannot cache video thumbnail: " + displayName, e);
+            }
+        }
+        return jpeg;
+    }
+
+    private Bitmap extractVideoFrame(File videoFile, String displayName) {
+        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        Bitmap frame = null;
+        long durationUs = 0L;
+        try {
+            retriever.setDataSource(videoFile.getAbsolutePath());
+            try {
+                String duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                if (duration != null) durationUs = Math.max(0L, Long.parseLong(duration)) * 1000L;
+            } catch (Exception ignored) { }
+
+            long quarter = durationUs > 0 ? durationUs / 4L : 0L;
+            long half = durationUs > 0 ? durationUs / 2L : 0L;
+            long threeQuarter = durationUs > 0 ? (durationUs * 3L) / 4L : 0L;
+            long nearEnd = durationUs > 1000000L ? durationUs - 500000L : 0L;
+            long[] timestamps = {0L, 100000L, 500000L, 1000000L,
+                    quarter, half, threeQuarter, nearEnd};
+            int[] options = {
+                    MediaMetadataRetriever.OPTION_CLOSEST,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    MediaMetadataRetriever.OPTION_NEXT_SYNC,
+                    MediaMetadataRetriever.OPTION_PREVIOUS_SYNC
+            };
+            for (long timestamp : timestamps) {
+                if (frame != null) break;
+                if (durationUs > 0 && timestamp > durationUs) continue;
+                for (int option : options) {
+                    try {
+                        if (Build.VERSION.SDK_INT >= 27) {
+                            frame = retriever.getScaledFrameAtTime(timestamp, option, 480, 320);
+                        } else {
+                            frame = retriever.getFrameAtTime(timestamp, option);
+                        }
+                        if (frame != null) break;
+                    } catch (RuntimeException e) {
+                        android.util.Log.w("PhotoFrameTV",
+                                "Video frame decode attempt failed: " + displayName
+                                        + " at " + timestamp + "us, option=" + option, e);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            android.util.Log.e("PhotoFrameTV", "MediaMetadataRetriever failed: " + displayName, e);
+        } finally {
+            try { retriever.release(); } catch (Exception ignored) { }
+        }
+
+        if (frame == null && Build.VERSION.SDK_INT >= 29) {
+            try {
+                frame = ThumbnailUtils.createVideoThumbnail(
+                        videoFile, new Size(480, 320), new CancellationSignal());
+            } catch (Exception e) {
+                android.util.Log.e("PhotoFrameTV", "ThumbnailUtils failed: " + displayName, e);
+            }
+        }
+        if (frame == null) {
+            android.util.Log.e("PhotoFrameTV", "No decodable video frame: " + displayName);
+        }
+        return frame;
+    }
+
+    private byte[] encodeThumbnail(Bitmap source) throws Exception {
+        if (source == null || source.getWidth() <= 0 || source.getHeight() <= 0) return null;
+        float scale = Math.max(360f / source.getWidth(), 240f / source.getHeight());
+        int scaledWidth = Math.max(360, Math.round(source.getWidth() * scale));
+        int scaledHeight = Math.max(240, Math.round(source.getHeight() * scale));
+        Bitmap scaled = Bitmap.createScaledBitmap(source, scaledWidth, scaledHeight, true);
+        if (scaled != source) source.recycle();
+        int left = Math.max(0, (scaledWidth - 360) / 2);
+        int top = Math.max(0, (scaledHeight - 240) / 2);
+        Bitmap thumbnail = Bitmap.createBitmap(scaled, left, top, 360, 240);
+        if (thumbnail != scaled) scaled.recycle();
+        ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
+        thumbnail.compress(Bitmap.CompressFormat.JPEG, 82, jpeg);
+        thumbnail.recycle();
+        return jpeg.toByteArray();
+    }
+
+    private byte[] readThumbnailBytes(File file) throws Exception {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            int total = 0;
+            int n;
+            while ((n = in.read(buffer)) != -1) {
+                total += n;
+                if (total > 4 * 1024 * 1024) throw new java.io.IOException("Thumbnail cache entry too large");
+                out.write(buffer, 0, n);
+            }
+            return out.toByteArray();
+        }
     }
 
     private Map<String, String> parseQuery(String path) throws Exception {

@@ -24,6 +24,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 import android.graphics.Color;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
@@ -686,13 +687,33 @@ public class MainActivity extends Activity {
     private void showSettings() {
         String[] choices = {"1 секунда", "3 секунды", "5 секунд"};
         int checked = slideshowIntervalSeconds == 1 ? 0 : slideshowIntervalSeconds == 5 ? 2 : 1;
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Настройки слайдшоу")
+        String version = "неизвестно";
+        try {
+            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            version = info.versionName == null ? "неизвестно" : info.versionName;
+        } catch (Exception ignored) { }
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Настройки ТВ")
+                .setMessage("Версия: " + version
+                        + "\\nАвтоматическая проверка GitHub выполняется в фоне. "
+                        + "Можно также проверить обновление вручную.")
                 .setSingleChoiceItems(choices, checked, (choiceDialog, which) -> {
                     slideshowIntervalSeconds = which == 0 ? 1 : which == 1 ? 3 : 5;
-                    getPreferences(MODE_PRIVATE).edit().putInt("slideshow_interval", slideshowIntervalSeconds).apply();
+                    getPreferences(MODE_PRIVATE).edit()
+                            .putInt("slideshow_interval", slideshowIntervalSeconds).apply();
+                    android.util.Log.i("PhotoFrameTV",
+                            "Интервал смены фотографий: " + slideshowIntervalSeconds + " сек.");
                     choiceDialog.dismiss();
-                    android.util.Log.i("PhotoFrameTV", String.valueOf("Интервал смены фотографий: " + slideshowIntervalSeconds + " сек."));
-                }).setNegativeButton("Закрыть", null).create();
+                })
+                .setPositiveButton("Проверить обновления", (d, which) -> {
+                    PhotoFrameAutoUpdateScheduler.checkNow(getApplicationContext());
+                    Toast.makeText(this,
+                            "Проверка обновлений GitHub запущена. Если найдена новая версия, Android покажет установку.",
+                            Toast.LENGTH_LONG).show();
+                })
+                .setNegativeButton("Закрыть", null)
+                .create();
         dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
         dialog.show();
     }

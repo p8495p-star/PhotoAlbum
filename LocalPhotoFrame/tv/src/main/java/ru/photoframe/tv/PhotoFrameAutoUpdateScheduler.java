@@ -19,6 +19,18 @@ public final class PhotoFrameAutoUpdateScheduler {
 
     private PhotoFrameAutoUpdateScheduler() { }
 
+    public static void checkNow(Context context) {
+        Constraints constraints = new Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build();
+        OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(PhotoFrameUpdateWorker.class)
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
+                .build();
+        WorkManager.getInstance(context).enqueueUniqueWork(
+                "photoframe-manual-update-check", ExistingWorkPolicy.KEEP, request);
+    }
+
     public static void schedule(Context context) {
         Constraints constraints = new Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
