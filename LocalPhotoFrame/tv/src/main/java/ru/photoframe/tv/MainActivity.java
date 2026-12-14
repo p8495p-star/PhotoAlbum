@@ -54,6 +54,7 @@ public class MainActivity extends Activity {
     private boolean slideshowRunning = false;
     private ImageView image;
     private LinearLayout controlPanel;
+    private TextView toolbarTitle;
     private Button radioMenuButton;
     private Button settingsMenuButton;
     private boolean menuOpen = false;
@@ -62,7 +63,6 @@ public class MainActivity extends Activity {
     private List<Station> stationCatalog = new ArrayList<>();
     private PlayerView videoView;
     private TextView info;
-    private TextView pinView;
     private TextView nowPlaying;
     private ExoPlayer videoPlayer;
     private ExoPlayer musicPlayer;
@@ -134,69 +134,63 @@ public class MainActivity extends Activity {
         LinearLayout panel = new LinearLayout(this);
         controlPanel = panel;
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(24), dp(20), dp(24), dp(22));
+        panel.setPadding(dp(12), dp(8), dp(12), dp(8));
         panel.setBackgroundColor(0xCC101722);
         FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
         root.addView(panel, panelParams);
 
         TextView title = new TextView(this);
         title.setText("ФОТОАЛЬБОМ ТВ");
-        title.setTextSize(22);
+        title.setTextSize(17);
         title.setTextColor(Color.WHITE);
         title.setTypeface(null, 1);
-        panel.addView(title);
-
-        pinView = new TextView(this);
-        pinView.setText("Код подключения: " + pin + "  •  Введи его на телефоне");
-        pinView.setTextSize(17);
-        pinView.setTextColor(0xFFFFD66B);
-        pinView.setPadding(0, dp(7), 0, dp(4));
-        panel.addView(pinView);
-        boolean alreadyPaired = !getSharedPreferences("photo_frame_pairing", MODE_PRIVATE).getAll().isEmpty();
-        pinView.setVisibility(alreadyPaired ? View.GONE : View.VISIBLE);
-        Button revealPin = button("Показать код для нового телефона");
-        revealPin.setVisibility(alreadyPaired ? View.VISIBLE : View.GONE);
-        revealPin.setOnClickListener(v -> pinView.setVisibility(pinView.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
-        panel.addView(revealPin);
+        title.setSingleLine(true);
+        toolbarTitle = title;
 
         info = new TextView(this);
-        info.setText("Ожидание телефона в той же сети Wi‑Fi…");
-        info.setTextSize(14);
+        info.setText("Новое подключение — подтвердить на телевизоре.");
+        info.setTextSize(11);
+        info.setSingleLine(true);
+        info.setEllipsize(android.text.TextUtils.TruncateAt.END);
         info.setTextColor(0xFFDAE2F0);
-        info.setPadding(0, dp(4), 0, dp(12));
+        info.setPadding(0, dp(3), 0, dp(4));
         panel.addView(info);
 
         LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.VERTICAL);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
         panel.addView(row);
 
-        Button start = button("▶ Слайдшоу");
+        Button start = button("▶ Слайд");
         start.setOnClickListener(v -> startSlideshow());
-        row.addView(start, menuButtonLayout());
+        row.addView(toolbarTitle, new LinearLayout.LayoutParams(-2, dp(42)));
+        row.addView(start, compactMenuButtonLayout());
 
         Button stop = button("■ Стоп");
         stop.setOnClickListener(v -> stopSlideshow());
-        row.addView(stop, menuButtonLayout());
+        row.addView(stop, compactMenuButtonLayout());
 
-        Button radio = button("♫ Интернет-радио");
+        Button radio = button("♫ Радио");
         radioMenuButton = radio;
         radio.setOnClickListener(v -> showStations());
-        row.addView(radio, menuButtonLayout());
+        row.addView(radio, compactMenuButtonLayout());
 
         Button music = button("♪ Моя музыка");
         music.setOnClickListener(v -> showLocalMusic());
-        row.addView(music, menuButtonLayout());
+        row.addView(music, compactMenuButtonLayout());
 
-        Button settings = button("⚙ Настройки");
+        Button settings = button("⚙");
         settingsMenuButton = settings;
         settings.setOnClickListener(v -> showSettings());
-        row.addView(settings, menuButtonLayout());
+        row.addView(settings, compactMenuButtonLayout());
 
         nowPlaying = new TextView(this);
         nowPlaying.setText("Добавь фотографии, видео и аудио через приложение на телефоне.");
         nowPlaying.setTextColor(0xFFDAE2F0);
-        nowPlaying.setTextSize(14);
-        nowPlaying.setPadding(0, dp(10), 0, 0);
+        nowPlaying.setTextSize(11);
+        nowPlaying.setSingleLine(true);
+        nowPlaying.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        nowPlaying.setPadding(0, dp(3), 0, 0);
         panel.addView(nowPlaying);
 
         setContentView(root);
@@ -207,9 +201,9 @@ public class MainActivity extends Activity {
         return new LinearLayout.LayoutParams(0, -2, 1f);
     }
 
-    private LinearLayout.LayoutParams menuButtonLayout() {
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(54));
-        params.setMargins(0, 0, 0, dp(8));
+    private LinearLayout.LayoutParams compactMenuButtonLayout() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        params.setMargins(dp(3), 0, dp(3), 0);
         return params;
     }
 
@@ -218,6 +212,8 @@ public class MainActivity extends Activity {
         b.setText(label);
         b.setTextColor(Color.WHITE);
         b.setAllCaps(false);
+        b.setTextSize(13);
+        b.setPadding(dp(4), 0, dp(4), 0);
         b.setFocusable(true);
         b.setFocusableInTouchMode(true);
         b.setBackgroundTintList(new ColorStateList(
@@ -262,7 +258,8 @@ public class MainActivity extends Activity {
     private void startReceiver() {
         try {
             server = new LocalHttpServer(this, deviceId, pin,
-                    () -> pinView.setVisibility(View.GONE),
+                    () -> runOnUiThread(() -> info.setText("Телефон успешно подключён.")),
+                    this::onPhonePairRequest,
                     this::onRemoteUpdateReceived);
             server.start();
             nsd = (NsdManager) getSystemService(NSD_SERVICE);
@@ -290,6 +287,27 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             info.setText("Не удалось запустить Wi‑Fi-приёмник: " + e.getMessage());
         }
+    }
+
+    private void onPhonePairRequest(String requestId, String phoneId, String phoneName) {
+        if (isFinishing()) {
+            server.resolvePairRequest(requestId, false);
+            return;
+        }
+        String displayName = phoneName == null || phoneName.trim().isEmpty() ? "Новый телефон" : phoneName.trim();
+        new AlertDialog.Builder(this)
+                .setTitle("Подключение нового телефона")
+                .setMessage(displayName + " хочет подключиться к Фотоальбому ТВ.\\n\\nРазрешить этому телефону отправлять и удалять фотографии?")
+                .setNegativeButton("Отклонить", (dialog, which) -> server.resolvePairRequest(requestId, false))
+                .setPositiveButton("Разрешить", (dialog, which) -> {
+                    if (server.resolvePairRequest(requestId, true)) {
+                        info.setText("Телефон подключён: " + displayName);
+                    } else {
+                        info.setText("Запрос подключения уже истёк. Попробуй ещё раз.");
+                    }
+                })
+                .setOnCancelListener(dialog -> server.resolvePairRequest(requestId, false))
+                .show();
     }
 
     private void onRemoteUpdateReceived(File apk) {
@@ -723,18 +741,26 @@ public class MainActivity extends Activity {
             changeStation(-1);
             return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && slideshowRunning) {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && slideshowRunning) {
+            changeStation(1);
+            if (menuOpen) closeMainMenu();
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && slideshowRunning && !menuOpen) {
             previousSlide();
             return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && slideshowRunning) {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && slideshowRunning && !menuOpen) {
             nextSlide();
             return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_DPAD_UP && slideshowRunning && !menuOpen) {
-            menuOpen = true;
-            controlPanel.setVisibility(View.VISIBLE);
-            if (radioMenuButton != null) radioMenuButton.requestFocus();
+        if (keyCode == KeyEvent.KEYCODE_DPAD_UP && slideshowRunning) {
+            if (menuOpen) closeMainMenu();
+            else {
+                menuOpen = true;
+                controlPanel.setVisibility(View.VISIBLE);
+                if (radioMenuButton != null) radioMenuButton.requestFocus();
+            }
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {

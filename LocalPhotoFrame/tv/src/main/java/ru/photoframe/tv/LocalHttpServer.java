@@ -23,6 +23,7 @@ import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.UUID;
 
 final class LocalHttpServer {
@@ -31,6 +32,7 @@ final class LocalHttpServer {
     private final SharedPreferences prefs;
     private final String deviceId;
     private final String pin;
+    private final Map<String, PairRequest> pendingPairRequests = new ConcurrentHashMap<>();
     private volatile boolean running;
     private ServerSocket server;
     private Thread acceptThread;
@@ -39,16 +41,36 @@ final class LocalHttpServer {
     interface UpdateListener {
         void onUpdateReady(File apk);
     }
+    interface PairRequestListener {
+        void onPairRequest(String requestId, String phoneId, String phoneName);
+    }
+    private static final class PairRequest {
+        final String requestId;
+        final String phoneId;
+        final String phoneName;
+        final long expiresAt;
+        volatile String status = "pending";
+        volatile String token;
+        PairRequest(String requestId, String phoneId, String phoneName, long expiresAt) {
+            this.requestId = requestId;
+            this.phoneId = phoneId;
+            this.phoneName = phoneName;
+            this.expiresAt = expiresAt;
+        }
+    }
 
     private final Runnable onPaired;
+    private final PairRequestListener onPairRequest;
     private final UpdateListener onUpdateReady;
 
-    LocalHttpServer(Context context, String deviceId, String pin, Runnable onPaired, UpdateListener onUpdateReady) {
+    LocalHttpServer(Context context, String deviceId, String pin, Runnable onPaired,
+                    PairRequestListener onPairRequest, UpdateListener onUpdateReady) {
         this.context = context.getApplicationContext();
         this.prefs = this.context.getSharedPreferences("photo_frame_pairing", Context.MODE_PRIVATE);
         this.deviceId = deviceId;
         this.pin = pin;
         this.onPaired = onPaired;
+        this.onPairRequest = onPairRequest;
         this.onUpdateReady = onUpdateReady;
     }
 
@@ -106,6 +128,74 @@ final class LocalHttpServer {
                     info.put("versionName", "0");
                 }
                 respond(out, 200, "OK", info.toString());
+                return;
+            }
+            if ("GET".equals(method) && "/api/pair/request".equals(route)) {
+                String phoneId = query.get("deviceId");
+                String phoneName = query.get("deviceName");
+                if (phoneId == null || phoneId.trim().isEmpty() || phoneId.length() > 128) {
+                    respond(out, 400, "Bad Request", "{\\"error\\":\\"Не указан идентификатор телефона\\"}");
+                    return;
+                }
+                if (phoneName == null) phoneName = "Новый телефон";
+                phoneName = phoneName.replaceAll("[\\\\p{Cntrl}]", " ").trim();
+                if (phoneName.length() > 80) phoneName = phoneName.substring(0, 80);
+                long now = System.currentTimeMillis();
+                PairRequest existing = null;
+                int activeCount = 0;
+                for (PairRequest request : pendingPairRequests.values()) {
+                    if (request.expiresAt <= now) {
+                        pendingPairRequests.remove(request.requestId);
+                        continue;
+                    }
+                    if ("pending".equals(request.status)) {
+                        activeCount++;
+                        if (request.phoneId.equals(phoneId)) existing = request;
+                    }
+                }
+                if (existing != null) {
+                    JSONObject result = new JSONObject();
+                    result.put("requestId", existing.requestId);
+                    result.put("status", "pending");
+                    respond(out, 200, "OK", result.toString());
+                    return;
+                }
+                if (activeCount >= 3) {
+                    respond(out, 429, "Too Many Requests", "{\\"error\\":\\"На телевизоре уже ожидают подтверждения другие телефоны\\"}");
+                    return;
+                }
+                String requestId = UUID.randomUUID().toString().replace("-", "")
+                        + UUID.randomUUID().toString().replace("-", "");
+                PairRequest request = new PairRequest(requestId, phoneId, phoneName, now + 120000L);
+                pendingPairRequests.put(requestId, request);
+                if (onPairRequest != null) {
+                    final String callbackId = requestId;
+                    final String callbackPhoneId = phoneId;
+                    final String callbackPhoneName = phoneName;
+                    new android.os.Handler(android.os.Looper.getMainLooper()).post(
+                            () -> onPairRequest.onPairRequest(callbackId, callbackPhoneId, callbackPhoneName));
+                }
+                JSONObject result = new JSONObject();
+                result.put("requestId", requestId);
+                result.put("status", "pending");
+                respond(out, 200, "OK", result.toString());
+                return;
+            }
+            if ("GET".equals(method) && "/api/pair/status".equals(route)) {
+                String requestId = query.get("requestId");
+                PairRequest request = requestId == null ? null : pendingPairRequests.get(requestId);
+                if (request == null || request.expiresAt <= System.currentTimeMillis()) {
+                    if (request != null) pendingPairRequests.remove(requestId);
+                    respond(out, 410, "Gone", "{\\"status\\":\\"expired\\",\\"error\\":\\"Время подтверждения истекло\\"}");
+                    return;
+                }
+                JSONObject result = new JSONObject();
+                result.put("status", request.status);
+                if ("approved".equals(request.status)) {
+                    result.put("token", request.token);
+                    result.put("deviceId", deviceId);
+                }
+                respond(out, 200, "OK", result.toString());
                 return;
             }
             if ("GET".equals(method) && "/api/pair".equals(route)) {
@@ -342,6 +432,26 @@ final class LocalHttpServer {
             android.util.Log.e("PhotoFrame", "HTTP request failed", e);
             try { socket.close(); } catch (Exception ignored) { }
         }
+    }
+
+    boolean resolvePairRequest(String requestId, boolean approved) {
+        PairRequest request = requestId == null ? null : pendingPairRequests.get(requestId);
+        if (request == null || request.expiresAt <= System.currentTimeMillis()
+                || !"pending".equals(request.status)) return false;
+        synchronized (request) {
+            if (!"pending".equals(request.status)) return false;
+            if (approved) {
+                String token = UUID.randomUUID().toString().replace("-", "")
+                        + UUID.randomUUID().toString().replace("-", "");
+                prefs.edit().putString("phone_" + request.phoneId, token).apply();
+                request.token = token;
+                request.status = "approved";
+                if (onPaired != null) new android.os.Handler(android.os.Looper.getMainLooper()).post(onPaired);
+            } else {
+                request.status = "rejected";
+            }
+        }
+        return true;
     }
 
     private boolean authorized(String token) {

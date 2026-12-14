@@ -478,7 +478,7 @@ public class MainActivity extends Activity {
                 if (token != null && !token.isEmpty()) {
                     runOnUiThread(() -> setSelected(device, deviceId, token));
                 } else {
-                    runOnUiThread(() -> askPin(device, deviceId));
+                    requestPairApproval(device, deviceId);
                 }
             } catch (Exception e) {
                 runOnUiThread(() -> status.setText("Не удалось подключиться: " + e.getMessage()));
@@ -486,41 +486,38 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void askPin(TvDevice device, String deviceId) {
-        EditText code = new EditText(this);
-        code.setHint("6 цифр с экрана телевизора");
-        code.setInputType(2);
-        new AlertDialog.Builder(this)
-                .setTitle("Сопряжение с телевизором")
-                .setMessage("Введи код, показанный на экране ТВ. Это потребуется только один раз.")
-                .setView(code)
-                .setNegativeButton("Отмена", null)
-                .setPositiveButton("Подключить", (dialog, which) -> {
-                    String pin = code.getText().toString().trim();
-                    if (pin.length() != 6) {
-                        Toast.makeText(this, "Нужно ввести 6 цифр", Toast.LENGTH_LONG).show();
-                        return;
-                    }
-                    pair(device, deviceId, pin);
-                }).show();
-    }
+    private void requestPairApproval(TvDevice device, String deviceId) {
+        try {
+            runOnUiThread(() -> status.setText("Подтверди запрос подключения на экране телевизора…"));
+            String url = device.base() + "/api/pair/request?deviceId=" + enc(androidId())
+                    + "&deviceName=" + enc(android.os.Build.MODEL);
+            JSONObject request = requestJson(url, null, null);
+            String requestId = request.optString("requestId", "");
+            if (requestId.isEmpty()) throw new IllegalStateException("Телевизор не создал запрос подключения");
 
-    private void pair(TvDevice device, String deviceId, String pin) {
-        status.setText("Подтверждаем сопряжение…");
-        io.execute(() -> {
-            try {
-                String url = device.base() + "/api/pair?pin=" + enc(pin)
-                        + "&deviceId=" + enc(androidId())
-                        + "&deviceName=" + enc(android.os.Build.MODEL);
-                JSONObject result = requestJson(url, null, null);
-                String token = result.optString("token");
-                if (token.isEmpty()) throw new IllegalStateException(result.optString("error", "Код не принят"));
-                getPreferences(MODE_PRIVATE).edit().putString("token_" + deviceId, token).apply();
-                runOnUiThread(() -> setSelected(device, deviceId, token));
-            } catch (Exception e) {
-                runOnUiThread(() -> status.setText("Сопряжение не выполнено: " + e.getMessage()));
+            long deadline = System.currentTimeMillis() + 120000L;
+            while (System.currentTimeMillis() < deadline) {
+                JSONObject result = requestJson(device.base() + "/api/pair/status?requestId=" + enc(requestId), null, null);
+                String state = result.optString("status", "pending");
+                if ("approved".equals(state)) {
+                    String token = result.optString("token", "");
+                    if (token.isEmpty()) throw new IllegalStateException("Телевизор не вернул ключ доступа");
+                    getPreferences(MODE_PRIVATE).edit().putString("token_" + deviceId, token).apply();
+                    runOnUiThread(() -> setSelected(device, deviceId, token));
+                    return;
+                }
+                if ("rejected".equals(state)) {
+                    throw new IllegalStateException("Подключение отклонено на телевизоре");
+                }
+                if ("expired".equals(state)) {
+                    throw new IllegalStateException("Время подтверждения истекло. Попробуй подключиться ещё раз.");
+                }
+                Thread.sleep(1200L);
             }
-        });
+            throw new IllegalStateException("Телевизор не подтвердил подключение за 2 минуты");
+        } catch (Exception e) {
+            runOnUiThread(() -> status.setText("Подключение не подтверждено: " + e.getMessage()));
+        }
     }
 
     private String androidId() {
