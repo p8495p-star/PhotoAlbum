@@ -125,7 +125,6 @@ final class TvGalleryDialog {
         grid.setId(View.generateViewId());
         grid.setFocusable(true);
         grid.setFocusableInTouchMode(true);
-        grid.setItemsCanFocus(false);
         grid.setNumColumns(5);
         grid.setHorizontalSpacing(dp(12));
         grid.setVerticalSpacing(dp(12));
@@ -575,8 +574,8 @@ final class TvGalleryDialog {
             button.setScaleX(focused ? 1.02f : 1f);
             button.setScaleY(focused ? 1.02f : 1f);
         });
-        button.setOnKeyListener((view, event) -> {
-            int key = event.getKeyCode();
+        button.setOnKeyListener((view, keyCode, event) -> {
+            int key = keyCode;
             if (key == android.view.KeyEvent.KEYCODE_DPAD_CENTER
                     || key == android.view.KeyEvent.KEYCODE_ENTER
                     || key == android.view.KeyEvent.KEYCODE_NUMPAD_ENTER) {
