@@ -54,6 +54,10 @@ public class MainActivity extends Activity {
     private boolean slideshowRunning = false;
     private ImageView image;
     private LinearLayout controlPanel;
+    private LinearLayout radioOverlay;
+    private TextView radioOverlayTitle;
+    private Button radioOverlayPrevious;
+    private Button radioOverlayNext;
     private int slideshowIntervalSeconds = 3;
     private int currentStationIndex = 0;
     private List<Station> stationCatalog = new ArrayList<>();
@@ -195,6 +199,33 @@ public class MainActivity extends Activity {
         nowPlaying.setPadding(0, dp(10), 0, 0);
         panel.addView(nowPlaying);
 
+        radioOverlay = new LinearLayout(this);
+        radioOverlay.setOrientation(LinearLayout.HORIZONTAL);
+        radioOverlay.setGravity(Gravity.CENTER_VERTICAL);
+        radioOverlay.setPadding(dp(18), dp(8), dp(18), dp(8));
+        radioOverlay.setBackgroundColor(0xD9101722);
+        radioOverlay.setElevation(dp(8));
+        FrameLayout.LayoutParams radioParams = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        radioParams.setMargins(dp(24), 0, dp(24), dp(18));
+        root.addView(radioOverlay, radioParams);
+
+        radioOverlayTitle = new TextView(this);
+        radioOverlayTitle.setText("♫ Радио");
+        radioOverlayTitle.setTextColor(Color.WHITE);
+        radioOverlayTitle.setTextSize(15);
+        radioOverlayTitle.setSingleLine(true);
+        radioOverlayTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        radioOverlay.addView(radioOverlayTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        radioOverlayPrevious = button("◀ Назад");
+        radioOverlayPrevious.setOnClickListener(v -> changeStation(-1));
+        radioOverlay.addView(radioOverlayPrevious);
+
+        radioOverlayNext = button("Вперёд ▶");
+        radioOverlayNext.setOnClickListener(v -> changeStation(1));
+        radioOverlay.addView(radioOverlayNext);
+
+        radioOverlay.setVisibility(View.GONE);
         setContentView(root);
         start.requestFocus();
     }
@@ -351,8 +382,11 @@ public class MainActivity extends Activity {
         slideshowRunning = true;
         slideshowIndex = 0;
         controlPanel.setVisibility(View.GONE);
+        radioOverlay.setVisibility(View.VISIBLE);
+        updateRadioOverlayTitle();
         playSelectedStation();
         showCurrent();
+        radioOverlayPrevious.requestFocus();
     }
 
     private boolean isSupported(File f, String kind) {
@@ -420,6 +454,7 @@ public class MainActivity extends Activity {
         slideshowRunning = false;
         handler.removeCallbacks(nextRunnable);
         if (controlPanel != null) controlPanel.setVisibility(View.VISIBLE);
+        if (radioOverlay != null) radioOverlay.setVisibility(View.GONE);
         if (videoPlayer != null) videoPlayer.stop();
         if (videoView != null) videoView.setVisibility(View.GONE);
         if (image != null) image.setVisibility(View.VISIBLE);
@@ -586,6 +621,19 @@ public class MainActivity extends Activity {
         getPreferences(MODE_PRIVATE).edit().putInt("station_index", currentStationIndex).apply();
         Station station = all.get(currentStationIndex);
         playMusic(station.url, station.name);
+        updateRadioOverlayTitle();
+    }
+
+    private void updateRadioOverlayTitle() {
+        if (radioOverlayTitle == null) return;
+        List<Station> all = getStationCatalog();
+        if (all.isEmpty()) {
+            radioOverlayTitle.setText("♫ Радиостанции не добавлены");
+            return;
+        }
+        currentStationIndex = Math.floorMod(currentStationIndex, all.size());
+        radioOverlayTitle.setText("♫ " + all.get(currentStationIndex).name
+                + "  (" + (currentStationIndex + 1) + "/" + all.size() + ")");
     }
 
     private void showSettings() {
@@ -624,17 +672,27 @@ public class MainActivity extends Activity {
             musicPlayer.play();
             radioPlaying = true;
             nowPlaying.setText("♫ Играет: " + title + "  •  звук остаётся фоном при смене фото");
+            updateRadioOverlayTitle();
         } catch (Exception e) {
             nowPlaying.setText("Не удалось запустить поток: " + e.getMessage());
         }
     }
 
     @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_NEXT || keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) {
+            changeStation(1);
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS || keyCode == KeyEvent.KEYCODE_MEDIA_REWIND) {
+            changeStation(-1);
+            return true;
+        }
+        boolean radioControlHasFocus = radioOverlay != null && radioOverlay.hasFocus();
         if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
-            if (slideshowRunning) { nextSlide(); return true; }
+            if (slideshowRunning && !radioControlHasFocus) { nextSlide(); return true; }
         }
         if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
-            if (slideshowRunning) { previousSlide(); return true; }
+            if (slideshowRunning && !radioControlHasFocus) { previousSlide(); return true; }
         }
         if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
             toggleMusic();
