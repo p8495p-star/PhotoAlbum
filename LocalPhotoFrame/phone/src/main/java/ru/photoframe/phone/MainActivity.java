@@ -28,6 +28,7 @@ import android.view.Gravity;
 import android.os.Build;
 import android.view.View;
 import android.widget.Button;
+import android.widget.ProgressBar;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -38,6 +39,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import androidx.core.content.FileProvider;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -69,6 +74,9 @@ public class MainActivity extends Activity {
     private TextView selectedLabel;
     private Button sendButton;
     private Button managePhotosButton;
+    private LinearLayout uploadProgressPanel;
+    private ProgressBar uploadProgressBar;
+    private TextView uploadProgressText;
     private Dialog photoDialog;
     private Button deleteSelectedButton;
     private TextView selectAllAction;
@@ -76,6 +84,32 @@ public class MainActivity extends Activity {
     private Button videosTabButton;
     private PhotoGridAdapter photoGridAdapter;
     private String currentMediaKind = "photo";
+
+    private static final class UploadTask {
+        final Uri uri;
+        final String name;
+        final String mime;
+        final String kind;
+        final long size;
+        final File stagedFile;
+
+        UploadTask(Uri uri, String name, String mime, String kind, long size, File stagedFile) {
+            this.uri = uri;
+            this.name = name;
+            this.mime = mime;
+            this.kind = kind;
+            this.size = size;
+            this.stagedFile = stagedFile;
+        }
+
+        void cleanup() {
+            if (stagedFile != null && stagedFile.exists()) stagedFile.delete();
+        }
+    }
+
+    private interface UploadProgressListener {
+        void onProgress(long bytesSent);
+    }
 
     private static final class PhotoItem {
         final String name;
@@ -111,6 +145,7 @@ public class MainActivity extends Activity {
     }
 
     private void buildUi() {
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setClipToPadding(false);
@@ -120,11 +155,22 @@ public class MainActivity extends Activity {
         getWindow().getDecorView().setBackground(pageBackground());
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(20), dp(18), dp(20), dp(28));
+        root.setPadding(dp(20), dp(36), dp(20), dp(28));
         root.setBackgroundColor(Color.TRANSPARENT);
+        ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
+            Insets safe = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            view.setPadding(dp(20),
+                    Math.max(dp(36), safe.top + dp(12)),
+                    dp(20),
+                    Math.max(dp(28), safe.bottom + dp(16)));
+            return insets;
+        });
         root.setMinimumHeight(dp(1));
-        getWindow().setStatusBarColor(0xFF080D18);
-        getWindow().setNavigationBarColor(0xFF080D18);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView())
+                .setAppearanceLightStatusBars(false);
         scroll.addView(root);
 
         // Internal status is kept for background operations, but the main screen shows buttons only.
@@ -157,6 +203,37 @@ public class MainActivity extends Activity {
         sendButton.setOnClickListener(v -> pickFiles());
         root.addView(sendButton, phoneButtonLayout());
 
+        uploadProgressPanel = new LinearLayout(this);
+        uploadProgressPanel.setOrientation(LinearLayout.VERTICAL);
+        uploadProgressPanel.setPadding(dp(14), dp(10), dp(14), dp(10));
+        GradientDrawable progressBackground = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xEE203B5A, 0xEE142A43});
+        progressBackground.setCornerRadius(dp(18));
+        progressBackground.setStroke(dp(1), 0xFF456B91);
+        uploadProgressPanel.setBackground(progressBackground);
+        uploadProgressPanel.setVisibility(View.GONE);
+
+        uploadProgressText = new TextView(this);
+        uploadProgressText.setTextColor(0xFFF4F8FF);
+        uploadProgressText.setTextSize(13);
+        uploadProgressText.setMaxLines(2);
+        uploadProgressText.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        uploadProgressText.setText("Подготовка файлов…");
+        uploadProgressPanel.addView(uploadProgressText,
+                new LinearLayout.LayoutParams(-1, -2));
+
+        uploadProgressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        uploadProgressBar.setMax(100);
+        uploadProgressBar.setProgressTintList(ColorStateList.valueOf(0xFF36C6E8));
+        uploadProgressBar.setProgressBackgroundTintList(ColorStateList.valueOf(0xFF0D1C2E));
+        LinearLayout.LayoutParams progressBarParams =
+                new LinearLayout.LayoutParams(-1, dp(7));
+        progressBarParams.setMargins(0, dp(8), 0, 0);
+        uploadProgressPanel.addView(uploadProgressBar, progressBarParams);
+
+        root.addView(uploadProgressPanel, phoneButtonLayout());
+
         managePhotosButton = button("Управление фото на ТВ");
         managePhotosButton.setEnabled(false);
         managePhotosButton.setOnClickListener(v -> showPhotoManager());
@@ -168,6 +245,7 @@ public class MainActivity extends Activity {
 
         setContentView(scroll);
         scroll.post(() -> {
+            ViewCompat.requestApplyInsets(root);
             int viewportHeight = scroll.getHeight();
             if (viewportHeight > 0 && root.getHeight() < viewportHeight) {
                 root.setMinimumHeight(viewportHeight);
@@ -952,13 +1030,16 @@ public class MainActivity extends Activity {
     }
 
     private void uploadAll(TvDevice target, String token, List<Uri> uris) {
-        okCount.set(0);
-        int ok = 0;
+        List<UploadTask> tasks = new ArrayList<>();
         List<String> errors = new ArrayList<>();
+
+        // First prepare sizes. Content providers that cannot report a length are copied to cache,
+        // so the total percentage remains accurate even for videos selected from cloud providers.
         for (int i = 0; i < uris.size(); i++) {
             Uri uri = uris.get(i);
+            String name = displayNameSafe(uri);
+            showUploadPreparing(i + 1, uris.size(), name);
             try {
-                String name = displayName(uri);
                 String mime = getContentResolver().getType(uri);
                 if (mime == null) mime = "application/octet-stream";
                 String kind = kindFor(mime, name);
@@ -966,20 +1047,124 @@ public class MainActivity extends Activity {
                     errors.add(name + ": неподдерживаемый тип");
                     continue;
                 }
-                runOnUiThread(() -> status.setText("Отправка " + (okCount.get() + 1) + " из " + uris.size() + "…"));
-                uploadOne(target, token, uri, name, mime, kind);
-                ok++;
-                okCount.incrementAndGet();
+                tasks.add(prepareUpload(uri, name, mime, kind));
             } catch (Exception e) {
-                errors.add(displayNameSafe(uri) + ": " + e.getMessage());
+                errors.add(name + ": " + e.getMessage());
             }
         }
-        final int uploaded = ok;
-        final String errorText = errors.isEmpty() ? "" : "\nОшибки: " + String.join("; ", errors);
-        runOnUiThread(() -> status.setText("Передано: " + uploaded + " из " + uris.size() + errorText));
+
+        if (tasks.isEmpty()) {
+            String detail = errors.isEmpty() ? "Нет файлов для отправки." : String.join("; ", errors);
+            runOnUiThread(() -> {
+                uploadProgressPanel.setVisibility(View.VISIBLE);
+                uploadProgressBar.setIndeterminate(false);
+                uploadProgressBar.setProgress(0);
+                uploadProgressText.setText(detail);
+                Toast.makeText(this, detail, Toast.LENGTH_LONG).show();
+            });
+            return;
+        }
+
+        long totalBytes = 0L;
+        for (UploadTask task : tasks) totalBytes += task.size;
+        final long queueBytes = Math.max(1L, totalBytes);
+        runOnUiThread(() -> {
+            uploadProgressPanel.setVisibility(View.VISIBLE);
+            uploadProgressBar.setIndeterminate(false);
+            uploadProgressBar.setProgress(0);
+            uploadProgressText.setText("Передача 0 из " + tasks.size() + " · 0%");
+        });
+
+        long completedBytes = 0L;
+        int uploadedCount = 0;
+        for (int i = 0; i < tasks.size(); i++) {
+            UploadTask task = tasks.get(i);
+            final long completedBefore = completedBytes;
+            try {
+                uploadOne(target, token, task, completedBefore, queueBytes, i + 1, tasks.size());
+                uploadedCount++;
+            } catch (Exception e) {
+                errors.add(task.name + ": " + e.getMessage());
+            } finally {
+                completedBytes += task.size;
+                task.cleanup();
+                updateUploadProgress(completedBytes, queueBytes, i + 1, tasks.size(), task.name);
+            }
+        }
+
+        final int sentFiles = uploadedCount;
+        final int totalFiles = uris.size();
+        final int errorsCount = errors.size();
+        final String report = "Завершено: передано " + sentFiles + " из " + totalFiles
+                + " · 100%" + (errorsCount == 0 ? "" : " · ошибок: " + errorsCount)
+                + (errors.isEmpty() ? "" : "\\n" + String.join("; ", errors));
+        runOnUiThread(() -> {
+            uploadProgressPanel.setVisibility(View.VISIBLE);
+            uploadProgressBar.setIndeterminate(false);
+            uploadProgressBar.setProgress(100);
+            uploadProgressText.setText(report);
+            Toast.makeText(this,
+                    "Передано файлов: " + sentFiles + " из " + totalFiles
+                            + (errorsCount == 0 ? "" : ". Ошибок: " + errorsCount),
+                    Toast.LENGTH_LONG).show();
+        });
     }
 
-    private final java.util.concurrent.atomic.AtomicInteger okCount = new java.util.concurrent.atomic.AtomicInteger(0);
+    private UploadTask prepareUpload(Uri uri, String name, String mime, String kind) throws Exception {
+        long size = -1L;
+        android.content.res.AssetFileDescriptor afd = null;
+        try {
+            afd = getContentResolver().openAssetFileDescriptor(uri, "r");
+            if (afd != null) size = afd.getLength();
+        } catch (Exception ignored) {
+            // Fall back to a cache copy for providers without a seekable descriptor.
+        } finally {
+            if (afd != null) try { afd.close(); } catch (Exception ignored) { }
+        }
+
+        File temp = null;
+        if (size < 0L) {
+            temp = new File(getCacheDir(), "send_" + System.nanoTime());
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 OutputStream out = new FileOutputStream(temp)) {
+                if (in == null) throw new IllegalStateException("Не удалось открыть файл");
+                byte[] buffer = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                out.flush();
+            } catch (Exception e) {
+                if (temp.exists()) temp.delete();
+                throw e;
+            }
+            size = temp.length();
+        }
+        if (size <= 0L) {
+            if (temp != null) temp.delete();
+            throw new IllegalStateException("Файл пустой или его размер неизвестен");
+        }
+        return new UploadTask(uri, name, mime, kind, size, temp);
+    }
+
+    private void showUploadPreparing(int index, int total, String name) {
+        runOnUiThread(() -> {
+            uploadProgressPanel.setVisibility(View.VISIBLE);
+            uploadProgressBar.setIndeterminate(true);
+            uploadProgressText.setText("Подготовка " + index + " из " + total + "\\n" + name);
+        });
+    }
+
+    private void updateUploadProgress(long sentBytes, long totalBytes,
+                                      int fileIndex, int fileCount, String name) {
+        int percent = (int) Math.min(100L, Math.max(0L,
+                Math.round(sentBytes * 100.0d / Math.max(1L, totalBytes))));
+        runOnUiThread(() -> {
+            uploadProgressPanel.setVisibility(View.VISIBLE);
+            uploadProgressBar.setIndeterminate(false);
+            uploadProgressBar.setProgress(percent);
+            uploadProgressText.setText("Передача " + fileIndex + " из " + fileCount
+                    + " · " + percent + "%\\n" + name);
+        });
+    }
 
     private String displayNameSafe(Uri uri) {
         try { return displayName(uri); } catch (Exception e) { return uri.toString(); }
@@ -1006,28 +1191,12 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    private void uploadOne(TvDevice target, String token, Uri uri, String name, String mime, String kind) throws Exception {
-        long size = -1;
-        android.content.res.AssetFileDescriptor afd = null;
-        try {
-            afd = getContentResolver().openAssetFileDescriptor(uri, "r");
-            if (afd != null) size = afd.getLength();
-        } catch (Exception ignored) { }
-        File temp = null;
-        if (size < 0) {
-            temp = new File(getCacheDir(), "send_" + System.nanoTime());
-            try (InputStream in = getContentResolver().openInputStream(uri);
-                 OutputStream out = new FileOutputStream(temp)) {
-                if (in == null) throw new IllegalStateException("Не удалось открыть файл");
-                byte[] buffer = new byte[64 * 1024];
-                int n;
-                while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
-            }
-            size = temp.length();
-        }
-        if (afd != null) try { afd.close(); } catch (Exception ignored) { }
-
+    private void uploadOne(TvDevice target, String token, UploadTask task,
+                           long completedBytes, long totalBytes,
+                           int fileIndex, int fileCount) throws Exception {
         HttpURLConnection conn = null;
+        long sent = 0L;
+        long lastReported = 0L;
         try {
             URL url = new URL(target.base() + "/api/upload");
             conn = (HttpURLConnection) url.openConnection();
@@ -1036,22 +1205,37 @@ public class MainActivity extends Activity {
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(180000);
             conn.setRequestProperty("X-Frame-Token", token);
-            conn.setRequestProperty("X-File-Name", enc(name));
-            conn.setRequestProperty("X-File-Kind", kind);
-            conn.setRequestProperty("Content-Type", mime);
-            conn.setFixedLengthStreamingMode(size);
-            try (InputStream in = temp != null ? new java.io.FileInputStream(temp) : getContentResolver().openInputStream(uri);
-                 OutputStream out = conn.getOutputStream()) {
-                if (in == null) throw new IllegalStateException("Не удалось открыть файл");
+            conn.setRequestProperty("X-File-Name", enc(task.name));
+            conn.setRequestProperty("X-File-Kind", task.kind);
+            conn.setRequestProperty("Content-Type", task.mime);
+            conn.setFixedLengthStreamingMode(task.size);
+
+            InputStream source = task.stagedFile != null
+                    ? new java.io.FileInputStream(task.stagedFile)
+                    : getContentResolver().openInputStream(task.uri);
+            if (source == null) throw new IllegalStateException("Не удалось открыть файл");
+            try (InputStream in = source; OutputStream out = conn.getOutputStream()) {
                 byte[] buffer = new byte[64 * 1024];
                 int n;
-                while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                while ((n = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, n);
+                    sent += n;
+                    if (sent - lastReported >= 128 * 1024L || sent >= task.size) {
+                        lastReported = sent;
+                        updateUploadProgress(completedBytes + sent, totalBytes,
+                                fileIndex, fileCount, task.name);
+                    }
+                }
+                out.flush();
+            }
+            if (sent != task.size) {
+                throw new IllegalStateException("Размер переданного файла изменился: "
+                        + sent + " из " + task.size + " байт");
             }
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) throw new IllegalStateException("ТВ ответил HTTP " + code);
         } finally {
             if (conn != null) conn.disconnect();
-            if (temp != null) temp.delete();
         }
     }
 
