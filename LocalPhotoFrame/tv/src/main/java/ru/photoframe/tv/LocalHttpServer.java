@@ -244,11 +244,15 @@ final class LocalHttpServer {
                 String name = query.get("name");
                 name = name == null ? "" : name.replaceAll("[\\p{Cntrl}]", " ").trim();
                 if (name.isEmpty()) {
-                    respond(out, 400, "Bad Request", "{\\\"error\\\":\\\"Укажи название телевизора\\\"}");
+                    JSONObject error = new JSONObject();
+                    error.put("error", "Укажи название телевизора");
+                    respond(out, 400, "Bad Request", error.toString());
                     return;
                 }
                 if (name.length() > 40) {
-                    respond(out, 400, "Bad Request", "{\\\"error\\\":\\\"Название не должно быть длиннее 40 символов\\\"}");
+                    JSONObject error = new JSONObject();
+                    error.put("error", "Название не должно быть длиннее 40 символов");
+                    respond(out, 400, "Bad Request", error.toString());
                     return;
                 }
                 context.getSharedPreferences("photoframe_device", Context.MODE_PRIVATE)
