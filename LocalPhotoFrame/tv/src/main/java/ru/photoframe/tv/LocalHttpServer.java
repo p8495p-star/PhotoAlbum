@@ -331,7 +331,7 @@ final class LocalHttpServer {
     }
 
     private String safeName(String name) {
-        String safe = name.replaceAll("[\\\\/:*?\\\"<>|]", "_").replace("..", "_").trim();
+        String safe = name.replaceAll("[\\\\/:*?\"<>|]", "_").replace("..", "_").trim();
         if (safe.isEmpty()) safe = "media_" + System.currentTimeMillis();
         if (safe.length() > 160) safe = safe.substring(safe.length() - 160);
         return safe;
