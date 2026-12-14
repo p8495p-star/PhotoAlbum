@@ -254,9 +254,9 @@ public class MainActivity extends Activity {
     private void startReceiver() {
         try {
             server = new LocalHttpServer(this, deviceId, pin,
-                    () -> runOnUiThread(() -> android.util.Log.i("PhotoFrameTV", String.valueOf("Телефон успешно подключён.")),
+                    () -> runOnUiThread(() -> android.util.Log.i("PhotoFrameTV", "Телефон успешно подключён.")),
                     this::onPhonePairRequest,
-                    this::onRemoteUpdateReceived));
+                    this::onRemoteUpdateReceived);
             server.start();
             nsd = (NsdManager) getSystemService(NSD_SERVICE);
             WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
@@ -512,7 +512,7 @@ public class MainActivity extends Activity {
         if (videoPlayer != null) videoPlayer.stop();
         if (videoView != null) videoView.setVisibility(View.GONE);
         if (image != null) image.setVisibility(View.VISIBLE);
-        if (nowPlaying != null) android.util.Log.i("PhotoFrameTV", String.valueOf("Слайдшоу остановлено."));
+        android.util.Log.i("PhotoFrameTV", "Слайдшоу остановлено.");
     }
 
     private void showStations() {
