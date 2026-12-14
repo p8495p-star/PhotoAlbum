@@ -1,16 +1,6 @@
 name: Build Local PhotoFrame APKs
 
-concurrency:
-  group: local-photoframe-${{ github.ref }}
-  cancel-in-progress: true
-
 on:
-  push:
-    branches:
-      - feature/local-wifi-photo-frame
-    paths:
-      - 'LocalPhotoFrame/**'
-      - '.github/workflows/local-photo-frame.yml'
   workflow_dispatch:
 
 permissions:
@@ -27,6 +17,21 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Restore persistent PhotoFrame signing key
+        uses: actions/cache@v4
+        with:
+          path: LocalPhotoFrame/.signing/debug.keystore
+          key: photoframe-debug-signing-key-v2
+      - name: Create signing key on first build
+        shell: bash
+        run: |
+          mkdir -p LocalPhotoFrame/.signing
+          if [ ! -f LocalPhotoFrame/.signing/debug.keystore ]; then
+            keytool -genkeypair -v -keystore LocalPhotoFrame/.signing/debug.keystore \
+              -storepass android -keypass android -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
