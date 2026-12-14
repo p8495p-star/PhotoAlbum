@@ -672,7 +672,8 @@ public class MainActivity extends Activity {
         devices.add(device);
         status.setText("Найдено телевизоров: " + devices.size());
         if (deviceAdapter.getCount() == 1
-                && "Поиск телевизоров…".contentEquals(deviceAdapter.getItem(0))) {
+                && ("Поиск телевизоров…".contentEquals(deviceAdapter.getItem(0))
+                || "Телевизоры не найдены".contentEquals(deviceAdapter.getItem(0)))) {
             deviceAdapter.clear();
             deviceAdapter.add("Выбери телевизор");
         }
@@ -681,6 +682,7 @@ public class MainActivity extends Activity {
     }
 
     private void connect(TvDevice device) {
+        if (selected == device && selectedToken != null) return;
         status.setText("Подключаемся к " + device.name + "…");
         io.execute(() -> {
             try {
@@ -747,7 +749,6 @@ public class MainActivity extends Activity {
         selectedLabel.setText("Подключено: " + device.name);
         selectedLabel.setVisibility(View.VISIBLE);
         renameButton.setEnabled(true);
-        updateDeviceSelectorLabel(device);
         sendButton.setEnabled(true);
         managePhotosButton.setEnabled(true);
         status.setText("Готов к передаче. Выбери файлы.");
