@@ -228,6 +228,7 @@ final class TvGalleryDialog {
         deleteButton.setNextFocusLeftId(previewButton.getId());
         deleteButton.setNextFocusRightId(footerCloseButton.getId());
         footerCloseButton.setNextFocusLeftId(deleteButton.getId());
+        footerCloseButton.setNextFocusUpId(grid.getId());
         emptyView.setNextFocusUpId(photosTab.getId());
         emptyView.setNextFocusDownId(footerCloseButton.getId());
         emptyView.setNextFocusLeftId(photosTab.getId());
@@ -378,6 +379,10 @@ final class TvGalleryDialog {
             videosTab.setNextFocusDownId(contentTarget);
             grid.setNextFocusUpId(showPhotos ? photosTab.getId() : videosTab.getId());
             emptyView.setNextFocusUpId(showPhotos ? photosTab.getId() : videosTab.getId());
+            if (footerCloseButton != null) {
+                footerCloseButton.setNextFocusUpId(
+                        visibleItems.isEmpty() ? emptyView.getId() : grid.getId());
+            }
         }
         if (emptyView != null) {
             emptyView.setText(showPhotos
