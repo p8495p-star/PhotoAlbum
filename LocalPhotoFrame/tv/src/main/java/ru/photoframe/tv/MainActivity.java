@@ -359,22 +359,34 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        boolean returnedFromInstallSettings = waitingForInstallPermission;
         if (waitingForInstallPermission) {
             waitingForInstallPermission = false;
             if (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls()) {
                 new AlertDialog.Builder(this)
                         .setTitle("Установка обновления")
                         .setMessage("Разрешение получено. Установить новую версию Фотоальбома ТВ?")
-                        .setNegativeButton("Позже", null)
+                        .setNegativeButton("Позже", (dialog, which) -> {
+                            if (hasPendingBackgroundApk()) {
+                                getSharedPreferences("photoframe_updates", MODE_PRIVATE).edit()
+                                        .putBoolean("pending_install_permission", true).apply();
+                            }
+                        })
                         .setPositiveButton("Установить", (dialog, which) -> launchTvInstaller())
                         .show();
             } else {
-                getSharedPreferences("photoframe_updates", MODE_PRIVATE).edit()
-                        .putBoolean("pending_install_permission", true).apply();
+                if (hasPendingBackgroundApk()) {
+                    getSharedPreferences("photoframe_updates", MODE_PRIVATE).edit()
+                            .putBoolean("pending_install_permission", true).apply();
+                }
                 info.setText("Разрешение на установку не выдано. APK сохранён в памяти ТВ.");
             }
         }
-        handler.post(this::showPendingBackgroundUpdateConfirmation);
+        if (!returnedFromInstallSettings) handler.post(this::showPendingBackgroundUpdateConfirmation);
+    }
+
+    private boolean hasPendingBackgroundApk() {
+        return new File(getCacheDir(), "photoframe-tv-auto-update.apk").exists();
     }
 
     private void showPendingBackgroundUpdateConfirmation() {
@@ -383,11 +395,16 @@ public class MainActivity extends Activity {
         if (prefs.getBoolean("pending_install_permission", false)) {
             pendingUpdateFile = new File(getCacheDir(), "photoframe-tv-auto-update.apk");
             if (pendingUpdateFile.exists()) {
+                boolean installAllowed = Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls();
+                String message = installAllowed
+                        ? "APK скачан в фоне. Подтверди установку новой версии Фотоальбома ТВ."
+                        : "APK скачан, но Android ещё не разрешил Фотоальбому устанавливать приложения. Открой разрешение для установки.";
+                String action = installAllowed ? "Установить" : "Разрешить установку";
                 new AlertDialog.Builder(this)
                         .setTitle("Фоновое обновление готово")
-                        .setMessage("APK скачан, но Android ещё не разрешил Фотоальбому устанавливать обновления. Открой разрешение для установки приложений.")
+                        .setMessage(message)
                         .setNegativeButton("Позже", null)
-                        .setPositiveButton("Разрешить установку", (dialog, which) -> {
+                        .setPositiveButton(action, (dialog, which) -> {
                             prefs.edit().remove("pending_install_permission").apply();
                             launchTvInstaller();
                         })
