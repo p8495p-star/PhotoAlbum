@@ -107,14 +107,14 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setClipToPadding(false);
-        GradientDrawable pageGradient = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xFF0B1426, 0xFF142F4D, 0xFF0D1A2D, 0xFF08111F});
+        GradientDrawable pageGradient = pageBackground();
         scroll.setBackground(pageGradient);
+        getWindow().setBackgroundDrawable(pageBackground());
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(20), dp(18), dp(20), dp(28));
-        root.setBackgroundColor(Color.TRANSPARENT);
+        root.setBackground(pageBackground());
+        root.setMinimumHeight(dp(1));
         getWindow().setStatusBarColor(0xFF080D18);
         getWindow().setNavigationBarColor(0xFF080D18);
         scroll.addView(root);
@@ -157,6 +157,7 @@ public class MainActivity extends Activity {
         selectedLabel.setTextColor(0xFFF4F7FC);
         selectedLabel.setTextSize(16);
         selectedLabel.setPadding(0, dp(20), 0, dp(8));
+        selectedLabel.setVisibility(View.GONE);
         root.addView(selectedLabel);
 
         sendButton = button("Выбрать фото, видео или музыку");
@@ -174,12 +175,24 @@ public class MainActivity extends Activity {
         root.addView(settings);
 
         setContentView(scroll);
+        scroll.post(() -> {
+            int viewportHeight = scroll.getHeight();
+            if (viewportHeight > 0 && root.getHeight() < viewportHeight) {
+                root.setMinimumHeight(viewportHeight);
+            }
+        });
+    }
+
+    private GradientDrawable pageBackground() {
+        return new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF0A1426, 0xFF10345A, 0xFF16466D, 0xFF102E4D, 0xFF081523});
     }
 
     private GradientDrawable buttonShape(int top, int bottom, int border) {
         GradientDrawable shape = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM, new int[]{top, bottom});
-        shape.setCornerRadius(dp(15));
+        shape.setCornerRadius(dp(21));
         shape.setStroke(dp(1), border);
         return shape;
     }
@@ -547,6 +560,7 @@ public class MainActivity extends Activity {
         selectedDeviceId = deviceId;
         selectedToken = token;
         selectedLabel.setText("Подключено: " + device.name);
+        selectedLabel.setVisibility(View.VISIBLE);
         sendButton.setEnabled(true);
         managePhotosButton.setEnabled(true);
         status.setText("Готов к передаче. Выбери файлы.");

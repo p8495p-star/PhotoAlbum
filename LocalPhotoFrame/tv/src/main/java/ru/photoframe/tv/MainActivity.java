@@ -140,7 +140,7 @@ public class MainActivity extends Activity {
         GradientDrawable panelGradient = new GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
                 new int[]{0xE6101B2C, 0xE61B3555, 0xE6101B2C});
-        panelGradient.setCornerRadius(dp(14));
+        panelGradient.setCornerRadius(dp(18));
         panel.setBackground(panelGradient);
         FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
         root.addView(panel, panelParams);
@@ -154,7 +154,8 @@ public class MainActivity extends Activity {
         toolbarTitle = title;
 
         info = new TextView(this);
-        info.setText("Новое подключение — подтвердить на телевизоре.");
+        info.setText("");
+        info.setVisibility(View.GONE);
         info.setTextSize(11);
         info.setSingleLine(true);
         info.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -191,7 +192,8 @@ public class MainActivity extends Activity {
         row.addView(settings, compactMenuButtonLayout());
 
         nowPlaying = new TextView(this);
-        nowPlaying.setText("Добавь фотографии, видео и аудио через приложение на телефоне.");
+        nowPlaying.setText("");
+        nowPlaying.setVisibility(View.GONE);
         nowPlaying.setTextColor(0xFFDAE2F0);
         nowPlaying.setTextSize(11);
         nowPlaying.setSingleLine(true);
@@ -202,6 +204,24 @@ public class MainActivity extends Activity {
         setContentView(root);
         start.requestFocus();
     }
+
+    private void setNowPlaying(String message) {
+        if (nowPlaying == null) return;
+        nowPlaying.setText(message);
+        nowPlaying.setVisibility(View.VISIBLE);
+    }
+
+    private void showInfo(String message) {
+        if (info == null) return;
+        handler.removeCallbacks(hideInfoRunnable);
+        info.setText(message);
+        info.setVisibility(View.VISIBLE);
+        handler.postDelayed(hideInfoRunnable, 4500L);
+    }
+
+    private final Runnable hideInfoRunnable = () -> {
+        if (info != null) info.setVisibility(View.GONE);
+    };
 
     private LinearLayout.LayoutParams weight() {
         return new LinearLayout.LayoutParams(0, -2, 1f);
@@ -216,7 +236,7 @@ public class MainActivity extends Activity {
     private GradientDrawable buttonShape(int top, int bottom, int border) {
         GradientDrawable shape = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM, new int[]{top, bottom});
-        shape.setCornerRadius(dp(12));
+        shape.setCornerRadius(dp(17));
         shape.setStroke(dp(2), border);
         return shape;
     }
