@@ -32,6 +32,8 @@ import android.widget.ProgressBar;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.ArrayAdapter;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -69,7 +71,8 @@ public class MainActivity extends Activity {
     private TvDevice selected;
     private String selectedDeviceId;
     private String selectedToken;
-    private LinearLayout list;
+    private Spinner deviceSelector;
+    private ArrayAdapter<String> deviceAdapter;
     private TextView status;
     private TextView selectedLabel;
     private Button sendButton;
@@ -177,18 +180,45 @@ public class MainActivity extends Activity {
         status = new TextView(this);
         status.setVisibility(View.GONE);
 
+        deviceSelector = new Spinner(this);
+        deviceAdapter = new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item,
+                new ArrayList<>(java.util.Collections.singletonList("Поиск телевизоров…"))) {
+            @Override public View getView(int position, View convertView, android.view.ViewGroup parent) {
+                TextView view = (TextView) super.getView(position, convertView, parent);
+                view.setTextColor(0xFFF4F8FF);
+                view.setTextSize(16);
+                view.setPadding(dp(14), dp(12), dp(14), dp(12));
+                return view;
+            }
+            @Override public View getDropDownView(int position, View convertView, android.view.ViewGroup parent) {
+                TextView view = (TextView) super.getDropDownView(position, convertView, parent);
+                view.setTextColor(0xFFF4F8FF);
+                view.setBackgroundColor(0xFF173451);
+                view.setPadding(dp(16), dp(14), dp(16), dp(14));
+                return view;
+            }
+        };
+        deviceAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        deviceSelector.setAdapter(deviceAdapter);
+        deviceSelector.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view,
+                                                 int position, long id) {
+                if (position > 0 && position <= devices.size()) connect(devices.get(position - 1));
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
+        });
+        root.addView(deviceSelector, phoneButtonLayout());
+
         Button refresh = button("Найти телевизоры");
         refresh.setOnClickListener(v -> {
             devices.clear();
-            list.removeAllViews();
+            deviceAdapter.clear();
+            deviceAdapter.add("Поиск телевизоров…");
+            deviceSelector.setSelection(0);
             startDiscovery();
             status.setText("Повторный поиск устройств…");
         });
         root.addView(refresh, phoneButtonLayout());
-
-        list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        root.addView(list, new LinearLayout.LayoutParams(-1, -2));
 
         selectedLabel = new TextView(this);
         selectedLabel.setText("Телевизор не выбран");
@@ -613,12 +643,15 @@ public class MainActivity extends Activity {
         }
         devices.add(device);
         status.setText("Найдено телевизоров: " + devices.size());
+        if (deviceAdapter.getCount() == 1
+                && "Поиск телевизоров…".contentEquals(deviceAdapter.getItem(0))) {
+            deviceAdapter.clear();
+            deviceAdapter.add("Выбери телевизор");
+        }
         String displayName = device.name.startsWith("PhotoFrame-")
                 ? device.name.substring("PhotoFrame-".length()) : device.name;
-        Button b = button("📺 " + displayName + "  •  " + device.host);
-        b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        list.addView(b, phoneButtonLayout());
-        b.setOnClickListener(v -> connect(device));
+        deviceAdapter.add("📺 " + displayName + "  •  " + device.host);
+        if (devices.size() == 1) deviceSelector.setSelection(0);
     }
 
     private void connect(TvDevice device) {
