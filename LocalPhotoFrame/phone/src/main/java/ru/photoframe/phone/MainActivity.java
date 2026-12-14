@@ -613,7 +613,9 @@ public class MainActivity extends Activity {
         }
         devices.add(device);
         status.setText("Найдено телевизоров: " + devices.size());
-        Button b = button("📺 " + device.name + "  •  " + device.host);
+        String displayName = device.name.startsWith("PhotoFrame-")
+                ? device.name.substring("PhotoFrame-".length()) : device.name;
+        Button b = button("📺 " + displayName + "  •  " + device.host);
         b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         list.addView(b, phoneButtonLayout());
         b.setOnClickListener(v -> connect(device));
