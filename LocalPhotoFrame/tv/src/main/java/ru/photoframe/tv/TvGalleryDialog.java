@@ -65,6 +65,7 @@ final class TvGalleryDialog {
     private Button selectAllButton;
     private Button previewButton;
     private Button deleteButton;
+    private Button footerCloseButton;
     private String currentKind = "photo";
     private List<GalleryItem> visibleItems = photos;
     private GalleryItem focusedItem;
@@ -158,9 +159,16 @@ final class TvGalleryDialog {
 
         emptyView = new TextView(activity);
         emptyView.setTextColor(0xFFB7C4D5);
+        emptyView.setId(View.generateViewId());
         emptyView.setTextSize(19);
         emptyView.setGravity(Gravity.CENTER);
-        emptyView.setFocusable(false);
+        emptyView.setFocusable(true);
+        emptyView.setFocusableInTouchMode(true);
+        emptyView.setPadding(dp(20), dp(12), dp(20), dp(12));
+        emptyView.setOnFocusChangeListener((v, focused) -> {
+            emptyView.setBackgroundColor(focused ? 0xFF263B54 : Color.TRANSPARENT);
+            emptyView.setTextColor(focused ? Color.WHITE : 0xFFB7C4D5);
+        });
         content.addView(emptyView, new FrameLayout.LayoutParams(-1, -1));
         grid.setEmptyView(emptyView);
         page.addView(content, new LinearLayout.LayoutParams(-1, 0, 1f));
@@ -172,8 +180,8 @@ final class TvGalleryDialog {
         previewButton.setId(View.generateViewId());
         deleteButton = button("Удалить (0)");
         deleteButton.setId(View.generateViewId());
-        Button footerClose = button("Назад");
-        footerClose.setId(View.generateViewId());
+        footerCloseButton = button("Назад");
+        footerCloseButton.setId(View.generateViewId());
         LinearLayout.LayoutParams footerParams = new LinearLayout.LayoutParams(0, dp(52), 1f);
         footerParams.setMargins(0, 0, dp(8), 0);
         footer.addView(previewButton, footerParams);
@@ -182,7 +190,7 @@ final class TvGalleryDialog {
         footer.addView(deleteButton, deleteParams);
         LinearLayout.LayoutParams backParams = new LinearLayout.LayoutParams(0, dp(52), 1f);
         backParams.setMargins(dp(8), 0, 0, 0);
-        footer.addView(footerClose, backParams);
+        footer.addView(footerCloseButton, backParams);
         page.addView(footer);
 
         adapter = new GalleryAdapter(visibleItems);
@@ -190,17 +198,17 @@ final class TvGalleryDialog {
 
         photosTab.setOnClickListener(v -> {
             switchKind("photo");
-            grid.requestFocus();
+            requestMediaAreaFocus();
         });
         videosTab.setOnClickListener(v -> {
             switchKind("video");
-            grid.requestFocus();
+            requestMediaAreaFocus();
         });
         selectAllButton.setOnClickListener(v -> toggleSelectAll());
         previewButton.setOnClickListener(v -> previewSelected());
         deleteButton.setOnClickListener(v -> confirmDeleteSelected());
         closeButton.setOnClickListener(v -> dialog.dismiss());
-        footerClose.setOnClickListener(v -> dialog.dismiss());
+        footerCloseButton.setOnClickListener(v -> dialog.dismiss());
 
         // Make the D-pad path deterministic instead of relying on Android's spatial guess.
         selectAllButton.setNextFocusDownId(photosTab.getId());
@@ -218,8 +226,12 @@ final class TvGalleryDialog {
         previewButton.setNextFocusUpId(grid.getId());
         previewButton.setNextFocusRightId(deleteButton.getId());
         deleteButton.setNextFocusLeftId(previewButton.getId());
-        deleteButton.setNextFocusRightId(footerClose.getId());
-        footerClose.setNextFocusLeftId(deleteButton.getId());
+        deleteButton.setNextFocusRightId(footerCloseButton.getId());
+        footerCloseButton.setNextFocusLeftId(deleteButton.getId());
+        emptyView.setNextFocusUpId(photosTab.getId());
+        emptyView.setNextFocusDownId(footerCloseButton.getId());
+        emptyView.setNextFocusLeftId(photosTab.getId());
+        emptyView.setNextFocusRightId(videosTab.getId());
 
         // Short OK/click opens the selected media. Selection is reserved for a long press.
         // Short touch/OK opens media; a touch long-press toggles selection.
@@ -354,22 +366,80 @@ final class TvGalleryDialog {
         focusedItem = null;
         currentKind = kind;
         visibleItems = "video".equals(kind) ? videos : photos;
-        if (grid != null && photosTab != null && videosTab != null) {
-            grid.setNextFocusUpId("video".equals(kind) ? videosTab.getId() : photosTab.getId());
-        }
         if (adapter != null) adapter.setItems(visibleItems);
         if (grid != null && !visibleItems.isEmpty()) grid.setSelection(0);
+
+        boolean showPhotos = "photo".equals(kind);
         if (photosTab != null && videosTab != null) {
-            boolean showPhotos = "photo".equals(kind);
             applyTabStyle(photosTab, showPhotos, photosTab.isFocused());
             applyTabStyle(videosTab, !showPhotos, videosTab.isFocused());
+            int contentTarget = visibleItems.isEmpty() ? emptyView.getId() : grid.getId();
+            photosTab.setNextFocusDownId(contentTarget);
+            videosTab.setNextFocusDownId(contentTarget);
+            grid.setNextFocusUpId(showPhotos ? photosTab.getId() : videosTab.getId());
+            emptyView.setNextFocusUpId(showPhotos ? photosTab.getId() : videosTab.getId());
         }
         if (emptyView != null) {
-            emptyView.setText("video".equals(kind)
-                    ? "На телевизоре пока нет видео."
-                    : "На телевизоре пока нет фотографий.");
+            emptyView.setText(showPhotos
+                    ? "На телевизоре пока нет фотографий."
+                    : "На телевизоре пока нет видео.");
         }
         updateControls();
+    }
+
+    private void requestMediaAreaFocus() {
+        if (visibleItems.isEmpty() || grid == null || grid.getVisibility() != View.VISIBLE) {
+            if (emptyView != null) emptyView.requestFocus();
+        } else {
+            grid.requestFocus();
+            if (grid.getSelectedItemPosition() < 0) grid.setSelection(0);
+        }
+    }
+
+    private void restoreMediaFocusAfterDelete(int preferredPosition) {
+        if (dialog == null || !dialog.isShowing()) return;
+
+        if (visibleItems.isEmpty()) {
+            // If the last video was removed, move to photos; if no photos remain,
+            // move to videos. This avoids leaving D-pad focus on a GridView hidden by setEmptyView().
+            if ("video".equals(currentKind) && !photos.isEmpty()) {
+                switchKind("photo");
+            } else if ("photo".equals(currentKind) && !videos.isEmpty()) {
+                switchKind("video");
+            }
+        }
+
+        if (visibleItems.isEmpty()) {
+            focusedItem = null;
+            updateControls();
+            if (emptyView != null) {
+                emptyView.post(() -> {
+                    if (dialog != null && dialog.isShowing() && emptyView.isShown()) {
+                        emptyView.requestFocus();
+                    } else if (photosTab != null) {
+                        ("video".equals(currentKind) ? videosTab : photosTab).requestFocus();
+                    }
+                });
+            }
+            return;
+        }
+
+        int target = Math.max(0, Math.min(preferredPosition, visibleItems.size() - 1));
+        if (grid != null) {
+            grid.setSelection(target);
+            grid.post(() -> {
+                if (dialog == null || !dialog.isShowing()) return;
+                if (grid.getVisibility() == View.VISIBLE && grid.getCount() > 0) {
+                    grid.setSelection(target);
+                    grid.requestFocus();
+                    GalleryItem selected = visibleItems.get(target);
+                    setFocusedItem(selected,
+                            grid.getChildAt(target - grid.getFirstVisiblePosition()));
+                } else {
+                    requestMediaAreaFocus();
+                }
+            });
+        }
     }
 
     private void setFocusedItem(GalleryItem item, View view) {
@@ -459,6 +529,7 @@ final class TvGalleryDialog {
     }
 
     private void performDelete(List<GalleryItem> selected) {
+        final int previousPosition = grid == null ? 0 : Math.max(0, grid.getSelectedItemPosition());
         background.execute(() -> {
             int deleted = 0;
             List<String> failed = new ArrayList<>();
@@ -479,6 +550,7 @@ final class TvGalleryDialog {
                 photosTab.setText("Фото (" + photos.size() + ")");
                 videosTab.setText("Видео (" + videos.size() + ")");
                 updateControls();
+                restoreMediaFocusAfterDelete(previousPosition);
                 Toast.makeText(activity, "Удалено файлов: " + count + failedNames, Toast.LENGTH_LONG).show();
             });
         });
