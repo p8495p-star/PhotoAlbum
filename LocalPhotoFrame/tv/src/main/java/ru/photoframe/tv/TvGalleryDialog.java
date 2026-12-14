@@ -1,0 +1,609 @@
+package ru.photoframe.tv;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.Dialog;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaMetadataRetriever;
+import android.net.Uri;
+import android.os.Build;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.BaseAdapter;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.GridView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.media3.common.MediaItem;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.ui.PlayerView;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** Full-screen, D-pad-friendly local media manager for the TV. */
+final class TvGalleryDialog {
+    private final Activity activity;
+    private final ExecutorService background = Executors.newFixedThreadPool(2);
+    private final List<GalleryItem> photos = new ArrayList<>();
+    private final List<GalleryItem> videos = new ArrayList<>();
+
+    private Dialog dialog;
+    private GalleryAdapter adapter;
+    private GridView grid;
+    private TextView emptyView;
+    private Button photosTab;
+    private Button videosTab;
+    private Button selectAllButton;
+    private Button previewButton;
+    private Button deleteButton;
+    private String currentKind = "photo";
+    private List<GalleryItem> visibleItems = photos;
+    private GalleryItem focusedItem;
+
+    private static final class GalleryItem {
+        final File file;
+        final boolean video;
+        Bitmap thumbnail;
+        boolean loading;
+        boolean selected;
+
+        GalleryItem(File file, boolean video) {
+            this.file = file;
+            this.video = video;
+        }
+    }
+
+    TvGalleryDialog(Activity activity) {
+        this.activity = activity;
+        loadItems("photo", photos);
+        loadItems("video", videos);
+    }
+
+    void show() {
+        dialog = new Dialog(activity);
+        LinearLayout page = new LinearLayout(activity);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(28), dp(18), dp(28), dp(18));
+        page.setBackgroundColor(0xFF0B1220);
+        page.setFocusableInTouchMode(true);
+
+        LinearLayout header = new LinearLayout(activity);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(activity);
+        title.setText("Галерея телевизора");
+        title.setTextSize(22);
+        title.setTypeface(null, 1);
+        title.setTextColor(0xFFF4F7FC);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        selectAllButton = button("Выбрать все");
+        header.addView(selectAllButton, new LinearLayout.LayoutParams(dp(180), dp(46)));
+        Button closeButton = button("Закрыть");
+        LinearLayout.LayoutParams closeParams = new LinearLayout.LayoutParams(dp(150), dp(46));
+        closeParams.leftMargin = dp(8);
+        header.addView(closeButton, closeParams);
+        page.addView(header);
+
+        LinearLayout tabs = new LinearLayout(activity);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setGravity(Gravity.CENTER);
+        tabs.setPadding(0, dp(12), 0, dp(10));
+        photosTab = button("Фото (" + photos.size() + ")");
+        videosTab = button("Видео (" + videos.size() + ")");
+        LinearLayout.LayoutParams tabParams = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        tabParams.setMargins(0, 0, dp(8), 0);
+        tabs.addView(photosTab, tabParams);
+        LinearLayout.LayoutParams videoTabParams = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        videoTabParams.setMargins(dp(8), 0, 0, 0);
+        tabs.addView(videosTab, videoTabParams);
+        page.addView(tabs);
+
+        FrameLayout content = new FrameLayout(activity);
+        grid = new GridView(activity);
+        grid.setNumColumns(5);
+        grid.setHorizontalSpacing(dp(12));
+        grid.setVerticalSpacing(dp(12));
+        grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+        grid.setSelector(new ColorDrawable(Color.TRANSPARENT));
+        grid.setClipToPadding(false);
+        grid.setPadding(dp(4), dp(8), dp(4), dp(8));
+        content.addView(grid, new FrameLayout.LayoutParams(-1, -1));
+
+        emptyView = new TextView(activity);
+        emptyView.setTextColor(0xFFB7C4D5);
+        emptyView.setTextSize(19);
+        emptyView.setGravity(Gravity.CENTER);
+        emptyView.setFocusable(false);
+        content.addView(emptyView, new FrameLayout.LayoutParams(-1, -1));
+        grid.setEmptyView(emptyView);
+        page.addView(content, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        LinearLayout footer = new LinearLayout(activity);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setPadding(0, dp(12), 0, 0);
+        previewButton = button("Просмотреть");
+        deleteButton = button("Удалить (0)");
+        Button footerClose = button("Назад");
+        LinearLayout.LayoutParams footerParams = new LinearLayout.LayoutParams(0, dp(52), 1f);
+        footerParams.setMargins(0, 0, dp(8), 0);
+        footer.addView(previewButton, footerParams);
+        LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(0, dp(52), 1f);
+        deleteParams.setMargins(dp(4), 0, dp(4), 0);
+        footer.addView(deleteButton, deleteParams);
+        LinearLayout.LayoutParams backParams = new LinearLayout.LayoutParams(0, dp(52), 1f);
+        backParams.setMargins(dp(8), 0, 0, 0);
+        footer.addView(footerClose, backParams);
+        page.addView(footer);
+
+        adapter = new GalleryAdapter(visibleItems);
+        grid.setAdapter(adapter);
+
+        photosTab.setOnClickListener(v -> switchKind("photo"));
+        videosTab.setOnClickListener(v -> switchKind("video"));
+        selectAllButton.setOnClickListener(v -> toggleSelectAll());
+        previewButton.setOnClickListener(v -> previewSelected());
+        deleteButton.setOnClickListener(v -> confirmDeleteSelected());
+        closeButton.setOnClickListener(v -> dialog.dismiss());
+        footerClose.setOnClickListener(v -> dialog.dismiss());
+
+        dialog.setContentView(page);
+        dialog.setOnDismissListener(d -> background.shutdownNow());
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            dialog.getWindow().setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT);
+        }
+        switchKind("photo");
+        page.requestFocus();
+    }
+
+    private void loadItems(String kind, List<GalleryItem> destination) {
+        File folder = new File(new File(activity.getFilesDir(), "media"), kind);
+        File[] files = folder.listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            if (file.isFile() && isSupported(file, kind)) {
+                destination.add(new GalleryItem(file, "video".equals(kind)));
+            }
+        }
+        destination.sort((a, b) -> Long.compare(b.file.lastModified(), a.file.lastModified()));
+    }
+
+    private boolean isSupported(File file, String kind) {
+        String name = file.getName().toLowerCase(java.util.Locale.ROOT);
+        if ("photo".equals(kind)) {
+            return name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".png")
+                    || name.endsWith(".webp") || name.endsWith(".bmp") || name.endsWith(".gif");
+        }
+        return name.endsWith(".mp4") || name.endsWith(".m4v") || name.endsWith(".mkv")
+                || name.endsWith(".webm") || name.endsWith(".mov") || name.endsWith(".3gp");
+    }
+
+    private void switchKind(String kind) {
+        currentKind = kind;
+        visibleItems = "video".equals(kind) ? videos : photos;
+        if (adapter != null) adapter.setItems(visibleItems);
+        if (photosTab != null && videosTab != null) {
+            boolean showPhotos = "photo".equals(kind);
+            photosTab.setBackground(tabBackground(showPhotos));
+            videosTab.setBackground(tabBackground(!showPhotos));
+            photosTab.setTextColor(showPhotos ? Color.WHITE : 0xFFB7C4D5);
+            videosTab.setTextColor(showPhotos ? 0xFFB7C4D5 : Color.WHITE);
+        }
+        if (emptyView != null) {
+            emptyView.setText("video".equals(kind)
+                    ? "На телевизоре пока нет видео."
+                    : "На телевизоре пока нет фотографий.");
+        }
+        updateControls();
+    }
+
+    private void toggleSelectAll() {
+        boolean selectAll = false;
+        for (GalleryItem item : visibleItems) {
+            if (!item.selected) {
+                selectAll = true;
+                break;
+            }
+        }
+        for (GalleryItem item : visibleItems) item.selected = selectAll;
+        if (adapter != null) adapter.notifyDataSetChanged();
+        updateControls();
+    }
+
+    private void updateControls() {
+        int selected = selectedCount();
+        if (selectAllButton != null) {
+            selectAllButton.setText(!visibleItems.isEmpty() && selected == visibleItems.size()
+                    ? "Снять выбор" : "Выбрать все");
+        }
+        if (previewButton != null) previewButton.setEnabled(selected == 1);
+        if (deleteButton != null) {
+            deleteButton.setText("Удалить (" + selected + ")");
+            deleteButton.setEnabled(selected > 0);
+        }
+    }
+
+    private int selectedCount() {
+        int count = 0;
+        for (GalleryItem item : visibleItems) if (item.selected) count++;
+        return count;
+    }
+
+    private List<GalleryItem> selectedItems() {
+        List<GalleryItem> result = new ArrayList<>();
+        for (GalleryItem item : visibleItems) if (item.selected) result.add(item);
+        return result;
+    }
+
+    private void previewSelected() {
+        List<GalleryItem> selected = selectedItems();
+        if (selected.size() != 1) {
+            Toast.makeText(activity, "Для просмотра выберите один файл.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        showPreview(selected.get(0));
+    }
+
+    private void confirmDeleteSelected() {
+        List<GalleryItem> selected = selectedItems();
+        if (selected.isEmpty()) return;
+        String type = "video".equals(currentKind) ? "видео" : "фото";
+        new AlertDialog.Builder(activity)
+                .setTitle("Удалить выбранные " + type + "?")
+                .setMessage("Будет удалено файлов: " + selected.size()
+                        + ". Отменить удаление после подтверждения нельзя.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Удалить", (d, which) -> performDelete(selected))
+                .show();
+    }
+
+    private void performDelete(List<GalleryItem> selected) {
+        background.execute(() -> {
+            int deleted = 0;
+            List<String> failed = new ArrayList<>();
+            for (GalleryItem item : selected) {
+                if (deleteMediaFile(item.file, item.video)) {
+                    deleted++;
+                    photos.remove(item);
+                    videos.remove(item);
+                } else {
+                    failed.add(item.file.getName());
+                }
+            }
+            final int count = deleted;
+            final String failedNames = failed.isEmpty() ? "" : "\nНе удалено: " + String.join(", ", failed);
+            activity.runOnUiThread(() -> {
+                if (dialog == null || !dialog.isShowing()) return;
+                if (adapter != null) adapter.notifyDataSetChanged();
+                photosTab.setText("Фото (" + photos.size() + ")");
+                videosTab.setText("Видео (" + videos.size() + ")");
+                updateControls();
+                Toast.makeText(activity, "Удалено файлов: " + count + failedNames, Toast.LENGTH_LONG).show();
+            });
+        });
+    }
+
+    private boolean deleteMediaFile(File file, boolean video) {
+        if (file == null || !file.isFile()) return false;
+        String name = file.getName();
+        long length = file.length();
+        long modified = file.lastModified();
+
+        boolean deleted = file.delete();
+        if (!deleted) {
+            File trash = new File(activity.getCacheDir(), "photoframe-deleted-media");
+            if (!trash.isDirectory() && !trash.mkdirs()) return false;
+            File staged = new File(trash,
+                    Long.toHexString(System.nanoTime()) + "-" + Integer.toHexString(name.hashCode()) + ".tmp");
+            if (file.renameTo(staged)) {
+                deleted = true;
+                if (!staged.delete()) {
+                    android.util.Log.w("PhotoFrameTV", "Deferred media cleanup: " + staged.getName());
+                }
+            } else {
+                deleted = file.delete();
+            }
+        }
+
+        if (deleted && video) {
+            String key = Integer.toHexString((name + ":" + length + ":" + modified).hashCode()) + ".jpg";
+            File thumbnail = new File(new File(activity.getFilesDir(), "media-thumbnails"), key);
+            if (thumbnail.isFile()) thumbnail.delete();
+        }
+        return deleted;
+    }
+
+    private void showPreview(GalleryItem item) {
+        final Dialog preview = new Dialog(activity);
+        LinearLayout page = new LinearLayout(activity);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(24), dp(16), dp(24), dp(16));
+        page.setBackgroundColor(Color.BLACK);
+
+        TextView title = new TextView(activity);
+        title.setText(item.file.getName());
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(17);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        page.addView(title, new LinearLayout.LayoutParams(-1, dp(42)));
+
+        ExoPlayer player = null;
+        PlayerView playerView = null;
+        if (item.video) {
+            player = new ExoPlayer.Builder(activity).build();
+            playerView = new PlayerView(activity);
+            playerView.setUseController(true);
+            playerView.setPlayer(player);
+            player.setMediaItem(MediaItem.fromUri(Uri.fromFile(item.file)));
+            player.prepare();
+            player.play();
+            page.addView(playerView, new LinearLayout.LayoutParams(-1, 0, 1f));
+        } else {
+            ImageView image = new ImageView(activity);
+            image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            image.setImageBitmap(loadBitmap(item.file, 1920, 1080));
+            page.addView(image, new LinearLayout.LayoutParams(-1, 0, 1f));
+        }
+
+        LinearLayout buttons = new LinearLayout(activity);
+        buttons.setGravity(Gravity.CENTER);
+        Button back = button("Назад в галерею");
+        Button delete = button("Удалить файл");
+        LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(0, dp(52), 1f);
+        buttonParams.setMargins(0, dp(10), dp(8), 0);
+        buttons.addView(back, buttonParams);
+        LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(0, dp(52), 1f);
+        deleteParams.setMargins(dp(8), dp(10), 0, 0);
+        buttons.addView(delete, deleteParams);
+        page.addView(buttons);
+
+        final ExoPlayer previewPlayer = player;
+        final PlayerView previewPlayerView = playerView;
+        preview.setContentView(page);
+        preview.setOnDismissListener(d -> {
+            if (previewPlayer != null) {
+                if (previewPlayerView != null) previewPlayerView.setPlayer(null);
+                previewPlayer.release();
+            }
+        });
+        back.setOnClickListener(v -> preview.dismiss());
+        delete.setOnClickListener(v -> new AlertDialog.Builder(activity)
+                .setTitle("Удалить файл?")
+                .setMessage(item.file.getName())
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Удалить", (d, which) -> {
+                    preview.dismiss();
+                    performDelete(Collections.singletonList(item));
+                }).show());
+
+        preview.show();
+        if (preview.getWindow() != null) {
+            preview.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            preview.getWindow().setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT);
+        }
+        back.requestFocus();
+    }
+
+    private Bitmap loadThumbnail(GalleryItem item) {
+        if (item.video) {
+            MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+            try {
+                retriever.setDataSource(item.file.getAbsolutePath());
+                if (Build.VERSION.SDK_INT >= 27) {
+                    Bitmap frame = retriever.getScaledFrameAtTime(1000000L,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 270);
+                    if (frame != null) return frame;
+                    return retriever.getScaledFrameAtTime(0L,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 270);
+                }
+                Bitmap frame = retriever.getFrameAtTime(1000000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                if (frame != null) return frame;
+                return retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+            } catch (Exception e) {
+                android.util.Log.w("PhotoFrameTV", "Video thumbnail failed: " + item.file.getName(), e);
+                return null;
+            } finally {
+                try { retriever.release(); } catch (Exception ignored) { }
+            }
+        }
+        return loadBitmap(item.file, 480, 320);
+    }
+
+    private Bitmap loadBitmap(File file, int targetWidth, int targetHeight) {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        int sample = 1;
+        while (bounds.outWidth / (sample * 2) >= targetWidth
+                && bounds.outHeight / (sample * 2) >= targetHeight) sample *= 2;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = sample;
+        options.inPreferredConfig = Bitmap.Config.RGB_565;
+        return BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+    }
+
+    private GradientDrawable tabBackground(boolean selected) {
+        GradientDrawable shape = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                selected ? new int[]{0xFF168D88, 0xFF11656C} : new int[]{0xFF26364B, 0xFF1A293D});
+        shape.setCornerRadius(dp(18));
+        shape.setStroke(dp(1), selected ? 0xFF4ADAC0 : 0xFF3B4D65);
+        return shape;
+    }
+
+    private GradientDrawable itemBackground(boolean selected, boolean focused) {
+        GradientDrawable shape = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF26364B, 0xFF172437});
+        shape.setCornerRadius(dp(12));
+        shape.setStroke(dp(focused ? 3 : 1),
+                focused ? 0xFFFFD36E : selected ? 0xFF25C5A7 : 0xFF3B4D65);
+        return shape;
+    }
+
+    private Button button(String text) {
+        Button button = new Button(activity);
+        button.setText(text);
+        button.setTextColor(Color.WHITE);
+        button.setTextSize(15);
+        button.setAllCaps(false);
+        button.setPadding(dp(8), 0, dp(8), 0);
+        button.setFocusable(true);
+        button.setFocusableInTouchMode(true);
+        GradientDrawable background = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0xFF3389C7, 0xFF225B91});
+        background.setCornerRadius(dp(18));
+        background.setStroke(dp(1), 0xFF86B5E5);
+        button.setBackground(background);
+        button.setOnFocusChangeListener((v, focused) -> {
+            button.setTextColor(focused ? Color.BLACK : Color.WHITE);
+            button.setScaleX(focused ? 1.02f : 1f);
+            button.setScaleY(focused ? 1.02f : 1f);
+        });
+        return button;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * activity.getResources().getDisplayMetrics().density);
+    }
+
+    private final class GalleryAdapter extends BaseAdapter {
+        private List<GalleryItem> items;
+
+        GalleryAdapter(List<GalleryItem> items) {
+            this.items = items;
+        }
+
+        void setItems(List<GalleryItem> items) {
+            this.items = items;
+            notifyDataSetChanged();
+        }
+
+        @Override public int getCount() {
+            return items.size();
+        }
+
+        @Override public Object getItem(int position) {
+            return items.get(position);
+        }
+
+        @Override public long getItemId(int position) {
+            return items.get(position).file.getAbsolutePath().hashCode();
+        }
+
+        @Override public View getView(int position, View convertView, ViewGroup parent) {
+            GalleryItem item = items.get(position);
+            LinearLayout cell = new LinearLayout(activity);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setPadding(dp(5), dp(5), dp(5), dp(5));
+            cell.setFocusable(true);
+            cell.setFocusableInTouchMode(false);
+            cell.setBackground(itemBackground(item.selected, false));
+            cell.setOnFocusChangeListener((view, focused) ->
+                    cell.setBackground(itemBackground(item.selected, focused)));
+
+            FrameLayout frame = new FrameLayout(activity);
+            frame.setBackgroundColor(0xFF111C2B);
+            ImageView image = new ImageView(activity);
+            image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            image.setBackgroundColor(0xFF111C2B);
+            image.setTag(item);
+            if (item.thumbnail != null) {
+                image.setImageBitmap(item.thumbnail);
+            } else {
+                image.setImageResource(android.R.drawable.ic_menu_gallery);
+                if (!item.loading) {
+                    item.loading = true;
+                    background.execute(() -> {
+                        Bitmap thumbnail = loadThumbnail(item);
+                        item.thumbnail = thumbnail;
+                        item.loading = false;
+                        activity.runOnUiThread(() -> {
+                            if (dialog != null && dialog.isShowing() && image.getTag() == item) {
+                                if (thumbnail != null) image.setImageBitmap(thumbnail);
+                                else image.setImageResource(android.R.drawable.ic_menu_report_image);
+                            }
+                        });
+                    });
+                }
+            }
+            frame.addView(image, new FrameLayout.LayoutParams(-1, -1));
+
+            if (item.video) {
+                TextView play = new TextView(activity);
+                play.setText("▶");
+                play.setTextSize(25);
+                play.setTextColor(Color.WHITE);
+                play.setGravity(Gravity.CENTER);
+                play.setBackgroundColor(0x66091420);
+                frame.addView(play, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER));
+            }
+
+            if (item.selected) {
+                TextView check = new TextView(activity);
+                check.setText("✓");
+                check.setTextSize(22);
+                check.setTypeface(null, 1);
+                check.setTextColor(Color.WHITE);
+                check.setGravity(Gravity.CENTER);
+                GradientDrawable badge = new GradientDrawable();
+                badge.setShape(GradientDrawable.OVAL);
+                badge.setColor(0xFF18B99D);
+                badge.setStroke(dp(2), Color.WHITE);
+                check.setBackground(badge);
+                FrameLayout.LayoutParams checkParams =
+                        new FrameLayout.LayoutParams(dp(34), dp(34), Gravity.TOP | Gravity.RIGHT);
+                checkParams.setMargins(0, dp(6), dp(6), 0);
+                frame.addView(check, checkParams);
+            }
+            cell.addView(frame, new LinearLayout.LayoutParams(-1, dp(104)));
+
+            TextView name = new TextView(activity);
+            name.setText(item.file.getName());
+            name.setTextColor(0xFFE6EDF7);
+            name.setTextSize(12);
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            name.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(-1, dp(28));
+            nameParams.topMargin = dp(3);
+            cell.addView(name, nameParams);
+
+            cell.setOnClickListener(v -> {
+                focusedItem = item;
+                item.selected = !item.selected;
+                notifyDataSetChanged();
+                updateControls();
+            });
+            cell.setOnFocusChangeListener((view, focused) -> {
+                if (focused) focusedItem = item;
+                cell.setBackground(itemBackground(item.selected, focused));
+            });
+            return cell;
+        }
+    }
+}

@@ -141,6 +141,10 @@ public class MainActivity extends Activity {
         panelGradient.setCornerRadius(dp(18));
         panel.setBackground(panelGradient);
         FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
+        // Keep controls inside the TV overscan-safe area; many panels crop the first/last pixels.
+        panelParams.setMargins(dp(36), dp(12), dp(36), 0);
+        panel.setClipChildren(false);
+        panel.setClipToPadding(false);
         root.addView(panel, panelParams);
 
         LinearLayout row = new LinearLayout(this);
@@ -169,6 +173,17 @@ public class MainActivity extends Activity {
         settingsMenuButton = settings;
         settings.setOnClickListener(v -> showSettings());
         row.addView(settings, compactMenuButtonLayout());
+
+        LinearLayout galleryRow = new LinearLayout(this);
+        galleryRow.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams galleryRowParams =
+                new LinearLayout.LayoutParams(-1, dp(42));
+        galleryRowParams.setMargins(0, dp(8), 0, 0);
+        panel.addView(galleryRow, galleryRowParams);
+
+        Button gallery = button("▦ Галерея фото и видео");
+        gallery.setOnClickListener(v -> showGallery());
+        galleryRow.addView(gallery, new LinearLayout.LayoutParams(dp(280), dp(42)));
 
         setContentView(root);
         start.requestFocus();
@@ -218,14 +233,20 @@ public class MainActivity extends Activity {
         b.setBackground(buttonBackground());
         b.setOnFocusChangeListener((v, focused) -> {
             b.setTextColor(focused ? Color.BLACK : Color.WHITE);
-            b.setScaleX(focused ? 1.04f : 1f);
-            b.setScaleY(focused ? 1.04f : 1f);
+            b.setScaleX(focused ? 1.02f : 1f);
+            b.setScaleY(focused ? 1.02f : 1f);
             b.setElevation(focused ? dp(10) : 0);
         });
         return b;
     }
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+
+    private void showGallery() {
+        // Avoid keeping a slideshow player attached to a file while the user manages the library.
+        stopSlideshow();
+        new TvGalleryDialog(this).show();
+    }
 
     private void startPlayers() {
         AudioAttributes attrs = new AudioAttributes.Builder()

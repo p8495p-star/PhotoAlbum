@@ -404,7 +404,7 @@ final class LocalHttpServer {
                             if (!mediaFile.isFile()) continue;
                             File canonicalFile = mediaFile.getCanonicalFile();
                             if (canonicalFolder.equals(canonicalFile.getParentFile())
-                                    && canonicalFile.delete()) deleted++;
+                                    && deleteMediaFile(canonicalFile, kind)) deleted++;
                         }
                     }
                 } else {
@@ -418,7 +418,7 @@ final class LocalHttpServer {
                         respond(out, 404, "Not Found", "{\"error\":\"Файл не найден\"}");
                         return;
                     }
-                    if (mediaFile.delete()) deleted = 1;
+                    if (deleteMediaFile(mediaFile, kind)) deleted = 1;
                 }
                 JSONObject result = new JSONObject();
                 result.put("ok", true);
@@ -632,6 +632,45 @@ final class LocalHttpServer {
 
     private String decode(String value) {
         try { return URLDecoder.decode(value, "UTF-8"); } catch (Exception e) { return value; }
+    }
+
+    private boolean deleteMediaFile(File mediaFile, String kind) {
+        if (mediaFile == null || !mediaFile.isFile()) return false;
+
+        String name = mediaFile.getName();
+        long length = mediaFile.length();
+        long modified = mediaFile.lastModified();
+
+        // First try a normal unlink. If Android still has the video open, move it out
+        // of the media directory so it disappears immediately from every gallery.
+        boolean deleted = mediaFile.delete();
+        if (!deleted) {
+            File trashDirectory = new File(context.getCacheDir(), "photoframe-deleted-media");
+            if (!trashDirectory.isDirectory() && !trashDirectory.mkdirs()) {
+                android.util.Log.w("PhotoFrameTV", "Cannot create delete staging directory");
+                return false;
+            }
+            File staged = new File(trashDirectory,
+                    Long.toHexString(System.nanoTime()) + "-" + Integer.toHexString(name.hashCode()) + ".tmp");
+            if (mediaFile.renameTo(staged)) {
+                deleted = true;
+                if (!staged.delete()) {
+                    android.util.Log.w("PhotoFrameTV", "Deferred cleanup of deleted media: " + staged.getName());
+                }
+            } else {
+                // A second attempt handles transient filesystem contention.
+                deleted = mediaFile.delete();
+            }
+        }
+
+        if (deleted && "video".equals(kind)) {
+            String cacheKey = Integer.toHexString((name + ":" + length + ":" + modified).hashCode()) + ".jpg";
+            File thumbnail = new File(new File(context.getFilesDir(), "media-thumbnails"), cacheKey);
+            if (thumbnail.isFile() && !thumbnail.delete()) {
+                android.util.Log.w("PhotoFrameTV", "Cannot remove stale video thumbnail: " + name);
+            }
+        }
+        return deleted;
     }
 
     private String safeName(String name) {

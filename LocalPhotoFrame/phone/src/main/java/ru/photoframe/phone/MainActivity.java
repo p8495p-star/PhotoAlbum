@@ -979,12 +979,17 @@ public class MainActivity extends Activity {
                 if (all) {
                     JSONObject result = requestJson(target.base() + "/api/files?kind=" + enc(kind), token, "DELETE");
                     deleted = result.optInt("deleted", 0);
+                    if (deleted == 0 && !names.isEmpty()) {
+                        errors.add("Телевизор не подтвердил удаление выбранных файлов.");
+                    }
                 } else {
                     for (String name : names) {
                         try {
                             JSONObject result = requestJson(target.base() + "/api/files?kind="
                                     + enc(kind) + "&name=" + enc(name), token, "DELETE");
-                            deleted += result.optInt("deleted", 0);
+                            int count = result.optInt("deleted", 0);
+                            deleted += count;
+                            if (count == 0) errors.add(name + ": телевизор не удалил файл");
                         } catch (Exception e) {
                             errors.add(name + ": " + e.getMessage());
                         }
@@ -994,7 +999,10 @@ public class MainActivity extends Activity {
                 final String errorText = errors.isEmpty() ? "" : "\nНе удалось удалить: " + String.join("; ", errors);
                 runOnUiThread(() -> {
                     status.setText("Удалено " + type + " на ТВ: " + deletedCount + errorText);
-                    Toast.makeText(this, "Удалено " + type + ": " + deletedCount, Toast.LENGTH_LONG).show();
+                    String toast = deletedCount > 0
+                            ? "Удалено " + type + ": " + deletedCount
+                            : "ТВ не удалил выбранные " + type;
+                    Toast.makeText(this, toast, Toast.LENGTH_LONG).show();
                     if (deletedCount > 0 && selected == target) showPhotoManager(kind);
                 });
             } catch (Exception e) {
