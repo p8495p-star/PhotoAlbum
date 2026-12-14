@@ -40,6 +40,8 @@ import java.util.concurrent.Executors;
 /** Full-screen, D-pad-friendly local media manager for the TV. */
 final class TvGalleryDialog {
     private final Activity activity;
+    private final ExoPlayer sharedVideoPlayer;
+    private final PlayerView slideshowPlayerView;
     private final ExecutorService background = Executors.newFixedThreadPool(2);
     private final List<GalleryItem> photos = new ArrayList<>();
     private final List<GalleryItem> videos = new ArrayList<>();
@@ -71,8 +73,10 @@ final class TvGalleryDialog {
         }
     }
 
-    TvGalleryDialog(Activity activity) {
+    TvGalleryDialog(Activity activity, ExoPlayer sharedVideoPlayer, PlayerView slideshowPlayerView) {
         this.activity = activity;
+        this.sharedVideoPlayer = sharedVideoPlayer;
+        this.slideshowPlayerView = slideshowPlayerView;
         loadItems("photo", photos);
         loadItems("video", videos);
     }
@@ -112,6 +116,10 @@ final class TvGalleryDialog {
         photosTab.setId(View.generateViewId());
         videosTab = button("Видео (" + videos.size() + ")");
         videosTab.setId(View.generateViewId());
+        photosTab.setOnFocusChangeListener((v, focused) ->
+                applyTabStyle(photosTab, "photo".equals(currentKind), focused));
+        videosTab.setOnFocusChangeListener((v, focused) ->
+                applyTabStyle(videosTab, "video".equals(currentKind), focused));
         LinearLayout.LayoutParams tabParams = new LinearLayout.LayoutParams(0, dp(48), 1f);
         tabParams.setMargins(0, 0, dp(8), 0);
         tabs.addView(photosTab, tabParams);
@@ -293,10 +301,8 @@ final class TvGalleryDialog {
         if (grid != null && !visibleItems.isEmpty()) grid.setSelection(0);
         if (photosTab != null && videosTab != null) {
             boolean showPhotos = "photo".equals(kind);
-            photosTab.setBackground(tabBackground(showPhotos));
-            videosTab.setBackground(tabBackground(!showPhotos));
-            photosTab.setTextColor(showPhotos ? Color.WHITE : 0xFFB7C4D5);
-            videosTab.setTextColor(showPhotos ? 0xFFB7C4D5 : Color.WHITE);
+            applyTabStyle(photosTab, showPhotos, photosTab.isFocused());
+            applyTabStyle(videosTab, !showPhotos, videosTab.isFocused());
         }
         if (emptyView != null) {
             emptyView.setText("video".equals(kind)
@@ -423,6 +429,11 @@ final class TvGalleryDialog {
     }
 
     private void showPreview(GalleryItem item) {
+        if (item.video && sharedVideoPlayer == null) {
+            Toast.makeText(activity, "Видеоплеер недоступен. Перезапусти приложение.", Toast.LENGTH_LONG).show();
+            return;
+        }
+
         final Dialog preview = new Dialog(activity);
         LinearLayout page = new LinearLayout(activity);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -437,16 +448,19 @@ final class TvGalleryDialog {
         title.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         page.addView(title, new LinearLayout.LayoutParams(-1, dp(42)));
 
-        ExoPlayer player = null;
         PlayerView playerView = null;
+        final float previousVideoVolume = item.video ? sharedVideoPlayer.getVolume() : 1f;
         if (item.video) {
-            player = new ExoPlayer.Builder(activity).build();
+            // Reuse the slideshow ExoPlayer so the gallery uses the same decoder/rendering path.
+            // Only one PlayerView may own its video surface at a time.
+            if (slideshowPlayerView != null) slideshowPlayerView.setPlayer(null);
             playerView = new PlayerView(activity);
             playerView.setUseController(true);
-            playerView.setPlayer(player);
-            player.setMediaItem(MediaItem.fromUri(Uri.fromFile(item.file)));
-            player.prepare();
-            player.play();
+            playerView.setPlayer(sharedVideoPlayer);
+            sharedVideoPlayer.setVolume(1f);
+            sharedVideoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(item.file)));
+            sharedVideoPlayer.prepare();
+            sharedVideoPlayer.play();
             page.addView(playerView, new LinearLayout.LayoutParams(-1, 0, 1f));
         } else {
             ImageView image = new ImageView(activity);
@@ -458,22 +472,28 @@ final class TvGalleryDialog {
         LinearLayout buttons = new LinearLayout(activity);
         buttons.setGravity(Gravity.CENTER);
         Button back = button("Назад в галерею");
+        back.setId(View.generateViewId());
         Button delete = button("Удалить файл");
-        LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(0, dp(52), 1f);
+        delete.setId(View.generateViewId());
+        back.setNextFocusRightId(delete.getId());
+        delete.setNextFocusLeftId(back.getId());
+        LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(0, dp(58), 1f);
         buttonParams.setMargins(0, dp(10), dp(8), 0);
         buttons.addView(back, buttonParams);
-        LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(0, dp(52), 1f);
+        LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(0, dp(58), 1f);
         deleteParams.setMargins(dp(8), dp(10), 0, 0);
         buttons.addView(delete, deleteParams);
         page.addView(buttons);
 
-        final ExoPlayer previewPlayer = player;
         final PlayerView previewPlayerView = playerView;
         preview.setContentView(page);
         preview.setOnDismissListener(d -> {
-            if (previewPlayer != null) {
+            if (item.video) {
+                sharedVideoPlayer.pause();
+                sharedVideoPlayer.stop();
                 if (previewPlayerView != null) previewPlayerView.setPlayer(null);
-                previewPlayer.release();
+                sharedVideoPlayer.setVolume(previousVideoVolume);
+                if (slideshowPlayerView != null) slideshowPlayerView.setPlayer(sharedVideoPlayer);
             }
         });
         back.setOnClickListener(v -> preview.dismiss());
@@ -536,22 +556,59 @@ final class TvGalleryDialog {
         return BitmapFactory.decodeFile(file.getAbsolutePath(), options);
     }
 
-    private GradientDrawable tabBackground(boolean selected) {
-        GradientDrawable shape = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                selected ? new int[]{0xFF168D88, 0xFF11656C} : new int[]{0xFF26364B, 0xFF1A293D});
+    private GradientDrawable tabBackground(boolean selected, boolean focused) {
+        int[] colors;
+        int border;
+        int stroke;
+        if (focused) {
+            colors = new int[]{0xFFFFE08A, 0xFFE7A52F};
+            border = 0xFFFFFFFF;
+            stroke = 4;
+        } else if (selected) {
+            colors = new int[]{0xFF168D88, 0xFF11656C};
+            border = 0xFF4ADAC0;
+            stroke = 2;
+        } else {
+            colors = new int[]{0xFF26364B, 0xFF1A293D};
+            border = 0xFF3B4D65;
+            stroke = 1;
+        }
+        GradientDrawable shape = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors);
         shape.setCornerRadius(dp(18));
-        shape.setStroke(dp(1), selected ? 0xFF4ADAC0 : 0xFF3B4D65);
+        shape.setStroke(dp(stroke), border);
         return shape;
     }
 
+    private void applyTabStyle(Button tab, boolean selected, boolean focused) {
+        if (tab == null) return;
+        tab.setBackground(tabBackground(selected, focused));
+        tab.setTextColor(focused ? 0xFF172437 : selected ? Color.WHITE : 0xFFB7C4D5);
+        tab.setTypeface(null, focused ? 1 : 0);
+        tab.setElevation(focused ? dp(10) : 0);
+    }
+
     private GradientDrawable itemBackground(boolean selected, boolean focused) {
+        int[] colors = focused
+                ? new int[]{0xFF426E97, 0xFF254361}
+                : selected
+                    ? new int[]{0xFF176B60, 0xFF12483F}
+                    : new int[]{0xFF26364B, 0xFF172437};
+        int border = focused ? 0xFFFFD36E : selected ? 0xFF25E0B8 : 0xFF3B4D65;
+        GradientDrawable shape = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM, colors);
+        shape.setCornerRadius(dp(12));
+        shape.setStroke(dp(focused ? 4 : selected ? 2 : 1), border);
+        return shape;
+    }
+
+    private GradientDrawable buttonBackground(boolean focused) {
         GradientDrawable shape = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xFF26364B, 0xFF172437});
-        shape.setCornerRadius(dp(12));
-        shape.setStroke(dp(focused ? 3 : 1),
-                focused ? 0xFFFFD36E : selected ? 0xFF25C5A7 : 0xFF3B4D65);
+                focused ? new int[]{0xFFFFE08A, 0xFFE7A52F}
+                        : new int[]{0xFF3389C7, 0xFF225B91});
+        shape.setCornerRadius(dp(18));
+        shape.setStroke(dp(focused ? 4 : 2),
+                focused ? 0xFFFFFFFF : 0xFF86B5E5);
         return shape;
     }
 
@@ -564,15 +621,14 @@ final class TvGalleryDialog {
         button.setPadding(dp(8), 0, dp(8), 0);
         button.setFocusable(true);
         button.setFocusableInTouchMode(true);
-        GradientDrawable background = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0xFF3389C7, 0xFF225B91});
-        background.setCornerRadius(dp(18));
-        background.setStroke(dp(1), 0xFF86B5E5);
-        button.setBackground(background);
+        button.setBackground(buttonBackground(false));
         button.setOnFocusChangeListener((v, focused) -> {
-            button.setTextColor(focused ? Color.BLACK : Color.WHITE);
-            button.setScaleX(focused ? 1.02f : 1f);
-            button.setScaleY(focused ? 1.02f : 1f);
+            button.setBackground(buttonBackground(focused));
+            button.setTextColor(focused ? 0xFF172437 : Color.WHITE);
+            button.setTypeface(null, focused ? 1 : 0);
+            button.setScaleX(focused ? 1.035f : 1f);
+            button.setScaleY(focused ? 1.035f : 1f);
+            button.setElevation(focused ? dp(12) : 0);
         });
         button.setOnKeyListener((view, keyCode, event) -> {
             int key = keyCode;
