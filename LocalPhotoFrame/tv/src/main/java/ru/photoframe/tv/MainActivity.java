@@ -808,7 +808,7 @@ public class MainActivity extends Activity {
         dialog.show();
     }
 
-    private void showLocalMusic() {
+    private List<File> getLocalMusicTracks() {
         File folder = new File(new File(getFilesDir(), "media"), "music");
         File[] files = folder.listFiles();
         List<File> tracks = new ArrayList<>();
@@ -818,6 +818,11 @@ public class MainActivity extends Activity {
             }
         }
         tracks.sort(Comparator.comparing(File::getName, String.CASE_INSENSITIVE_ORDER));
+        return tracks;
+    }
+
+    private void showLocalMusic() {
+        List<File> tracks = getLocalMusicTracks();
 
         // Use an explicit custom layout instead of combining AlertDialog message and items:
         // on some Android TV builds that combination hides the item list completely.
@@ -896,6 +901,59 @@ public class MainActivity extends Activity {
         all.addAll(loadM3uStations());
         stationCatalog = all;
         return all;
+    }
+
+    private void restoreLastAudio() {
+        android.content.SharedPreferences prefs = getSharedPreferences(AUDIO_PREFS, MODE_PRIVATE);
+        String source = prefs.getString("source", "radio");
+
+        if ("local".equals(source)) {
+            List<File> tracks = getLocalMusicTracks();
+            String lastTrack = prefs.getString("local_track", "");
+            int selectedIndex = -1;
+            for (int i = 0; i < tracks.size(); i++) {
+                if (tracks.get(i).getName().equals(lastTrack)) {
+                    selectedIndex = i;
+                    break;
+                }
+            }
+            if (selectedIndex >= 0) {
+                playMusicQueue(tracks, selectedIndex);
+                android.util.Log.i("PhotoFrameAudio",
+                        "Восстановлен последний локальный трек: " + lastTrack);
+                return;
+            }
+        }
+
+        String lastUrl = prefs.getString("radio_url", "");
+        String lastTitle = prefs.getString("radio_title", "Интернет-радио");
+        if (!lastUrl.isEmpty()) {
+            List<Station> all = getStationCatalog();
+            for (int i = 0; i < all.size(); i++) {
+                if (all.get(i).url.equalsIgnoreCase(lastUrl)) {
+                    currentStationIndex = i;
+                    break;
+                }
+            }
+            playMusic(lastUrl, lastTitle);
+            android.util.Log.i("PhotoFrameAudio", "Восстановлено последнее радио: " + lastTitle);
+            return;
+        }
+
+        // First launch or a deleted local track: use the last selected/default station.
+        playSelectedStation();
+    }
+
+    private void saveCurrentLocalTrack() {
+        if (audioSource != AudioSource.LOCAL_QUEUE || currentMusicQueue.isEmpty()
+                || currentMusicTrackIndex < 0 || currentMusicTrackIndex >= currentMusicQueue.size()) {
+            return;
+        }
+        String trackName = currentMusicQueue.get(currentMusicTrackIndex).getName();
+        getSharedPreferences(AUDIO_PREFS, MODE_PRIVATE).edit()
+                .putString("source", "local")
+                .putString("local_track", trackName)
+                .apply();
     }
 
     private void playSelectedStation() {
@@ -1119,6 +1177,11 @@ public class MainActivity extends Activity {
             currentMusicQueue.clear();
             currentMusicTrackIndex = -1;
             radioPlaying = true;
+            getSharedPreferences(AUDIO_PREFS, MODE_PRIVATE).edit()
+                    .putString("source", "radio")
+                    .putString("radio_url", url)
+                    .putString("radio_title", title)
+                    .apply();
             musicPlayer.setMediaItem(MediaItem.fromUri(url));
             musicPlayer.setRepeatMode(Player.REPEAT_MODE_ONE);
             musicPlayer.prepare();
