@@ -54,6 +54,7 @@ import java.util.UUID;
 
 public class MainActivity extends Activity {
     private static final String SERVICE_TYPE = "_photoframe._tcp.";
+    private static final String AUDIO_PREFS = "photoframe_last_audio";
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final List<File> slideshow = new ArrayList<>();
     private int slideshowIndex = 0;
@@ -63,6 +64,7 @@ public class MainActivity extends Activity {
     private Button musicMenuButton;
     private Button settingsMenuButton;
     private boolean menuOpen = false;
+    private int openSubmenuDialogs = 0;
     private int slideshowIntervalSeconds = 3;
     private int currentStationIndex = 0;
     private List<Station> stationCatalog = new ArrayList<>();
@@ -121,6 +123,7 @@ public class MainActivity extends Activity {
         }
         buildUi();
         startPlayers();
+        restoreLastAudio();
         startReceiver();
         PhotoFrameAutoUpdateScheduler.schedule(getApplicationContext());
         android.content.SharedPreferences updatePrefs = getSharedPreferences("photoframe_updates", MODE_PRIVATE);
@@ -202,6 +205,36 @@ public class MainActivity extends Activity {
         return new LinearLayout.LayoutParams(0, -2, 1f);
     }
 
+    private LinearLayout.LayoutParams submenuButtonLayout() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(46));
+        params.setMargins(dp(6), dp(4), dp(6), dp(4));
+        return params;
+    }
+
+    private LinearLayout.LayoutParams submenuHalfButtonLayout() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        params.setMargins(dp(6), dp(4), dp(6), dp(4));
+        return params;
+    }
+
+    private void trackSubmenuDialog(AlertDialog dialog, Runnable onShow, Runnable onDismiss) {
+        final boolean[] counted = {false};
+        dialog.setOnShowListener(ignored -> {
+            if (!counted[0]) {
+                openSubmenuDialogs++;
+                counted[0] = true;
+            }
+            if (onShow != null) onShow.run();
+        });
+        dialog.setOnDismissListener(ignored -> {
+            if (counted[0]) {
+                openSubmenuDialogs = Math.max(0, openSubmenuDialogs - 1);
+                counted[0] = false;
+            }
+            if (onDismiss != null) onDismiss.run();
+        });
+    }
+
     private LinearLayout.LayoutParams compactMenuButtonLayout() {
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(42), 1f);
         params.setMargins(dp(3), 0, dp(3), 0);
@@ -211,7 +244,7 @@ public class MainActivity extends Activity {
     private GradientDrawable buttonShape(int top, int bottom, int border) {
         GradientDrawable shape = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM, new int[]{top, bottom});
-        shape.setCornerRadius(dp(21));
+        shape.setCornerRadius(dp(18));
         shape.setStroke(dp(2), border);
         return shape;
     }
@@ -242,9 +275,10 @@ public class MainActivity extends Activity {
         b.setBackground(buttonBackground());
         b.setOnFocusChangeListener((v, focused) -> {
             b.setTextColor(focused ? Color.BLACK : Color.WHITE);
-            b.setScaleX(focused ? 1.02f : 1f);
-            b.setScaleY(focused ? 1.02f : 1f);
-            b.setElevation(focused ? dp(10) : 0);
+            // Keep the focus outline inside the dialog bounds on TVs with narrow overscan.
+            b.setScaleX(1f);
+            b.setScaleY(1f);
+            b.setElevation(focused ? dp(3) : 0);
         });
         return b;
     }
@@ -269,6 +303,7 @@ public class MainActivity extends Activity {
             @Override public void onMediaItemTransition(MediaItem mediaItem, int reason) {
                 if (audioSource == AudioSource.LOCAL_QUEUE && musicPlayer != null) {
                     currentMusicTrackIndex = musicPlayer.getCurrentMediaItemIndex();
+                    saveCurrentLocalTrack();
                 }
             }
 
@@ -537,7 +572,7 @@ public class MainActivity extends Activity {
         slideshowIndex = 0;
         menuOpen = false;
         controlPanel.setVisibility(View.GONE);
-        playSelectedStation();
+        if (audioSource == AudioSource.NONE) restoreLastAudio();
         showCurrent();
     }
 
@@ -639,15 +674,16 @@ public class MainActivity extends Activity {
         current.setGravity(Gravity.CENTER);
         content.addView(current, new LinearLayout.LayoutParams(-1, dp(58)));
         LinearLayout controls = new LinearLayout(this);
+        controls.setGravity(Gravity.CENTER);
         Button previous = button("◀ Назад");
         Button next = button("Вперёд ▶");
-        controls.addView(previous, weight());
-        controls.addView(next, weight());
+        controls.addView(previous, submenuHalfButtonLayout());
+        controls.addView(next, submenuHalfButtonLayout());
         content.addView(controls);
         Button choose = button("Выбрать станцию из списка");
-        content.addView(choose);
+        content.addView(choose, submenuButtonLayout());
         Button custom = button("Добавить поток вручную");
-        content.addView(custom);
+        content.addView(custom, submenuButtonLayout());
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Интернет-радио")
                 .setView(content)
@@ -688,18 +724,11 @@ public class MainActivity extends Activity {
                     })
                     .setNegativeButton("Отмена", null)
                     .create();
-            installAudioNavigation(chooser, () -> {
-                if (chooser.getListView() != null
-                        && currentStationIndex >= 0
-                        && currentStationIndex < chooser.getListView().getCount()) {
-                    chooser.getListView().setItemChecked(currentStationIndex, true);
-                }
-            });
+            trackSubmenuDialog(chooser, null, null);
             chooser.show();
         });
         custom.setOnClickListener(v -> { dialog.dismiss(); addCustomStation(); });
-        dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
-        installAudioNavigation(dialog, refresh);
+        trackSubmenuDialog(dialog, previous::requestFocus, this::closeMainMenuAfterDialog);
         refresh.run();
         dialog.show();
     }
@@ -775,8 +804,7 @@ public class MainActivity extends Activity {
                     if (stream.startsWith("http://") || stream.startsWith("https://")) playMusic(stream, "Пользовательский поток");
                     else android.util.Log.i("PhotoFrameTV", String.valueOf("Нужен прямой адрес потока http или https."));
                 }).create();
-        dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
-        installAudioNavigation(dialog, null);
+        trackSubmenuDialog(dialog, null, this::closeMainMenuAfterDialog);
         dialog.show();
     }
 
@@ -795,7 +823,7 @@ public class MainActivity extends Activity {
         // on some Android TV builds that combination hides the item list completely.
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(20), dp(12), dp(20), dp(8));
+        content.setPadding(dp(24), dp(12), dp(24), dp(8));
 
         Button radio = button("♫ Интернет-радио");
         radio.setOnClickListener(v -> {
@@ -803,7 +831,7 @@ public class MainActivity extends Activity {
             if (current != null) current.dismiss();
             showStations();
         });
-        content.addView(radio, new LinearLayout.LayoutParams(-1, dp(52)));
+        content.addView(radio, submenuButtonLayout());
 
         TextView heading = new TextView(this);
         heading.setText("Локальная музыка");
@@ -824,7 +852,7 @@ public class MainActivity extends Activity {
                 final int trackIndex = i;
                 Button track = button("▶ " + tracks.get(i).getName());
                 track.setOnClickListener(v -> playMusicQueue(tracks, trackIndex));
-                content.addView(track, new LinearLayout.LayoutParams(-1, dp(48)));
+                content.addView(track, submenuButtonLayout());
             }
         }
 
@@ -837,8 +865,7 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Закрыть", null)
                 .create();
         radio.setTag(dialog);
-        dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
-        installAudioNavigation(dialog, null);
+        trackSubmenuDialog(dialog, null, this::closeMainMenuAfterDialog);
         dialog.show();
     }
 
@@ -850,6 +877,7 @@ public class MainActivity extends Activity {
             currentMusicTrackIndex = Math.floorMod(selectedIndex, currentMusicQueue.size());
             audioSource = AudioSource.LOCAL_QUEUE;
             radioPlaying = false;
+            saveCurrentLocalTrack();
 
             List<MediaItem> queue = new ArrayList<>();
             for (File track : currentMusicQueue) queue.add(MediaItem.fromUri(Uri.fromFile(track)));
@@ -906,20 +934,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void installAudioNavigation(AlertDialog dialog, Runnable onChanged) {
-        dialog.setOnKeyListener((shown, keyCode, event) -> {
-            if (keyCode != KeyEvent.KEYCODE_DPAD_DOWN || audioSource == AudioSource.NONE) {
-                return false;
-            }
-            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                changeAudioItem(1);
-                if (onChanged != null) onChanged.run();
-            }
-            // Consume key-up and held-key repeats so they cannot activate dialog rows/buttons.
-            return true;
-        });
-    }
-
     private void showSettings() {
         String version = "неизвестно";
         try {
@@ -929,7 +943,7 @@ public class MainActivity extends Activity {
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(20), dp(10), dp(20), dp(8));
+        content.setPadding(dp(24), dp(10), dp(24), dp(8));
 
         TextView intervalTitle = new TextView(this);
         intervalTitle.setText("Интервал слайд-шоу");
@@ -961,8 +975,8 @@ public class MainActivity extends Activity {
             Button option = button("");
             optionButtons[i] = option;
             LinearLayout.LayoutParams optionParams =
-                    new LinearLayout.LayoutParams(0, dp(54), 1f);
-            optionParams.setMargins(dp(4), 0, dp(4), 0);
+                    new LinearLayout.LayoutParams(0, dp(46), 1f);
+            optionParams.setMargins(dp(5), dp(3), dp(5), dp(3));
             options.addView(option, optionParams);
             option.setOnClickListener(v -> {
                 slideshowIntervalSeconds = seconds;
@@ -991,14 +1005,11 @@ public class MainActivity extends Activity {
                 .setPositiveButton("Проверить обновления", (d, which) -> checkForUpdatesManually())
                 .setNegativeButton("Закрыть", null)
                 .create();
-        dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
-        installAudioNavigation(dialog, null);
-        dialog.setOnShowListener(d -> {
-            int selected = slideshowIntervalSeconds == 5 ? 1
-                    : slideshowIntervalSeconds == 10 ? 2
-                    : slideshowIntervalSeconds == 15 ? 3 : 0;
-            optionButtons[selected].requestFocus();
-        });
+        int selectedOption = slideshowIntervalSeconds == 5 ? 1
+                : slideshowIntervalSeconds == 10 ? 2
+                : slideshowIntervalSeconds == 15 ? 3 : 0;
+        trackSubmenuDialog(dialog, () -> optionButtons[selectedOption].requestFocus(),
+                this::closeMainMenuAfterDialog);
         dialog.show();
     }
 
@@ -1120,7 +1131,8 @@ public class MainActivity extends Activity {
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_DOWN
-                && audioSource != AudioSource.NONE) {
+                && audioSource != AudioSource.NONE
+                && openSubmenuDialogs == 0 && !menuOpen) {
             if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
                 changeAudioItem(1);
             }
@@ -1138,7 +1150,8 @@ public class MainActivity extends Activity {
             changeAudioItem(-1);
             return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && audioSource != AudioSource.NONE) {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && audioSource != AudioSource.NONE
+                && openSubmenuDialogs == 0 && !menuOpen) {
             if (event.getRepeatCount() == 0) changeAudioItem(1);
             return true;
         }
