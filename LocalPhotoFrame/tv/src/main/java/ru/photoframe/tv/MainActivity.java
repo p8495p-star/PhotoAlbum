@@ -76,8 +76,17 @@ public class MainActivity extends Activity {
     private String deviceId;
     private String pin;
     private boolean radioPlaying = false;
+    private AudioSource audioSource = AudioSource.NONE;
+    private final List<File> currentMusicQueue = new ArrayList<>();
+    private int currentMusicTrackIndex = -1;
     private File pendingUpdateFile;
     private boolean waitingForInstallPermission = false;
+
+    private enum AudioSource {
+        NONE,
+        RADIO,
+        LOCAL_QUEUE
+    }
 
     private static final class Station {
         final String name;
@@ -256,6 +265,18 @@ public class MainActivity extends Activity {
         musicPlayer = new ExoPlayer.Builder(this).build();
         musicPlayer.setAudioAttributes(attrs, true);
         musicPlayer.setRepeatMode(Player.REPEAT_MODE_ONE);
+        musicPlayer.addListener(new Player.Listener() {
+            @Override public void onMediaItemTransition(MediaItem mediaItem, int reason) {
+                if (audioSource == AudioSource.LOCAL_QUEUE && musicPlayer != null) {
+                    currentMusicTrackIndex = musicPlayer.getCurrentMediaItemIndex();
+                }
+            }
+
+            @Override public void onPlayerError(androidx.media3.common.PlaybackException error) {
+                android.util.Log.e("PhotoFrameAudio",
+                        "Ошибка воспроизведения фонового аудио: " + error.getErrorCodeName(), error);
+            }
+        });
 
         videoPlayer = new ExoPlayer.Builder(this).build();
         videoPlayer.setAudioAttributes(new AudioAttributes.Builder()
@@ -598,6 +619,9 @@ public class MainActivity extends Activity {
             musicPlayer.stop();
             musicPlayer.clearMediaItems();
         }
+        audioSource = AudioSource.NONE;
+        currentMusicQueue.clear();
+        currentMusicTrackIndex = -1;
         radioPlaying = false;
         android.util.Log.i("PhotoFrameTV", "Фоновая музыка и интернет-радио остановлены.");
     }
@@ -650,7 +674,8 @@ public class MainActivity extends Activity {
         choose.setOnClickListener(v -> {
             String[] names = new String[all.size()];
             for (int i = 0; i < all.size(); i++) names[i] = all.get(i).name;
-            new AlertDialog.Builder(this).setTitle("Выбери радиостанцию")
+            AlertDialog chooser = new AlertDialog.Builder(this)
+                    .setTitle("Выбери радиостанцию")
                     .setSingleChoiceItems(names, currentStationIndex, (d, which) -> {
                         currentStationIndex = which;
                         getPreferences(MODE_PRIVATE).edit().putInt("station_index", which).apply();
@@ -659,10 +684,21 @@ public class MainActivity extends Activity {
                         d.dismiss();
                         dialog.dismiss();
                         refresh.run();
-                    }).setNegativeButton("Отмена", null).show();
+                    })
+                    .setNegativeButton("Отмена", null)
+                    .create();
+            installAudioNavigation(chooser, () -> {
+                if (chooser.getListView() != null
+                        && currentStationIndex >= 0
+                        && currentStationIndex < chooser.getListView().getCount()) {
+                    chooser.getListView().setItemChecked(currentStationIndex, true);
+                }
+            });
+            chooser.show();
         });
         custom.setOnClickListener(v -> { dialog.dismiss(); addCustomStation(); });
         dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
+        installAudioNavigation(dialog, refresh);
         refresh.run();
         dialog.show();
     }
@@ -800,18 +836,26 @@ public class MainActivity extends Activity {
                 .create();
         radio.setTag(dialog);
         dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
+        installAudioNavigation(dialog, null);
         dialog.show();
     }
 
     private void playMusicQueue(List<File> tracks, int selectedIndex) {
         try {
+            if (tracks == null || tracks.isEmpty()) return;
+            currentMusicQueue.clear();
+            currentMusicQueue.addAll(tracks);
+            currentMusicTrackIndex = Math.floorMod(selectedIndex, currentMusicQueue.size());
+            audioSource = AudioSource.LOCAL_QUEUE;
+            radioPlaying = false;
+
             List<MediaItem> queue = new ArrayList<>();
-            for (File track : tracks) queue.add(MediaItem.fromUri(Uri.fromFile(track)));
-            musicPlayer.setMediaItems(queue, selectedIndex, 0);
+            for (File track : currentMusicQueue) queue.add(MediaItem.fromUri(Uri.fromFile(track)));
+            musicPlayer.setMediaItems(queue, currentMusicTrackIndex, 0);
             musicPlayer.setRepeatMode(Player.REPEAT_MODE_ALL);
             musicPlayer.prepare();
             musicPlayer.play();
-            android.util.Log.i("PhotoFrameTV", String.valueOf("♫ Моя музыка: " + tracks.size() + " трек(ов) в очереди. Повтор плейлиста включён."));
+            android.util.Log.i("PhotoFrameTV", String.valueOf("♫ Моя музыка: " + currentMusicQueue.size() + " трек(ов) в очереди. Повтор плейлиста включён."));
         } catch (Exception e) {
             android.util.Log.i("PhotoFrameTV", String.valueOf("Не удалось запустить музыку: " + e.getMessage()));
         }
@@ -839,6 +883,39 @@ public class MainActivity extends Activity {
         getPreferences(MODE_PRIVATE).edit().putInt("station_index", currentStationIndex).apply();
         Station station = all.get(currentStationIndex);
         playMusic(station.url, station.name);
+    }
+
+    private void changeLocalMusicTrack(int delta) {
+        if (currentMusicQueue.isEmpty()) return;
+        int base = currentMusicTrackIndex;
+        if (musicPlayer != null) {
+            int playingIndex = musicPlayer.getCurrentMediaItemIndex();
+            if (playingIndex >= 0 && playingIndex < currentMusicQueue.size()) base = playingIndex;
+        }
+        currentMusicTrackIndex = Math.floorMod(base + delta, currentMusicQueue.size());
+        playMusicQueue(new ArrayList<>(currentMusicQueue), currentMusicTrackIndex);
+    }
+
+    private void changeAudioItem(int delta) {
+        if (audioSource == AudioSource.RADIO) {
+            changeStation(delta);
+        } else if (audioSource == AudioSource.LOCAL_QUEUE) {
+            changeLocalMusicTrack(delta);
+        }
+    }
+
+    private void installAudioNavigation(AlertDialog dialog, Runnable onChanged) {
+        dialog.setOnKeyListener((shown, keyCode, event) -> {
+            if (keyCode != KeyEvent.KEYCODE_DPAD_DOWN || audioSource == AudioSource.NONE) {
+                return false;
+            }
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                changeAudioItem(1);
+                if (onChanged != null) onChanged.run();
+            }
+            // Consume key-up and held-key repeats so they cannot activate dialog rows/buttons.
+            return true;
+        });
     }
 
     private void showSettings() {
@@ -1024,11 +1101,14 @@ public class MainActivity extends Activity {
 
     private void playMusic(String url, String title) {
         try {
+            audioSource = AudioSource.RADIO;
+            currentMusicQueue.clear();
+            currentMusicTrackIndex = -1;
+            radioPlaying = true;
             musicPlayer.setMediaItem(MediaItem.fromUri(url));
             musicPlayer.setRepeatMode(Player.REPEAT_MODE_ONE);
             musicPlayer.prepare();
             musicPlayer.play();
-            radioPlaying = true;
             android.util.Log.i("PhotoFrameTV", String.valueOf("♫ Играет: " + title + "  •  звук остаётся фоном при смене фото"));
         } catch (Exception e) {
             android.util.Log.i("PhotoFrameTV", String.valueOf("Не удалось запустить поток: " + e.getMessage()));
@@ -1037,16 +1117,15 @@ public class MainActivity extends Activity {
 
     @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_MEDIA_NEXT || keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) {
-            changeStation(1);
+            changeAudioItem(1);
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS || keyCode == KeyEvent.KEYCODE_MEDIA_REWIND) {
-            changeStation(-1);
+            changeAudioItem(-1);
             return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && slideshowRunning) {
-            changeStation(1);
-            if (menuOpen) closeMainMenu();
+        if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && audioSource != AudioSource.NONE) {
+            if (event.getRepeatCount() == 0) changeAudioItem(1);
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && slideshowRunning && !menuOpen) {
