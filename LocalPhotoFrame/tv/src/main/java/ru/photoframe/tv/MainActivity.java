@@ -775,6 +775,7 @@ public class MainActivity extends Activity {
                     else android.util.Log.i("PhotoFrameTV", String.valueOf("Нужен прямой адрес потока http или https."));
                 }).create();
         dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
+        installAudioNavigation(dialog, null);
         dialog.show();
     }
 
@@ -990,6 +991,7 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Закрыть", null)
                 .create();
         dialog.setOnDismissListener(d -> closeMainMenuAfterDialog());
+        installAudioNavigation(dialog, null);
         dialog.setOnShowListener(d -> {
             int selected = slideshowIntervalSeconds == 5 ? 1
                     : slideshowIntervalSeconds == 10 ? 2
