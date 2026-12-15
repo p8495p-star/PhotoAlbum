@@ -681,8 +681,9 @@ public class MainActivity extends Activity {
                         getPreferences(MODE_PRIVATE).edit().putInt("station_index", which).apply();
                         Station station = all.get(which);
                         playMusic(station.url, station.name);
+                        // Close only the station list. Keep the radio screen alive so
+                        // dismissing nested dialogs cannot interrupt background playback.
                         d.dismiss();
-                        dialog.dismiss();
                         refresh.run();
                     })
                     .setNegativeButton("Отмена", null)
