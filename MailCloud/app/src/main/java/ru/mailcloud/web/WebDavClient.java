@@ -9,6 +9,7 @@ import javax.xml.parsers.SAXParserFactory;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.ParseException;
@@ -45,6 +46,10 @@ final class WebDavClient {
 
     interface MediaSink {
         void onBatch(List<MediaFile> batch) throws IOException;
+    }
+
+    interface TransferProgress {
+        void onProgress(long downloadedBytes, long totalBytes);
     }
 
     private interface EntryConsumer {
@@ -135,7 +140,60 @@ final class WebDavClient {
         Request request = request(fileUrl).delete().build();
         try (Response response = http.newCall(request).execute()) {
             int code = response.code();
-            if (code != 200 && code != 202 && code != 204) throw new IOException(httpError(code));
+            if (code == 404) return; // It was already removed from the cloud.
+            if (code != 200 && code != 202 && code != 204) {
+                throw new IOException(httpError(code));
+            }
+        }
+
+        // Do not report a successful deletion merely because the server returned 2xx.
+        // Mail.ru can acknowledge a WebDAV request before the index is updated.
+        for (int attempt = 0; attempt < 8; attempt++) {
+            try {
+                if (!resourceExists(fileUrl)) return;
+            } catch (IOException exception) {
+                if (exception.getMessage() != null && exception.getMessage().contains("(404)")) {
+                    return;
+                }
+                throw exception;
+            }
+            if (attempt < 7) {
+                try {
+                    Thread.sleep(400L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Проверка удаления была прервана", interrupted);
+                }
+            }
+        }
+        throw new IOException("Mail.ru подтвердил запрос DELETE, но файл всё ещё находится в облаке.");
+    }
+
+    private boolean resourceExists(String fileUrl) throws IOException {
+        final boolean[] found = {false};
+        propfind(fileUrl, "0", entry -> found[0] = true);
+        return found[0];
+    }
+
+    void downloadTo(String fileUrl, OutputStream output, TransferProgress progress) throws IOException {
+        Request request = request(fileUrl).get().build();
+        try (Response response = http.newCall(request).execute()) {
+            int code = response.code();
+            if (code != 200 && code != 206) throw new IOException(httpError(code));
+            if (response.body() == null) throw new IOException("Пустой ответ при скачивании файла");
+
+            long totalBytes = response.body().contentLength();
+            long downloadedBytes = 0L;
+            try (InputStream input = response.body().byteStream()) {
+                byte[] buffer = new byte[32 * 1024];
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    output.write(buffer, 0, count);
+                    downloadedBytes += count;
+                    if (progress != null) progress.onProgress(downloadedBytes, totalBytes);
+                }
+                output.flush();
+            }
         }
     }
 
