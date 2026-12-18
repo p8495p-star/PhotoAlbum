@@ -12,9 +12,10 @@ import java.util.List;
 
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
-    private static final int DATABASE_VERSION = 2;
+    private static final int DATABASE_VERSION = 3;
     private static final String TABLE_MEDIA = "media";
     private static final String TABLE_META = "index_meta";
+    private static final String TABLE_ROTATION = "media_rotation";
 
     MediaIndexDatabase(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
@@ -32,6 +33,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 "scan_token TEXT NOT NULL DEFAULT '')");
         db.execSQL("CREATE INDEX idx_media_modified_at ON " + TABLE_MEDIA + "(modified_at)");
         db.execSQL("CREATE TABLE " + TABLE_META + " (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)");
+        db.execSQL("CREATE TABLE " + TABLE_ROTATION + " (url TEXT PRIMARY KEY NOT NULL, rotation_degrees INTEGER NOT NULL)");
         setMeta(db, "index_complete", "0");
     }
 
@@ -45,6 +47,10 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             long existingRows = queryLong(db, "SELECT COUNT(*) FROM " + TABLE_MEDIA, null);
             // Keep an already completed v1 index. Failed v1 scans never persisted partial rows.
             setMeta(db, "index_complete", existingRows > 0L ? "1" : "0");
+        }
+        if (oldVersion < 3) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_ROTATION +
+                    " (url TEXT PRIMARY KEY NOT NULL, rotation_degrees INTEGER NOT NULL)");
         }
     }
 
@@ -86,11 +92,33 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         db.beginTransaction();
         try {
             db.delete(TABLE_MEDIA, "scan_token <> ?", new String[]{token});
+            db.delete(TABLE_ROTATION,
+                    "url NOT IN (SELECT url FROM " + TABLE_MEDIA + ")", null);
             setMeta(db, "index_complete", "1");
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
         }
+    }
+
+    synchronized int getRotation(String url) {
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT rotation_degrees FROM " + TABLE_ROTATION + " WHERE url = ?",
+                new String[]{url})) {
+            return cursor.moveToFirst() ? cursor.getInt(0) : 0;
+        }
+    }
+
+    synchronized void setRotation(String url, int degrees) {
+        SQLiteDatabase db = getWritableDatabase();
+        if (degrees == 0) {
+            db.delete(TABLE_ROTATION, "url = ?", new String[]{url});
+            return;
+        }
+        ContentValues values = new ContentValues();
+        values.put("url", url);
+        values.put("rotation_degrees", degrees);
+        db.insertWithOnConflict(TABLE_ROTATION, null, values, SQLiteDatabase.CONFLICT_REPLACE);
     }
 
     synchronized long getLatestTimestamp(String filter) {
@@ -162,7 +190,10 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
-            for (String url : urls) db.delete(TABLE_MEDIA, "url = ?", new String[]{url});
+            for (String url : urls) {
+                db.delete(TABLE_MEDIA, "url = ?", new String[]{url});
+                db.delete(TABLE_ROTATION, "url = ?", new String[]{url});
+            }
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
