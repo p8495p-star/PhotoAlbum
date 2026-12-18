@@ -2,7 +2,6 @@ package ru.mailcloud.web;
 
 import android.content.Context;
 import android.net.Uri;
-import android.util.Base64;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
@@ -35,7 +34,7 @@ final class RadioStation {
         Set<String> seen = new HashSet<>();
 
         try {
-            StringBuilder encoded = new StringBuilder(60000);
+            ByteArrayOutputStream compressed = new ByteArrayOutputStream(48000);
             String[] assets = {
                     "radio_urls_01.b64",
                     "radio_urls_02.b64",
@@ -44,18 +43,18 @@ final class RadioStation {
                     "radio_urls_05.b64",
                     "radio_urls_06.b64"
             };
+            byte[] buffer = new byte[8192];
             for (String asset : assets) {
-                try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                        context.getAssets().open(asset), StandardCharsets.US_ASCII))) {
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        encoded.append(line.trim());
+                try (InputStream input = context.getAssets().open(asset)) {
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        compressed.write(buffer, 0, count);
                     }
                 }
             }
 
-            byte[] compressed = Base64.decode(encoded.toString(), Base64.DEFAULT);
-            try (GZIPInputStream gzip = new GZIPInputStream(new ByteArrayInputStream(compressed));
+            try (GZIPInputStream gzip = new GZIPInputStream(
+                    new ByteArrayInputStream(compressed.toByteArray()));
                  BufferedReader reader = new BufferedReader(
                          new InputStreamReader(gzip, StandardCharsets.UTF_8))) {
                 String url;
