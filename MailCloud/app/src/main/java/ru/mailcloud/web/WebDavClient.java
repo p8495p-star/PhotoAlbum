@@ -4,13 +4,16 @@ import android.media.ExifInterface;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.ParseException;
@@ -23,6 +26,7 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.TimeUnit;
 
 final class WebDavClient {
     static final String DEFAULT_URL = "https://webdav.cloud.mail.ru/";
@@ -30,8 +34,14 @@ final class WebDavClient {
     private static final int MAX_FOLDERS = 10000;
     private static final int MAX_MEDIA = 20000;
     private static final int EXIF_PREFIX_BYTES = 256 * 1024;
+    private static final MediaType XML = MediaType.parse("application/xml; charset=utf-8");
     private final String baseUrl;
     private final String authorization;
+    private final OkHttpClient http = new OkHttpClient.Builder()
+            .connectTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .followRedirects(false)
+            .build();
 
     interface Progress {
         void onProgress(int folders, int files, String currentFolder);
@@ -113,22 +123,23 @@ final class WebDavClient {
     }
 
     void delete(String fileUrl) throws IOException {
-        HttpURLConnection connection = open(fileUrl, "DELETE");
-        try {
-            int code = connection.getResponseCode();
+        Request request = request(fileUrl).delete().build();
+        try (Response response = http.newCall(request).execute()) {
+            int code = response.code();
             if (code != 200 && code != 202 && code != 204) throw new IOException(httpError(code));
-        } finally {
-            connection.disconnect();
         }
     }
 
     byte[] download(String fileUrl, int maxBytes) throws IOException {
-        HttpURLConnection connection = open(fileUrl, "GET");
-        try {
-            connection.setRequestProperty("Range", "bytes=0-" + (maxBytes - 1));
-            int code = connection.getResponseCode();
+        Request request = request(fileUrl)
+                .header("Range", "bytes=0-" + (maxBytes - 1))
+                .get()
+                .build();
+        try (Response response = http.newCall(request).execute()) {
+            int code = response.code();
             if (code != 200 && code != 206) throw new IOException(httpError(code));
-            try (InputStream input = connection.getInputStream();
+            if (response.body() == null) return new byte[0];
+            try (InputStream input = response.body().byteStream();
                  ByteArrayOutputStream output = new ByteArrayOutputStream()) {
                 byte[] buffer = new byte[8192];
                 int total = 0;
@@ -143,8 +154,6 @@ final class WebDavClient {
                 }
                 return output.toByteArray();
             }
-        } finally {
-            connection.disconnect();
         }
     }
 
@@ -153,21 +162,20 @@ final class WebDavClient {
     }
 
     private ArrayList<Entry> propfind(String target) throws IOException {
-        HttpURLConnection connection = open(target, "PROPFIND");
-        connection.setRequestProperty("Depth", "1");
-        connection.setRequestProperty("Content-Type", "application/xml; charset=utf-8");
-        connection.setDoOutput(true);
         String body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
                 "<d:propfind xmlns:d=\"DAV:\"><d:prop>" +
                 "<d:displayname/><d:getcontentlength/><d:getlastmodified/>" +
                 "<d:getcontenttype/><d:resourcetype/>" +
                 "</d:prop></d:propfind>";
-        try (OutputStream output = connection.getOutputStream()) {
-            output.write(body.getBytes(StandardCharsets.UTF_8));
-        }
-        try {
-            int code = connection.getResponseCode();
+        Request request = request(target)
+                .header("Depth", "1")
+                .header("Content-Type", "application/xml; charset=utf-8")
+                .method("PROPFIND", RequestBody.create(XML, body))
+                .build();
+        try (Response response = http.newCall(request).execute()) {
+            int code = response.code();
             if (code != 207 && code != 200) throw new IOException(httpError(code));
+            if (response.body() == null) throw new IOException("Пустой ответ WebDAV");
             DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
             factory.setNamespaceAware(true);
             try {
@@ -176,7 +184,7 @@ final class WebDavClient {
                 factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
             } catch (Exception ignored) { }
             Document document;
-            try (InputStream input = connection.getInputStream()) {
+            try (InputStream input = response.body().byteStream()) {
                 document = factory.newDocumentBuilder().parse(input);
             } catch (Exception exception) {
                 throw new IOException("Не удалось разобрать ответ WebDAV", exception);
@@ -184,12 +192,12 @@ final class WebDavClient {
             NodeList responses = document.getElementsByTagNameNS("*", "response");
             ArrayList<Entry> entries = new ArrayList<>();
             for (int i = 0; i < responses.getLength(); i++) {
-                Element response = (Element) responses.item(i);
-                String href = textOf(response, "href");
+                Element item = (Element) responses.item(i);
+                String href = textOf(item, "href");
                 if (href == null || href.trim().isEmpty()) continue;
                 String absolute = resolveHref(href.trim());
                 if (absolute == null) continue;
-                Element prop = firstElement(response, "prop");
+                Element prop = firstElement(item, "prop");
                 if (prop == null) continue;
                 Entry entry = new Entry();
                 entry.url = absolute;
@@ -208,26 +216,19 @@ final class WebDavClient {
                 entries.add(entry);
             }
             return entries;
-        } finally {
-            connection.disconnect();
         }
     }
 
-    private HttpURLConnection open(String target, String method) throws IOException {
+    private Request.Builder request(String target) throws IOException {
         URL url = new URL(target);
         URL base = new URL(baseUrl);
         if (!url.getHost().equalsIgnoreCase(base.getHost()) ||
                 !url.getProtocol().equalsIgnoreCase("https")) {
             throw new IOException("Отклонён адрес вне сервера WebDAV");
         }
-        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
-        connection.setRequestMethod(method);
-        connection.setConnectTimeout(TIMEOUT_MS);
-        connection.setReadTimeout(TIMEOUT_MS);
-        connection.setInstanceFollowRedirects(false);
-        connection.setRequestProperty("Authorization", authorization);
-        connection.setRequestProperty("User-Agent", "MailCloud-TV/1.0");
-        return connection;
+        return new Request.Builder().url(target)
+                .header("Authorization", authorization)
+                .header("User-Agent", "MailCloud-TV/1.0");
     }
 
     private String resolveHref(String href) {
