@@ -62,6 +62,7 @@ public class MainActivity extends Activity {
     private final ArrayList<WebDavClient.MediaFile> media = new ArrayList<>();
     private final Set<String> selected = new HashSet<>();
     private WebDavClient client;
+    private MediaIndexDatabase indexDatabase;
     private LinearLayout root;
     private LinearLayout content;
     private String email = "";
@@ -85,6 +86,7 @@ public class MainActivity extends Activity {
                 View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
                 View.SYSTEM_UI_FLAG_FULLSCREEN |
                 View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        indexDatabase = new MediaIndexDatabase(this);
         email = getPreferences(Context.MODE_PRIVATE).getString("email", "");
         password = decrypt(getPreferences(Context.MODE_PRIVATE).getString("password", ""));
         showLogin(null);
@@ -181,19 +183,37 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             try {
                 client.testConnection();
-                runOnUiThread(() -> showProgress("Подключено. Сканирую фотографии и видео…"));
-                ArrayList<WebDavClient.MediaFile> found = client.scan((folders, files, folder) ->
+
+                // The device index avoids walking the entire cloud on every app launch.
+                ArrayList<WebDavClient.MediaFile> cached = indexDatabase.loadAll();
+                if (!cached.isEmpty()) {
+                    media.clear();
+                    media.addAll(cached);
+                    runOnUiThread(() -> {
+                        if (!isFinishing()) {
+                            selected.clear();
+                            filter = "all";
+                            showLatestDay();
+                        }
+                    });
+                    return;
+                }
+
+                runOnUiThread(() -> showProgress("Первичная индексация списка файлов…"));
+                ArrayList<WebDavClient.MediaFile> found = client.scanIndex((folders, files, folder) ->
                         runOnUiThread(() -> {
-                            if (!isFinishing() && !showingViewer) setProgressLabel("Папок: " + folders + " • медиа: " + files);
+                            if (!isFinishing() && !showingViewer) {
+                                setProgressLabel("Папок: " + folders + " • медиа: " + files);
+                            }
                         }));
+                indexDatabase.replaceAll(found);
                 media.clear();
                 media.addAll(found);
                 runOnUiThread(() -> {
                     if (!isFinishing()) {
                         selected.clear();
-                        level = 0;
                         filter = "all";
-                        showCalendar();
+                        showLatestDay();
                     }
                 });
             } catch (Exception exception) {
@@ -202,6 +222,25 @@ public class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private void showLatestDay() {
+        long latestTimestamp = 0L;
+        for (WebDavClient.MediaFile item : media) {
+            if (item.dateTaken > latestTimestamp) latestTimestamp = item.dateTaken;
+        }
+
+        if (latestTimestamp > 0L) {
+            Calendar latest = Calendar.getInstance();
+            latest.setTimeInMillis(latestTimestamp);
+            selectedYear = latest.get(Calendar.YEAR);
+            selectedMonth = latest.get(Calendar.MONTH) + 1;
+            selectedDay = latest.get(Calendar.DAY_OF_MONTH);
+            level = 3;
+        } else {
+            level = 0;
+        }
+        showCalendar();
     }
 
     private void showProgress(String message) {
@@ -549,6 +588,7 @@ public class MainActivity extends Activity {
                 }
             }
             media.removeIf(item -> deletedUrls.contains(item.url));
+            indexDatabase.removeUrls(deletedUrls);
             final int count = deletedUrls.size();
             final String lastError = error;
             runOnUiThread(() -> {
@@ -566,16 +606,21 @@ public class MainActivity extends Activity {
     }
 
     private void startRefresh() {
-        showProgress("Обновляю список облака…");
+        showProgress("Обновляю индекс облака…");
         worker.execute(() -> {
             try {
-                ArrayList<WebDavClient.MediaFile> found = client.scan((folders, files, folder) ->
-                        runOnUiThread(() -> setProgressLabel("Папок: " + folders + " • медиа: " + files)));
+                ArrayList<WebDavClient.MediaFile> found = client.scanIndex((folders, files, folder) ->
+                        runOnUiThread(() -> {
+                            if (!isFinishing()) {
+                                setProgressLabel("Папок: " + folders + " • медиа: " + files);
+                            }
+                        }));
+                indexDatabase.replaceAll(found);
                 media.clear();
                 media.addAll(found);
                 runOnUiThread(() -> {
-                    level = 0;
-                    showCalendar();
+                    selected.clear();
+                    showLatestDay();
                 });
             } catch (Exception exception) {
                 runOnUiThread(() -> showLogin("Не удалось обновить облако: " + exception.getMessage()));
@@ -779,6 +824,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         worker.shutdownNow();
         thumbnails.shutdownNow();
+        if (indexDatabase != null) indexDatabase.close();
         super.onDestroy();
     }
 }
