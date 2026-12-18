@@ -18,6 +18,7 @@ import android.security.keystore.KeyProperties;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.TextureView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -650,12 +651,7 @@ public class MainActivity extends Activity {
         page.addView(viewerMediaContainer, new LinearLayout.LayoutParams(-1, 0, 1));
 
         if (item.video) {
-            videoPlayerView = new PlayerView(this);
-            videoPlayerView.setBackgroundColor(Color.BLACK);
-            videoPlayerView.setUseController(false);
-            videoPlayerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
-            videoPlayerView.setFocusable(true);
-            videoPlayerView.setFocusableInTouchMode(true);
+            videoPlayerView = createVideoPlayerView(currentViewerRotation != 0);
             viewerContent = videoPlayerView;
             viewerMediaContainer.addView(videoPlayerView,
                     new FrameLayout.LayoutParams(-1, -1));
@@ -740,10 +736,51 @@ public class MainActivity extends Activity {
         if (viewerContent != null) viewerContent.requestFocus();
     }
 
+    private PlayerView createVideoPlayerView(boolean useTextureSurface) {
+        PlayerView playerView;
+        if (useTextureSurface) {
+            playerView = (PlayerView) getLayoutInflater().inflate(
+                    R.layout.player_view_texture, viewerMediaContainer, false);
+        } else {
+            // Keep SurfaceView for normal playback. It is preferred on Android TV
+            // for full-resolution video output and efficient composition.
+            playerView = new PlayerView(this);
+        }
+        playerView.setBackgroundColor(Color.BLACK);
+        playerView.setUseController(false);
+        playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
+        playerView.setFocusable(true);
+        playerView.setFocusableInTouchMode(true);
+        return playerView;
+    }
+
+    private void updateVideoSurfaceForRotation() {
+        if (videoPlayer == null || videoPlayerView == null || viewerMediaContainer == null) return;
+
+        boolean shouldUseTexture = currentViewerRotation != 0;
+        boolean currentlyUsesTexture =
+                videoPlayerView.getVideoSurfaceView() instanceof TextureView;
+        if (shouldUseTexture == currentlyUsesTexture) return;
+
+        // SurfaceView does not follow arbitrary View rotation transforms. Switch to
+        // TextureView only while manually rotated, then restore SurfaceView at 0°.
+        PlayerView oldPlayerView = videoPlayerView;
+        oldPlayerView.setPlayer(null);
+        viewerMediaContainer.removeView(oldPlayerView);
+
+        PlayerView replacement = createVideoPlayerView(shouldUseTexture);
+        replacement.setPlayer(videoPlayer);
+        videoPlayerView = replacement;
+        viewerContent = replacement;
+        viewerMediaContainer.addView(replacement,
+                new FrameLayout.LayoutParams(-1, -1));
+    }
+
     private void rotateViewerItem() {
         if (!showingViewer || currentViewer == null) return;
         currentViewerRotation = (currentViewerRotation + 90) % 360;
         indexDatabase.setRotation(currentViewer.url, currentViewerRotation);
+        updateVideoSurfaceForRotation();
         applyViewerRotation();
         Toast.makeText(this, "Поворот: " + currentViewerRotation + "°", Toast.LENGTH_SHORT).show();
     }
