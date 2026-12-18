@@ -97,14 +97,25 @@ final class GithubAppUpdater {
                 String tag = release.optString("tag_name", "");
                 if (!tag.startsWith(RELEASE_TAG_PREFIX)) continue;
                 String version = tag.substring(RELEASE_TAG_PREFIX.length());
-                if (version.isEmpty() || compareVersions(version, installedVersion) <= 0) continue;
+                if (version.isEmpty()) continue;
 
                 JSONArray assets = release.optJSONArray("assets");
                 if (assets == null) continue;
+                boolean releaseHasApk = false;
+                for (int a = 0; a < assets.length(); a++) {
+                    JSONObject asset = assets.optJSONObject(a);
+                    if (asset != null && APK_ASSET_NAME.equals(asset.optString("name"))) {
+                        releaseHasApk = true;
+                        break;
+                    }
+                }
+                if (!releaseHasApk) continue;
+                hasPublishedMailCloudRelease = true;
+                if (compareVersions(version, installedVersion) <= 0) continue;
+
                 for (int a = 0; a < assets.length(); a++) {
                     JSONObject asset = assets.optJSONObject(a);
                     if (asset == null || !APK_ASSET_NAME.equals(asset.optString("name"))) continue;
-                    hasPublishedMailCloudRelease = true;
                     String url = asset.optString("browser_download_url", "");
                     if (url.isEmpty() || !url.startsWith("https://github.com/")) continue;
 
