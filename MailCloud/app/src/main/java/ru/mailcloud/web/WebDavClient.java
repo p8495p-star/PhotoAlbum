@@ -148,18 +148,11 @@ final class WebDavClient {
 
         // Do not report a successful deletion merely because the server returned 2xx.
         // Mail.ru can acknowledge a WebDAV request before the index is updated.
-        for (int attempt = 0; attempt < 8; attempt++) {
-            try {
-                if (!resourceExists(fileUrl)) return;
-            } catch (IOException exception) {
-                if (exception.getMessage() != null && exception.getMessage().contains("(404)")) {
-                    return;
-                }
-                throw exception;
-            }
-            if (attempt < 7) {
+        for (int attempt = 0; attempt < 12; attempt++) {
+            if (!resourceExists(fileUrl)) return;
+            if (attempt < 11) {
                 try {
-                    Thread.sleep(400L);
+                    Thread.sleep(500L);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new IOException("Проверка удаления была прервана", interrupted);
@@ -170,6 +163,15 @@ final class WebDavClient {
     }
 
     private boolean resourceExists(String fileUrl) throws IOException {
+        Request head = request(fileUrl).head().build();
+        try (Response response = http.newCall(head).execute()) {
+            int code = response.code();
+            if (code == 404) return false;
+            if (code == 200 || code == 204) return true;
+            if (code != 405 && code != 501) throw new IOException(httpError(code));
+        }
+
+        // Some WebDAV endpoints do not implement HEAD; fall back to Depth: 0 PROPFIND.
         final boolean[] found = {false};
         propfind(fileUrl, "0", entry -> found[0] = true);
         return found[0];
