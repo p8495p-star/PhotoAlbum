@@ -1,0 +1,57 @@
+name: Publish MailCloud release
+
+on:
+  push:
+    tags:
+      - "mailcloud-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-mailcloud:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Configure persistent release signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.MAILCLOUD_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Add MAILCLOUD_KEYSTORE_BASE64 and the other MAILCLOUD signing secrets in repository settings."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/mailcloud-release.jks"
+          echo "MAILCLOUD_KEYSTORE_PATH=$RUNNER_TEMP/mailcloud-release.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed MailCloud APK
+        env:
+          MAILCLOUD_KEYSTORE_PASSWORD: ${{ secrets.MAILCLOUD_KEYSTORE_PASSWORD }}
+          MAILCLOUD_KEY_ALIAS: ${{ secrets.MAILCLOUD_KEY_ALIAS }}
+          MAILCLOUD_KEY_PASSWORD: ${{ secrets.MAILCLOUD_KEY_PASSWORD }}
+        run: |
+          gradle -p MailCloud assembleRelease
+          cp MailCloud/app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/MailCloud-TV.apk"
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: MailCloud ${{ github.ref_name }}
+          files: MailCloud-TV.apk
+          generate_release_notes: true
+          draft: false
+          prerelease: false

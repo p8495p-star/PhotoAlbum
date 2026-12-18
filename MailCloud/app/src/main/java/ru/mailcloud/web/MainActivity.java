@@ -3,6 +3,7 @@ package ru.mailcloud.web;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -10,6 +11,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.text.InputType;
@@ -28,6 +30,9 @@ import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.VideoView;
 
+import androidx.core.content.FileProvider;
+
+import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.text.DateFormatSymbols;
@@ -56,6 +61,7 @@ public class MainActivity extends Activity {
     private static final int TEXT = Color.WHITE;
     private static final int MUTED = Color.rgb(177, 190, 210);
     private static final String KEY_ALIAS = "mailcloud_tv_key";
+    private static final int UPDATE_PERMISSION_REQUEST = 9301;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService thumbnails = Executors.newFixedThreadPool(3);
@@ -63,6 +69,7 @@ public class MainActivity extends Activity {
     private final Set<String> selected = new HashSet<>();
     private WebDavClient client;
     private MediaIndexDatabase indexDatabase;
+    private File pendingUpdateFile;
     private LinearLayout root;
     private LinearLayout content;
     private String email = "";
@@ -164,6 +171,12 @@ public class MainActivity extends Activity {
                     .apply();
             connectAndScan();
         });
+
+        Button updateAppButton = button("Проверить обновления приложения");
+        LinearLayout.LayoutParams updateAppLp = matchWrap();
+        updateAppLp.topMargin = dp(10);
+        form.addView(updateAppButton, updateAppLp);
+        updateAppButton.setOnClickListener(v -> checkForAppUpdate());
 
         TextView note = text("Пароль хранится локально в зашифрованном виде на этом устройстве. Сервер не используется.", 12, MUTED, false);
         LinearLayout.LayoutParams noteLp = matchWrap();
@@ -306,13 +319,23 @@ public class MainActivity extends Activity {
             bar.addView(delete);
             delete.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
         } else {
-            TextView refresh = toolbarAction("Обновить");
-            bar.addView(refresh);
+            TextView refresh = toolbarAction("Обновить список");
+            refresh.setTextSize(12);
+            LinearLayout.LayoutParams refreshLp = new LinearLayout.LayoutParams(-2, dp(40));
+            refreshLp.leftMargin = dp(6);
+            bar.addView(refresh, refreshLp);
             refresh.setOnClickListener(v -> {
                 selected.clear();
                 startRefresh();
             });
         }
+
+        TextView updateApp = toolbarAction("Обновить приложение");
+        updateApp.setTextSize(12);
+        LinearLayout.LayoutParams updateLp = new LinearLayout.LayoutParams(-2, dp(40));
+        updateLp.leftMargin = dp(6);
+        bar.addView(updateApp, updateLp);
+        updateApp.setOnClickListener(v -> checkForAppUpdate());
         return bar;
     }
 
@@ -603,6 +626,126 @@ public class MainActivity extends Activity {
                 showCalendar();
             });
         });
+    }
+
+    private void checkForAppUpdate() {
+        Toast.makeText(this, "Проверяю обновления на GitHub…", Toast.LENGTH_SHORT).show();
+        worker.execute(() -> {
+            try {
+                GithubAppUpdater.UpdateInfo update = GithubAppUpdater.findUpdate(this);
+                runOnUiThread(() -> {
+                    if (isFinishing()) return;
+                    if (update == null) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Обновления")
+                                .setMessage("Установлена последняя версия MailCloud. Новых опубликованных версий нет.")
+                                .setPositiveButton("ОК", null)
+                                .show();
+                        return;
+                    }
+
+                    StringBuilder message = new StringBuilder();
+                    message.append("Установлена версия: ").append(GithubAppUpdater.currentVersion(this));
+                    message.append("\nДоступна версия: ").append(update.versionName);
+                    message.append("\nРазмер: ").append(readableSize(update.size));
+                    if (update.releaseNotes != null && !update.releaseNotes.isEmpty()) {
+                        message.append("\n\n").append(update.releaseNotes);
+                    }
+                    new AlertDialog.Builder(this)
+                            .setTitle("Доступно обновление")
+                            .setMessage(message.toString())
+                            .setNegativeButton("Позже", null)
+                            .setPositiveButton("Скачать и установить", (dialog, which) -> downloadAndInstallUpdate(update))
+                            .show();
+                });
+            } catch (Exception exception) {
+                runOnUiThread(() -> {
+                    if (!isFinishing()) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Не удалось проверить обновления")
+                                .setMessage(exception.getMessage() == null ? "Ошибка соединения с GitHub." : exception.getMessage())
+                                .setPositiveButton("ОК", null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void downloadAndInstallUpdate(GithubAppUpdater.UpdateInfo update) {
+        showProgress("Скачиваю обновление с GitHub…");
+        worker.execute(() -> {
+            try {
+                File apk = GithubAppUpdater.download(this, update, percent ->
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && percent >= 0) {
+                                setProgressLabel("Скачивание обновления: " + percent + "%");
+                            }
+                        }));
+                runOnUiThread(() -> {
+                    if (!isFinishing()) requestApkInstall(apk);
+                });
+            } catch (Exception exception) {
+                runOnUiThread(() -> {
+                    if (!isFinishing()) {
+                        showCalendar();
+                        Toast.makeText(this,
+                                "Не удалось скачать обновление: " + exception.getMessage(),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void requestApkInstall(File apk) {
+        pendingUpdateFile = apk;
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Разрешение на установку")
+                    .setMessage("Разреши этому приложению устанавливать обновления из неизвестных источников. После возврата откроется установка.")
+                    .setNegativeButton("Отмена", (dialog, which) -> pendingUpdateFile = null)
+                    .setPositiveButton("Открыть настройки", (dialog, which) -> {
+                        Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivityForResult(settings, UPDATE_PERMISSION_REQUEST);
+                    })
+                    .show();
+            return;
+        }
+        launchApkInstaller(apk);
+    }
+
+    private void launchApkInstaller(File apk) {
+        try {
+            Uri apkUri = FileProvider.getUriForFile(
+                    this, getPackageName() + ".fileprovider", apk);
+            Intent install = new Intent(Intent.ACTION_VIEW);
+            install.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(install);
+        } catch (Exception exception) {
+            Toast.makeText(this,
+                    "Не удалось открыть установщик: " + exception.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == UPDATE_PERMISSION_REQUEST) {
+            if (pendingUpdateFile != null && getPackageManager().canRequestPackageInstalls()) {
+                File apk = pendingUpdateFile;
+                pendingUpdateFile = null;
+                launchApkInstaller(apk);
+            } else {
+                pendingUpdateFile = null;
+                Toast.makeText(this,
+                        "Разрешение не предоставлено. Установка обновления отменена.",
+                        Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     private void startRefresh() {
