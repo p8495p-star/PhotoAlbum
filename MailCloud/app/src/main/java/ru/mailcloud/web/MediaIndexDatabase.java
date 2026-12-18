@@ -120,6 +120,17 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 new String[]{String.valueOf(year), String.format(java.util.Locale.US, "%02d", month)}, "ASC");
     }
 
+    synchronized long getAdjacentDayTimestamp(long currentDayStart, long currentDayEnd,
+                                                     String filter, boolean older) {
+        String aggregate = older ? "MAX" : "MIN";
+        String comparison = older ? "<" : ">=";
+        long boundary = older ? currentDayStart : currentDayEnd;
+        return queryLong(getReadableDatabase(),
+                "SELECT COALESCE(" + aggregate + "(modified_at), 0) FROM " + TABLE_MEDIA +
+                        " WHERE " + filterWhere(filter) + " AND modified_at " + comparison + " ?",
+                new String[]{String.valueOf(boundary)});
+    }
+
     synchronized long countFiles(long from, long to, String filter) {
         String where = filterWhere(filter) + " AND modified_at >= ? AND modified_at < ?";
         return queryLong(getReadableDatabase(),

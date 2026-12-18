@@ -486,7 +486,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void loadMediaPage() {
+    private long[] selectedDayBounds() {
         Calendar start = Calendar.getInstance();
         start.set(Calendar.DAY_OF_MONTH, 1);
         start.set(Calendar.YEAR, selectedYear);
@@ -499,7 +499,13 @@ public class MainActivity extends Activity {
         long from = start.getTimeInMillis();
         Calendar end = (Calendar) start.clone();
         end.add(Calendar.DAY_OF_MONTH, 1);
-        long to = end.getTimeInMillis();
+        return new long[]{from, end.getTimeInMillis()};
+    }
+
+    private void loadMediaPage() {
+        long[] bounds = selectedDayBounds();
+        long from = bounds[0];
+        long to = bounds[1];
 
         long total = indexDatabase.countFiles(from, to, filter);
         if (total <= 0L) {
@@ -778,6 +784,7 @@ public class MainActivity extends Activity {
 
     private void navigateViewer(int direction) {
         if (!showingViewer || currentViewer == null || currentViewerIndex < 0) return;
+
         int target = currentViewerIndex + direction;
         if (target >= 0 && target < media.size()) {
             openViewer(media.get(target));
@@ -800,9 +807,41 @@ public class MainActivity extends Activity {
             }
         }
 
+        if (navigateAdjacentDay(direction)) return;
+
         Toast.makeText(this,
-                direction < 0 ? "Это первое фото или видео за этот день." : "Это последнее фото или видео за этот день.",
+                direction < 0
+                        ? "Нет более новых дней с медиа."
+                        : "Нет более ранних дней с медиа.",
                 Toast.LENGTH_SHORT).show();
+    }
+
+    private boolean navigateAdjacentDay(int direction) {
+        if (level != 3 || selectedYear <= 0 || selectedMonth <= 0 || selectedDay <= 0) {
+            return false;
+        }
+
+        long[] bounds = selectedDayBounds();
+        // The day list is ordered newest-first. Right means older media,
+        // so it moves to the nearest earlier calendar date with media.
+        boolean older = direction > 0;
+        long adjacentTimestamp = indexDatabase.getAdjacentDayTimestamp(
+                bounds[0], bounds[1], filter, older);
+        if (adjacentTimestamp <= 0L) return false;
+
+        Calendar adjacent = Calendar.getInstance();
+        adjacent.setTimeInMillis(adjacentTimestamp);
+        selectedYear = adjacent.get(Calendar.YEAR);
+        selectedMonth = adjacent.get(Calendar.MONTH) + 1;
+        selectedDay = adjacent.get(Calendar.DAY_OF_MONTH);
+        level = 3;
+        mediaPage = 0;
+        loadMediaPage();
+
+        if (media.isEmpty()) return false;
+        // loadFiles() sorts DESC, so index 0 is the first item in the next day segment.
+        openViewer(media.get(0));
+        return true;
     }
 
     private void confirmDeleteViewerItem() {
@@ -970,6 +1009,17 @@ public class MainActivity extends Activity {
                             Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
                         }
                         openViewer(media.get(nextIndex));
+                        return;
+                    }
+
+                    if (navigateAdjacentDay(1) || navigateAdjacentDay(-1)) {
+                        if (lastError != null) {
+                            Toast.makeText(this,
+                                    "Удалено: " + count + ". Ошибка: " + lastError,
+                                    Toast.LENGTH_LONG).show();
+                        } else {
+                            Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
+                        }
                         return;
                     }
                 }
