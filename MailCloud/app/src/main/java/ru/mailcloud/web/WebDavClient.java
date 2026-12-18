@@ -345,18 +345,6 @@ final class WebDavClient {
         return 0;
     }
 
-    private static String textOf(Element parent, String localName) {
-        Element element = firstElement(parent, localName);
-        if (element == null) return null;
-        String value = element.getTextContent();
-        return value == null ? null : value.trim();
-    }
-
-    private static Element firstElement(Element parent, String localName) {
-        NodeList list = parent.getElementsByTagNameNS("*", localName);
-        return list.getLength() == 0 ? null : (Element) list.item(0);
-    }
-
     private static boolean isImage(String name) {
         return endsWithAny(name, ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif", ".tif", ".tiff");
     }
