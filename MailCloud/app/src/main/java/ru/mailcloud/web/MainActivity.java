@@ -459,6 +459,7 @@ public class MainActivity extends Activity {
 
     private void loadMediaPage() {
         Calendar start = Calendar.getInstance();
+        start.set(Calendar.DAY_OF_MONTH, 1);
         start.set(Calendar.YEAR, selectedYear);
         start.set(Calendar.MONTH, selectedMonth - 1);
         start.set(Calendar.DAY_OF_MONTH, selectedDay);

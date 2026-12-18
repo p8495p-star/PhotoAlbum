@@ -28,13 +28,14 @@ import org.xml.sax.helpers.DefaultHandler;
 final class WebDavClient {
     static final String DEFAULT_URL = "https://webdav.cloud.mail.ru/";
     private static final int TIMEOUT_MS = 25000;
+    private static final int READ_TIMEOUT_MS = 120000;
     private static final int DATABASE_BATCH_SIZE = 300;
     private static final MediaType XML = MediaType.parse("application/xml; charset=utf-8");
     private final String baseUrl;
     private final String authorization;
     private final OkHttpClient http = new OkHttpClient.Builder()
             .connectTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            .readTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .followRedirects(false)
             .build();
 
@@ -85,7 +86,7 @@ final class WebDavClient {
     }
 
     void testConnection() throws IOException {
-        propfind(baseUrl, entry -> { });
+        propfind(baseUrl, "0", entry -> { });
     }
 
     void scanIndex(MediaSink sink, Progress progress) throws IOException {
@@ -103,7 +104,7 @@ final class WebDavClient {
             final int currentFolderCount = folderCount;
             if (progress != null) progress.onProgress(currentFolderCount, mediaCount[0], folder);
 
-            propfind(folder, entry -> {
+            propfind(folder, "1", entry -> {
                 if (entry.directory) {
                     if (!entry.url.equals(folder) && isInsideRoot(entry.url)) folders.addLast(entry.url);
                     return;
@@ -169,14 +170,14 @@ final class WebDavClient {
         return authorization;
     }
 
-    private void propfind(String target, EntryConsumer consumer) throws IOException {
+    private void propfind(String target, String depth, EntryConsumer consumer) throws IOException {
         String body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
                 "<d:propfind xmlns:d=\"DAV:\"><d:prop>" +
                 "<d:displayname/><d:getcontentlength/><d:getlastmodified/>" +
                 "<d:getcontenttype/><d:resourcetype/>" +
                 "</d:prop></d:propfind>";
         Request request = request(target)
-                .header("Depth", "1")
+                .header("Depth", depth)
                 .header("Content-Type", "application/xml; charset=utf-8")
                 .method("PROPFIND", RequestBody.create(XML, body))
                 .build();
