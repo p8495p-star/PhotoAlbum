@@ -1,353 +1,784 @@
 package ru.mailcloud.web;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.text.InputType;
 import android.view.Gravity;
-import android.view.KeyEvent;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.MediaController;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
-import android.webkit.CookieManager;
-import android.webkit.WebChromeClient;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
+import android.widget.Toast;
+import android.widget.VideoView;
 
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.text.DateFormatSymbols;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 public class MainActivity extends Activity {
+    private static final int BG = Color.rgb(13, 17, 26);
+    private static final int PANEL = Color.rgb(27, 35, 49);
+    private static final int ACCENT = Color.rgb(72, 143, 255);
+    private static final int TEXT = Color.WHITE;
+    private static final int MUTED = Color.rgb(177, 190, 210);
+    private static final String KEY_ALIAS = "mailcloud_tv_key";
 
-    private static final int SCROLL_STEP = 200;
-    private static final int SCROLL_REPEAT_DELAY = 60;
-    private static final long SWIPE_MIN_INTERVAL = 220;
-
-    private static final int[] MEDIA_KEYS = {
-            KeyEvent.KEYCODE_MEDIA_PLAY,
-            KeyEvent.KEYCODE_MEDIA_PAUSE,
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-            KeyEvent.KEYCODE_MEDIA_STOP,
-            KeyEvent.KEYCODE_MEDIA_NEXT,
-            KeyEvent.KEYCODE_MEDIA_PREVIOUS,
-            KeyEvent.KEYCODE_MEDIA_REWIND,
-            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
-    };
-
-    private WebView web;
-    private final Handler handler = new Handler(Looper.getMainLooper());
-
-    private Runnable scrollRunnable;
-    private long lastSwipeTime;
-
-    private TextView btnLeft;
-    private TextView btnRight;
-    private boolean buttonsVisible = true;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService thumbnails = Executors.newFixedThreadPool(3);
+    private final ArrayList<WebDavClient.MediaFile> media = new ArrayList<>();
+    private final Set<String> selected = new HashSet<>();
+    private WebDavClient client;
+    private LinearLayout root;
+    private LinearLayout content;
+    private String email = "";
+    private String password = "";
+    private String filter = "all";
+    private int level = 0;
+    private int selectedYear;
+    private int selectedMonth;
+    private int selectedDay;
+    private boolean showingViewer;
+    private WebDavClient.MediaFile currentViewer;
+    private TextView pageTitle;
 
     @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        setImmersiveMode();
-
-        web = new WebView(this);
-        WebSettings s = web.getSettings();
-        s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
-        s.setMediaPlaybackRequiresUserGesture(false);
-        s.setAllowFileAccess(false);
-        s.setLoadWithOverviewMode(true);
-        s.setUseWideViewPort(true);
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        s.setBuiltInZoomControls(false);
-        s.setDisplayZoomControls(false);
-        s.setTextZoom(100);
-
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
-
-        web.setBackgroundColor(0xFF000000);
-        web.setFocusable(true);
-        web.setFocusableInTouchMode(true);
-        web.setHorizontalScrollBarEnabled(false);
-        web.setVerticalScrollBarEnabled(false);
-
-        web.setWebViewClient(new WebViewClient() {
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                injectTvScript();
-                web.requestFocus();
-            }
-
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                view.loadUrl(url);
-                return true;
-            }
-        });
-        web.setWebChromeClient(new WebChromeClient());
-
-        web.setOnKeyListener((v, keyCode, event) -> {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                return handleWebKeyDown(keyCode);
-            } else if (event.getAction() == KeyEvent.ACTION_UP) {
-                return handleWebKeyUp(keyCode);
-            }
-            return false;
-        });
-
-        web.loadUrl(getString(R.string.app_url));
-
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.BLACK);
-        root.addView(web, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-
-        btnLeft = makeNavButton("\u276E", Gravity.LEFT | Gravity.CENTER_VERTICAL, v -> swipe(-1));
-        btnRight = makeNavButton("\u276F", Gravity.RIGHT | Gravity.CENTER_VERTICAL, v -> swipe(1));
-
-        root.addView(btnLeft);
-        root.addView(btnRight);
-
-        setContentView(root);
-    }
-
-    private TextView makeNavButton(String glyph, int gravity, View.OnClickListener listener) {
-        TextView tv = new TextView(this);
-        tv.setText(glyph);
-        tv.setTextColor(Color.WHITE);
-        tv.setTextSize(18);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setGravity(Gravity.CENTER);
-        tv.setFocusable(true);
-        tv.setClickable(true);
-        tv.setAlpha(0.70f);
-        tv.setPadding(dp(10), dp(10), dp(10), dp(10));
-
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(0x99000000);
-        bg.setStroke(dp(1), 0x99FFD740);
-        tv.setBackground(bg);
-
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(46), dp(46));
-        lp.gravity = gravity;
-        if ((gravity & Gravity.LEFT) != 0) lp.leftMargin = dp(18);
-        if ((gravity & Gravity.RIGHT) != 0) lp.rightMargin = dp(18);
-        tv.setLayoutParams(lp);
-        tv.setOnClickListener(listener);
-        return tv;
-    }
-
-    private int dp(int v) {
-        return Math.round(v * getResources().getDisplayMetrics().density);
-    }
-
-    private void setImmersiveMode() {
         getWindow().getDecorView().setSystemUiVisibility(
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                        | View.SYSTEM_UI_FLAG_FULLSCREEN
-                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+                View.SYSTEM_UI_FLAG_FULLSCREEN |
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        email = getPreferences(Context.MODE_PRIVATE).getString("email", "");
+        password = decrypt(getPreferences(Context.MODE_PRIVATE).getString("password", ""));
+        showLogin(null);
+        if (!email.isEmpty() && !password.isEmpty()) connectAndScan();
     }
 
-    private void injectTvScript() {
-        String js = loadAsset("tv_inject.js");
-        if (!js.isEmpty()) {
-            web.evaluateJavascript(js, null);
+    private void showLogin(String error) {
+        showingViewer = false;
+        root = newRoot();
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(28), dp(28), dp(28), dp(28));
+        form.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        TextView title = text("Облако Mail.ru", 28, TEXT, true);
+        title.setGravity(Gravity.CENTER);
+        form.addView(title, matchWrap());
+        TextView sub = text("Фото и видео • календарь • управление с пульта", 15, MUTED, false);
+        sub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = matchWrap();
+        subLp.topMargin = dp(8);
+        form.addView(sub, subLp);
+
+        EditText emailInput = new EditText(this);
+        emailInput.setSingleLine(true);
+        emailInput.setText(email);
+        emailInput.setHint("Почта Mail.ru");
+        emailInput.setTextColor(TEXT);
+        emailInput.setHintTextColor(MUTED);
+        emailInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        styleInput(emailInput);
+        LinearLayout.LayoutParams fieldLp = matchWrap();
+        fieldLp.topMargin = dp(28);
+        form.addView(emailInput, fieldLp);
+
+        EditText passwordInput = new EditText(this);
+        passwordInput.setSingleLine(true);
+        passwordInput.setHint("Пароль внешнего приложения");
+        passwordInput.setTextColor(TEXT);
+        passwordInput.setHintTextColor(MUTED);
+        passwordInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        styleInput(passwordInput);
+        LinearLayout.LayoutParams passLp = matchWrap();
+        passLp.topMargin = dp(12);
+        form.addView(passwordInput, passLp);
+
+        TextView hint = text("Сервер: " + WebDavClient.DEFAULT_URL, 13, MUTED, false);
+        LinearLayout.LayoutParams hintLp = matchWrap();
+        hintLp.topMargin = dp(12);
+        form.addView(hint, hintLp);
+
+        if (error != null) {
+            TextView errorText = text(error, 14, Color.rgb(255, 120, 120), false);
+            LinearLayout.LayoutParams errLp = matchWrap();
+            errLp.topMargin = dp(12);
+            form.addView(errorText, errLp);
+        }
+
+        Button connectButton = button("Подключить облако");
+        LinearLayout.LayoutParams buttonLp = matchWrap();
+        buttonLp.topMargin = dp(20);
+        form.addView(connectButton, buttonLp);
+        connectButton.setOnClickListener(v -> {
+            String enteredEmail = emailInput.getText().toString().trim();
+            String enteredPassword = passwordInput.getText().toString();
+            if (enteredEmail.isEmpty() || enteredPassword.isEmpty()) {
+                Toast.makeText(this, "Введи адрес почты и пароль внешнего приложения.", Toast.LENGTH_LONG).show();
+                return;
+            }
+            email = enteredEmail;
+            password = enteredPassword;
+            getPreferences(Context.MODE_PRIVATE).edit()
+                    .putString("email", email)
+                    .putString("password", encrypt(password))
+                    .apply();
+            connectAndScan();
+        });
+
+        TextView note = text("Пароль хранится локально в зашифрованном виде на этом устройстве. Сервер не используется.", 12, MUTED, false);
+        LinearLayout.LayoutParams noteLp = matchWrap();
+        noteLp.topMargin = dp(22);
+        form.addView(note, noteLp);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(form);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, -1));
+        emailInput.requestFocus();
+    }
+
+    private void connectAndScan() {
+        client = new WebDavClient(email, password);
+        showProgress("Подключение к Mail.ru…");
+        worker.execute(() -> {
+            try {
+                client.testConnection();
+                runOnUiThread(() -> showProgress("Подключено. Сканирую фотографии и видео…"));
+                ArrayList<WebDavClient.MediaFile> found = client.scan((folders, files, folder) ->
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && !showingViewer) setProgressLabel("Папок: " + folders + " • медиа: " + files);
+                        }));
+                media.clear();
+                media.addAll(found);
+                runOnUiThread(() -> {
+                    if (!isFinishing()) {
+                        selected.clear();
+                        level = 0;
+                        filter = "all";
+                        showCalendar();
+                    }
+                });
+            } catch (Exception exception) {
+                runOnUiThread(() -> {
+                    if (!isFinishing()) showLogin(exception.getMessage());
+                });
+            }
+        });
+    }
+
+    private void showProgress(String message) {
+        root = newRoot();
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER);
+        panel.setPadding(dp(24), dp(24), dp(24), dp(24));
+        panel.addView(new ProgressBar(this), new LinearLayout.LayoutParams(dp(54), dp(54)));
+        TextView label = text(message, 18, TEXT, true);
+        label.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.topMargin = dp(20);
+        panel.addView(label, lp);
+        pageTitle = label;
+        root.addView(panel, new LinearLayout.LayoutParams(-1, -1));
+    }
+
+    private void setProgressLabel(String message) {
+        if (pageTitle != null) pageTitle.setText(message);
+    }
+
+    private void showCalendar() {
+        showingViewer = false;
+        root = newRoot();
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.addView(makeToolbar());
+        page.addView(makeFilters());
+        content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(12), dp(18), dp(28));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        scroll.addView(content);
+        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        root.addView(page, new LinearLayout.LayoutParams(-1, -1));
+        renderCalendarLevel();
+    }
+
+    private LinearLayout makeToolbar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(16), dp(8), dp(16), dp(8));
+        bar.setBackgroundColor(PANEL);
+        if (level > 0) {
+            TextView back = text("‹", 34, TEXT, true);
+            back.setGravity(Gravity.CENTER);
+            back.setFocusable(true);
+            bar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            back.setOnClickListener(v -> {
+                selected.clear();
+                level--;
+                showCalendar();
+            });
+        }
+        TextView title = text(levelTitle(), 21, TEXT, true);
+        title.setSingleLine(true);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        bar.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
+        if (!selected.isEmpty()) {
+            TextView delete = toolbarAction("Удалить (" + selected.size() + ")");
+            bar.addView(delete);
+            delete.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
+        } else {
+            TextView refresh = toolbarAction("Обновить");
+            bar.addView(refresh);
+            refresh.setOnClickListener(v -> {
+                selected.clear();
+                startRefresh();
+            });
+        }
+        return bar;
+    }
+
+    private LinearLayout makeFilters() {
+        LinearLayout row = new LinearLayout(this);
+        row.setPadding(dp(14), dp(10), dp(14), dp(6));
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(filterButton("Все", "all"));
+        row.addView(filterButton("Фото", "photos"));
+        row.addView(filterButton("Видео", "videos"));
+        return row;
+    }
+
+    private TextView filterButton(String label, String value) {
+        TextView view = text(label, 15, filter.equals(value) ? TEXT : MUTED, true);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(dp(18), dp(10), dp(18), dp(10));
+        view.setBackground(round(filter.equals(value) ? ACCENT : PANEL, 18));
+        view.setFocusable(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.rightMargin = dp(9);
+        view.setLayoutParams(lp);
+        view.setOnClickListener(v -> {
+            filter = value;
+            selected.clear();
+            showCalendar();
+        });
+        return view;
+    }
+
+    private void renderCalendarLevel() {
+        content.removeAllViews();
+        List<WebDavClient.MediaFile> visible = filteredMedia();
+        if (visible.isEmpty()) {
+            content.addView(text("Файлы не найдены. Проверь содержимое облака или обнови список.", 18, MUTED, false));
+            return;
+        }
+        if (level == 0) renderYears(visible);
+        else if (level == 1) renderMonths(visible);
+        else if (level == 2) renderDays(visible);
+        else renderMedia(visible);
+    }
+
+    private void renderYears(List<WebDavClient.MediaFile> items) {
+        LinkedHashMap<Integer, Integer> counts = new LinkedHashMap<>();
+        Calendar calendar = Calendar.getInstance();
+        for (WebDavClient.MediaFile item : items) {
+            calendar.setTimeInMillis(item.dateTaken);
+            int year = calendar.get(Calendar.YEAR);
+            counts.put(year, counts.containsKey(year) ? counts.get(year) + 1 : 1);
+        }
+        ArrayList<View> cards = new ArrayList<>();
+        for (Map.Entry<Integer, Integer> entry : counts.entrySet()) {
+            final int year = entry.getKey();
+            TextView card = calendarCard(String.valueOf(year), entry.getValue() + " файлов");
+            card.setOnClickListener(v -> {
+                selectedYear = year;
+                level = 1;
+                showCalendar();
+            });
+            cards.add(card);
+        }
+        addGrid(cards, 3);
+    }
+
+    private void renderMonths(List<WebDavClient.MediaFile> items) {
+        int[] counts = new int[13];
+        Calendar calendar = Calendar.getInstance();
+        for (WebDavClient.MediaFile item : items) {
+            calendar.setTimeInMillis(item.dateTaken);
+            if (calendar.get(Calendar.YEAR) == selectedYear) counts[calendar.get(Calendar.MONTH) + 1]++;
+        }
+        String[] names = {"", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+                "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"};
+        ArrayList<View> cards = new ArrayList<>();
+        for (int month = 1; month <= 12; month++) {
+            if (counts[month] == 0) continue;
+            final int chosen = month;
+            TextView card = calendarCard(names[month], counts[month] + " файлов");
+            card.setOnClickListener(v -> {
+                selectedMonth = chosen;
+                level = 2;
+                showCalendar();
+            });
+            cards.add(card);
+        }
+        addGrid(cards, 4);
+    }
+
+    private void renderDays(List<WebDavClient.MediaFile> items) {
+        int[] counts = new int[32];
+        Calendar calendar = Calendar.getInstance();
+        for (WebDavClient.MediaFile item : items) {
+            calendar.setTimeInMillis(item.dateTaken);
+            if (calendar.get(Calendar.YEAR) == selectedYear &&
+                    calendar.get(Calendar.MONTH) + 1 == selectedMonth) {
+                counts[calendar.get(Calendar.DAY_OF_MONTH)]++;
+            }
+        }
+        String monthName = new DateFormatSymbols(new Locale("ru")).getMonths()[selectedMonth - 1];
+        ArrayList<View> cards = new ArrayList<>();
+        for (int day = 1; day <= 31; day++) {
+            if (counts[day] == 0) continue;
+            final int chosen = day;
+            TextView card = calendarCard(day + " " + monthName, counts[day] + " файлов");
+            card.setOnClickListener(v -> {
+                selectedDay = chosen;
+                level = 3;
+                showCalendar();
+            });
+            cards.add(card);
+        }
+        addGrid(cards, 4);
+    }
+
+    private void renderMedia(List<WebDavClient.MediaFile> items) {
+        ArrayList<View> cards = new ArrayList<>();
+        Calendar calendar = Calendar.getInstance();
+        for (WebDavClient.MediaFile item : items) {
+            calendar.setTimeInMillis(item.dateTaken);
+            if (calendar.get(Calendar.YEAR) != selectedYear ||
+                    calendar.get(Calendar.MONTH) + 1 != selectedMonth ||
+                    calendar.get(Calendar.DAY_OF_MONTH) != selectedDay) continue;
+            cards.add(mediaCard(item));
+        }
+        if (cards.isEmpty()) content.addView(text("В этот день файлов нет.", 17, MUTED, false));
+        else addGrid(cards, 4);
+    }
+
+    private View mediaCard(WebDavClient.MediaFile item) {
+        FrameLayout card = new FrameLayout(this);
+        card.setBackground(round(selected.contains(item.url) ? ACCENT : PANEL, 12));
+        card.setFocusable(true);
+        card.setClickable(true);
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.VERTICAL);
+        inner.setPadding(dp(5), dp(5), dp(5), dp(5));
+        ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        image.setBackgroundColor(Color.rgb(38, 48, 65));
+        String key = item.url;
+        image.setTag(key);
+        inner.addView(image, new LinearLayout.LayoutParams(-1, dp(112)));
+        TextView name = text(item.video ? "▶ " + item.name : item.name, 12, TEXT, false);
+        name.setMaxLines(2);
+        name.setPadding(dp(4), dp(6), dp(4), dp(2));
+        inner.addView(name);
+        TextView date = text(item.size > 0 ? readableSize(item.size) : "", 11, MUTED, false);
+        date.setPadding(dp(4), 0, dp(4), dp(2));
+        inner.addView(date);
+        card.addView(inner, new FrameLayout.LayoutParams(-1, -2));
+        if (item.video) {
+            TextView play = text("▶", 25, TEXT, true);
+            play.setGravity(Gravity.CENTER);
+            play.setBackground(round(0x99000000, 50));
+            card.addView(play, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER));
+        }
+        if (selected.contains(item.url)) {
+            TextView check = text("✓", 19, TEXT, true);
+            check.setGravity(Gravity.CENTER);
+            check.setBackground(round(ACCENT, 40));
+            card.addView(check, new FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP | Gravity.RIGHT));
+        }
+        card.setOnClickListener(v -> {
+            if (!selected.isEmpty()) {
+                toggleSelected(item);
+                showCalendar();
+            } else {
+                openViewer(item);
+            }
+        });
+        card.setOnLongClickListener(v -> {
+            toggleSelected(item);
+            showCalendar();
+            return true;
+        });
+        thumbnails.execute(() -> {
+            try {
+                byte[] bytes = client.download(key, 12 * 1024 * 1024);
+                Bitmap bitmap = decodeThumbnail(bytes);
+                if (bitmap != null) runOnUiThread(() -> {
+                    if (key.equals(image.getTag())) image.setImageBitmap(bitmap);
+                });
+            } catch (Exception ignored) { }
+        });
+        return card;
+    }
+
+    private void openViewer(WebDavClient.MediaFile item) {
+        showingViewer = true;
+        currentViewer = item;
+        root = newRoot();
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(14), dp(8), dp(14), dp(8));
+        bar.setBackgroundColor(PANEL);
+        TextView back = toolbarAction("‹ Назад");
+        bar.addView(back);
+        back.setOnClickListener(v -> showCalendar());
+        TextView title = text(item.name, 15, TEXT, true);
+        title.setSingleLine(true);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        bar.addView(title, new LinearLayout.LayoutParams(0, dp(46), 1));
+        TextView delete = toolbarAction("Удалить");
+        bar.addView(delete);
+        delete.setOnClickListener(v -> confirmDelete(Collections.singletonList(item.url)));
+        page.addView(bar);
+
+        if (item.video) {
+            VideoView video = new VideoView(this);
+            video.setBackgroundColor(Color.BLACK);
+            page.addView(video, new LinearLayout.LayoutParams(-1, 0, 1));
+            MediaController controls = new MediaController(this);
+            controls.setAnchorView(video);
+            video.setMediaController(controls);
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Authorization", client.authorizationHeader());
+            video.setVideoURI(Uri.parse(item.url), headers);
+            video.setOnPreparedListener(mp -> video.start());
+            video.setOnErrorListener((mp, what, extra) -> {
+                Toast.makeText(this, "Не удалось воспроизвести видео (" + what + "/" + extra + ")", Toast.LENGTH_LONG).show();
+                return true;
+            });
+        } else {
+            ImageView image = new ImageView(this);
+            image.setBackgroundColor(Color.BLACK);
+            image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            page.addView(image, new LinearLayout.LayoutParams(-1, 0, 1));
+            thumbnails.execute(() -> {
+                try {
+                    byte[] bytes = client.download(item.url, 32 * 1024 * 1024);
+                    Bitmap bitmap = decodeThumbnail(bytes);
+                    if (bitmap != null) runOnUiThread(() -> {
+                        if (showingViewer && currentViewer == item) image.setImageBitmap(bitmap);
+                    });
+                } catch (Exception exception) {
+                    runOnUiThread(() -> Toast.makeText(this, "Ошибка загрузки фото: " + exception.getMessage(), Toast.LENGTH_LONG).show());
+                }
+            });
+        }
+        root.addView(page, new LinearLayout.LayoutParams(-1, -1));
+    }
+
+    private void toggleSelected(WebDavClient.MediaFile item) {
+        if (selected.contains(item.url)) selected.remove(item.url);
+        else selected.add(item.url);
+    }
+
+    private void confirmDelete(List<String> urls) {
+        if (urls.isEmpty()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Удалить файлы?")
+                .setMessage("Будет удалено: " + urls.size() + ". Файлы будут удалены из облака Mail.ru.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Удалить", (dialog, which) -> deleteFiles(urls))
+                .show();
+    }
+
+    private void deleteFiles(List<String> urls) {
+        showProgress("Удаляю файлы из облака…");
+        ArrayList<String> copy = new ArrayList<>(urls);
+        worker.execute(() -> {
+            ArrayList<String> deletedUrls = new ArrayList<>();
+            String error = null;
+            for (String url : copy) {
+                try {
+                    client.delete(url);
+                    deletedUrls.add(url);
+                } catch (Exception exception) {
+                    error = exception.getMessage();
+                }
+            }
+            media.removeIf(item -> deletedUrls.contains(item.url));
+            final int count = deletedUrls.size();
+            final String lastError = error;
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                selected.clear();
+                showingViewer = false;
+                if (lastError != null) {
+                    Toast.makeText(this, "Удалено: " + count + ". Ошибка: " + lastError, Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
+                }
+                showCalendar();
+            });
+        });
+    }
+
+    private void startRefresh() {
+        showProgress("Обновляю список облака…");
+        worker.execute(() -> {
+            try {
+                ArrayList<WebDavClient.MediaFile> found = client.scan((folders, files, folder) ->
+                        runOnUiThread(() -> setProgressLabel("Папок: " + folders + " • медиа: " + files)));
+                media.clear();
+                media.addAll(found);
+                runOnUiThread(() -> {
+                    level = 0;
+                    showCalendar();
+                });
+            } catch (Exception exception) {
+                runOnUiThread(() -> showLogin("Не удалось обновить облако: " + exception.getMessage()));
+            }
+        });
+    }
+
+    private List<WebDavClient.MediaFile> filteredMedia() {
+        ArrayList<WebDavClient.MediaFile> list = new ArrayList<>();
+        for (WebDavClient.MediaFile item : media) {
+            if ("photos".equals(filter) && item.video) continue;
+            if ("videos".equals(filter) && !item.video) continue;
+            list.add(item);
+        }
+        Collections.sort(list, (a, b) -> Long.compare(b.dateTaken, a.dateTaken));
+        return list;
+    }
+
+    private String levelTitle() {
+        if (level == 0) return "Облако Mail.ru";
+        if (level == 1) return String.valueOf(selectedYear);
+        if (level == 2) return selectedYear + " • " + monthName(selectedMonth);
+        return selectedDay + " " + monthName(selectedMonth) + " " + selectedYear;
+    }
+
+    private static String monthName(int month) {
+        String[] names = {"", "января", "февраля", "марта", "апреля", "мая", "июня",
+                "июля", "августа", "сентября", "октября", "ноября", "декабря"};
+        return month >= 1 && month <= 12 ? names[month] : "";
+    }
+
+    private TextView calendarCard(String heading, String subtitle) {
+        TextView card = text(heading + "\n" + subtitle, 19, TEXT, true);
+        card.setGravity(Gravity.CENTER);
+        card.setPadding(dp(10), dp(20), dp(10), dp(20));
+        card.setBackground(round(PANEL, 14));
+        card.setFocusable(true);
+        card.setClickable(true);
+        return card;
+    }
+
+    private void addGrid(List<View> cards, int columns) {
+        for (int start = 0; start < cards.size(); start += columns) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.TOP);
+            LinearLayout.LayoutParams rowLp = matchWrap();
+            rowLp.bottomMargin = dp(10);
+            content.addView(row, rowLp);
+            for (int col = 0; col < columns; col++) {
+                int index = start + col;
+                if (index >= cards.size()) break;
+                LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(0, -2, 1);
+                cellLp.leftMargin = dp(5);
+                cellLp.rightMargin = dp(5);
+                row.addView(cards.get(index), cellLp);
+            }
         }
     }
 
-    private void reInjectAfterDelay() {
-        handler.removeCallbacksAndMessages("reinject");
-        handler.postDelayed(() -> {
-            if (web != null) injectTvScript();
-        }, 1200);
+    private LinearLayout newRoot() {
+        LinearLayout view = new LinearLayout(this);
+        view.setOrientation(LinearLayout.VERTICAL);
+        view.setBackgroundColor(BG);
+        setContentView(view);
+        return view;
     }
 
-    private String loadAsset(String name) {
+    private TextView toolbarAction(String value) {
+        TextView view = text(value, 14, TEXT, true);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(dp(12), dp(8), dp(12), dp(8));
+        view.setBackground(round(0xFF35465F, 10));
+        view.setFocusable(true);
+        return view;
+    }
+
+    private Button button(String value) {
+        Button button = new Button(this);
+        button.setText(value);
+        button.setTextColor(TEXT);
+        button.setTextSize(16);
+        button.setAllCaps(false);
+        button.setBackground(round(ACCENT, 12));
+        button.setFocusable(true);
+        return button;
+    }
+
+    private TextView text(String value, int size, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        if (bold) view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        view.setGravity(Gravity.CENTER_VERTICAL);
+        return view;
+    }
+
+    private void styleInput(EditText input) {
+        input.setPadding(dp(14), dp(12), dp(14), dp(12));
+        input.setBackground(round(PANEL, 10));
+        input.setTextSize(16);
+        input.setSelectAllOnFocus(false);
+    }
+
+    private GradientDrawable round(int color, int radius) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(color);
+        drawable.setCornerRadius(dp(radius));
+        return drawable;
+    }
+
+    private LinearLayout.LayoutParams matchWrap() {
+        return new LinearLayout.LayoutParams(-1, -2);
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private String readableSize(long size) {
+        if (size < 1024) return size + " Б";
+        if (size < 1024 * 1024) return String.format(Locale.getDefault(), "%.1f КБ", size / 1024.0);
+        return String.format(Locale.getDefault(), "%.1f МБ", size / (1024.0 * 1024.0));
+    }
+
+    private Bitmap decodeThumbnail(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return null;
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        int sample = 1;
+        while (bounds.outWidth / sample > 640 || bounds.outHeight / sample > 640) sample *= 2;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = sample;
+        options.inPreferredConfig = Bitmap.Config.RGB_565;
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+    }
+
+    private String encrypt(String value) {
+        if (value == null || value.isEmpty()) return "";
         try {
-            InputStream is = getAssets().open(name);
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
-            is.close();
-            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
-        } catch (Exception e) {
+            KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            if (!store.containsAlias(KEY_ALIAS)) {
+                KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+                generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setRandomizedEncryptionRequired(true)
+                        .build());
+                generator.generateKey();
+            }
+            SecretKey key = (SecretKey) store.getKey(KEY_ALIAS, null);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, key);
+            byte[] encrypted = cipher.doFinal(value.getBytes(StandardCharsets.UTF_8));
+            byte[] iv = cipher.getIV();
+            return android.util.Base64.encodeToString(iv, android.util.Base64.NO_WRAP) + ":" +
+                    android.util.Base64.encodeToString(encrypted, android.util.Base64.NO_WRAP);
+        } catch (Exception exception) {
             return "";
         }
     }
 
-    private void swipe(int dir) {
-        long now = System.currentTimeMillis();
-        if (now - lastSwipeTime < SWIPE_MIN_INTERVAL) return;
-        lastSwipeTime = now;
-        if (web != null) {
-            web.evaluateJavascript("window.__tvSwipe&&window.__tvSwipe(" + dir + ")", null);
+    private String decrypt(String encoded) {
+        if (encoded == null || encoded.isEmpty()) return "";
+        try {
+            String[] parts = encoded.split(":", 2);
+            if (parts.length != 2) return "";
+            byte[] iv = android.util.Base64.decode(parts[0], android.util.Base64.NO_WRAP);
+            byte[] ciphertext = android.util.Base64.decode(parts[1], android.util.Base64.NO_WRAP);
+            KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            SecretKey key = (SecretKey) store.getKey(KEY_ALIAS, null);
+            if (key == null) return "";
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+            return new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
+        } catch (Exception exception) {
+            return "";
         }
     }
 
-    private boolean handleWebKeyDown(int keyCode) {
-        switch (keyCode) {
-            case KeyEvent.KEYCODE_DPAD_LEFT:
-                swipe(-1);
-                return true;
-            case KeyEvent.KEYCODE_DPAD_RIGHT:
-                swipe(1);
-                return true;
-            case KeyEvent.KEYCODE_DPAD_UP:
-                startScroll(-SCROLL_STEP);
-                return true;
-            case KeyEvent.KEYCODE_DPAD_DOWN:
-                startScroll(SCROLL_STEP);
-                return true;
-            case KeyEvent.KEYCODE_DPAD_CENTER:
-            case KeyEvent.KEYCODE_ENTER:
-            case KeyEvent.KEYCODE_NUMPAD_ENTER:
-                clickFocused();
-                return true;
-        }
-        return false;
-    }
-
-    private boolean handleWebKeyUp(int keyCode) {
-        if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-            stopScroll();
-            return true;
-        }
-        return false;
-    }
-
-    private void clickFocused() {
-        web.evaluateJavascript("window.__tvClick&&window.__tvClick()", value -> {
-            if (value == null || value.equals("false")) {
-                web.evaluateJavascript(
-                        "(document.activeElement&&document.activeElement.click?document.activeElement.click():null)", null);
-            }
-        });
-    }
-
-    /*
-     * D-pad события перехватываются здесь, в самый верхний момент доставки,
-     * ДО того как WebView или любой другой view успеет их съесть.
-     */
     @Override
-    public boolean dispatchKeyEvent(KeyEvent event) {
-        int action = event.getAction();
-        int kc = event.getKeyCode();
-
-        if (action == KeyEvent.ACTION_DOWN) {
-            switch (kc) {
-                case KeyEvent.KEYCODE_DPAD_LEFT:
-                    swipe(-1);
-                    return true;
-                case KeyEvent.KEYCODE_DPAD_RIGHT:
-                    swipe(1);
-                    return true;
-                case KeyEvent.KEYCODE_DPAD_UP:
-                    startScroll(-SCROLL_STEP);
-                    return true;
-                case KeyEvent.KEYCODE_DPAD_DOWN:
-                    startScroll(SCROLL_STEP);
-                    return true;
-                case KeyEvent.KEYCODE_DPAD_CENTER:
-                case KeyEvent.KEYCODE_ENTER:
-                case KeyEvent.KEYCODE_NUMPAD_ENTER:
-                    clickFocused();
-                    return true;
-                case KeyEvent.KEYCODE_MENU:
-                    toggleButtons();
-                    return true;
-                case KeyEvent.KEYCODE_BACK:
-                    handleBack();
-                    return true;
-                default:
-                    if (isMedia(kc)) {
-                        web.dispatchKeyEvent(event);
-                        return true;
-                    }
-            }
-        } else if (action == KeyEvent.ACTION_UP) {
-            if (kc == KeyEvent.KEYCODE_DPAD_UP || kc == KeyEvent.KEYCODE_DPAD_DOWN) {
-                stopScroll();
-                return true;
-            }
-            if (isMedia(kc)) {
-                web.dispatchKeyEvent(event);
-                return true;
-            }
-        }
-
-        return super.dispatchKeyEvent(event);
-    }
-
-    private void handleBack() {
-        web.evaluateJavascript("window.__tvEscape&&window.__tvEscape()", null);
-        if (web != null && web.canGoBack()) {
-            web.goBack();
+    public void onBackPressed() {
+        if (showingViewer) {
+            showCalendar();
+        } else if (level > 0) {
+            selected.clear();
+            level--;
+            showCalendar();
         } else {
-            finish();
+            super.onBackPressed();
         }
-    }
-
-    private void toggleButtons() {
-        buttonsVisible = !buttonsVisible;
-        int v = buttonsVisible ? View.VISIBLE : View.INVISIBLE;
-        btnLeft.setVisibility(v);
-        btnRight.setVisibility(v);
-    }
-
-    private void startScroll(int step) {
-        stopScroll();
-        scrollRunnable = new Runnable() {
-            @Override
-            public void run() {
-                if (web != null) {
-                    web.evaluateJavascript("window.scrollBy(0," + step + ")", null);
-                    handler.postDelayed(this, SCROLL_REPEAT_DELAY);
-                }
-            }
-        };
-        handler.post(scrollRunnable);
-    }
-
-    private void stopScroll() {
-        if (scrollRunnable != null) {
-            handler.removeCallbacks(scrollRunnable);
-            scrollRunnable = null;
-        }
-    }
-
-    private static boolean isMedia(int keyCode) {
-        for (int k : MEDIA_KEYS) {
-            if (k == keyCode) return true;
-        }
-        return false;
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        setImmersiveMode();
-        web.requestFocus();
-        reInjectAfterDelay();
     }
 
     @Override
     protected void onDestroy() {
-        stopScroll();
-        handler.removeCallbacksAndMessages(null);
-        if (web != null) web.destroy();
+        worker.shutdownNow();
+        thumbnails.shutdownNow();
         super.onDestroy();
     }
 }

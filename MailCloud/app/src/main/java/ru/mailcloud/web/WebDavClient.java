@@ -1,0 +1,324 @@
+package ru.mailcloud.web;
+
+import android.media.ExifInterface;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.NodeList;
+import javax.xml.parsers.DocumentBuilderFactory;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.text.ParseException;
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
+import java.util.TimeZone;
+
+final class WebDavClient {
+    static final String DEFAULT_URL = "https://webdav.cloud.mail.ru/";
+    private static final int TIMEOUT_MS = 25000;
+    private static final int MAX_FOLDERS = 10000;
+    private static final int MAX_MEDIA = 20000;
+    private static final int EXIF_PREFIX_BYTES = 256 * 1024;
+    private final String baseUrl;
+    private final String authorization;
+
+    interface Progress {
+        void onProgress(int folders, int files, String currentFolder);
+    }
+
+    static final class MediaFile {
+        final String url;
+        final String name;
+        final boolean video;
+        final long size;
+        final long modifiedAt;
+        final long dateTaken;
+
+        MediaFile(String url, String name, boolean video, long size, long modifiedAt, long dateTaken) {
+            this.url = url;
+            this.name = name;
+            this.video = video;
+            this.size = size;
+            this.modifiedAt = modifiedAt;
+            this.dateTaken = dateTaken;
+        }
+    }
+
+    private static final class Entry {
+        String url;
+        String name;
+        boolean directory;
+        long size;
+        long modifiedAt;
+    }
+
+    WebDavClient(String email, String password) {
+        baseUrl = DEFAULT_URL;
+        String token = email + ":" + password;
+        authorization = "Basic " + android.util.Base64.encodeToString(
+                token.getBytes(StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
+    }
+
+    void testConnection() throws IOException {
+        propfind(baseUrl);
+    }
+
+    ArrayList<MediaFile> scan(Progress progress) throws IOException {
+        ArrayList<MediaFile> media = new ArrayList<>();
+        ArrayDeque<String> folders = new ArrayDeque<>();
+        Set<String> visited = new HashSet<>();
+        folders.add(baseUrl);
+        int folderCount = 0;
+        while (!folders.isEmpty()) {
+            String folder = folders.removeFirst();
+            if (!visited.add(folder)) continue;
+            if (++folderCount > MAX_FOLDERS) {
+                throw new IOException("Слишком много папок. Ограничение сканирования: " + MAX_FOLDERS);
+            }
+            if (progress != null) progress.onProgress(folderCount, media.size(), folder);
+            ArrayList<Entry> entries = propfind(folder);
+            for (Entry entry : entries) {
+                if (entry.directory) {
+                    if (!entry.url.equals(folder) && isInsideRoot(entry.url)) folders.addLast(entry.url);
+                    continue;
+                }
+                String lower = entry.name.toLowerCase(Locale.ROOT);
+                boolean video = isVideo(lower);
+                if (!video && !isImage(lower)) continue;
+                long taken = entry.modifiedAt;
+                if (!video) {
+                    long exif = readExifDate(entry.url);
+                    if (exif > 0) taken = exif;
+                }
+                media.add(new MediaFile(entry.url, entry.name, video, entry.size, entry.modifiedAt, taken));
+                if (media.size() >= MAX_MEDIA) {
+                    throw new IOException("Слишком много медиафайлов. Ограничение: " + MAX_MEDIA);
+                }
+                if (progress != null) progress.onProgress(folderCount, media.size(), folder);
+            }
+        }
+        Collections.sort(media, (a, b) -> Long.compare(b.dateTaken, a.dateTaken));
+        return media;
+    }
+
+    void delete(String fileUrl) throws IOException {
+        HttpURLConnection connection = open(fileUrl, "DELETE");
+        try {
+            int code = connection.getResponseCode();
+            if (code != 200 && code != 202 && code != 204) throw new IOException(httpError(code));
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    byte[] download(String fileUrl, int maxBytes) throws IOException {
+        HttpURLConnection connection = open(fileUrl, "GET");
+        try {
+            connection.setRequestProperty("Range", "bytes=0-" + (maxBytes - 1));
+            int code = connection.getResponseCode();
+            if (code != 200 && code != 206) throw new IOException(httpError(code));
+            try (InputStream input = connection.getInputStream();
+                 ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[8192];
+                int total = 0;
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    int remaining = maxBytes - total;
+                    if (remaining <= 0) break;
+                    int write = Math.min(count, remaining);
+                    output.write(buffer, 0, write);
+                    total += write;
+                    if (total >= maxBytes) break;
+                }
+                return output.toByteArray();
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    String authorizationHeader() {
+        return authorization;
+    }
+
+    private ArrayList<Entry> propfind(String target) throws IOException {
+        HttpURLConnection connection = open(target, "PROPFIND");
+        connection.setRequestProperty("Depth", "1");
+        connection.setRequestProperty("Content-Type", "application/xml; charset=utf-8");
+        connection.setDoOutput(true);
+        String body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<d:propfind xmlns:d=\"DAV:\"><d:prop>" +
+                "<d:displayname/><d:getcontentlength/><d:getlastmodified/>" +
+                "<d:getcontenttype/><d:resourcetype/>" +
+                "</d:prop></d:propfind>";
+        try (OutputStream output = connection.getOutputStream()) {
+            output.write(body.getBytes(StandardCharsets.UTF_8));
+        }
+        try {
+            int code = connection.getResponseCode();
+            if (code != 207 && code != 200) throw new IOException(httpError(code));
+            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+            factory.setNamespaceAware(true);
+            try {
+                factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+                factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+                factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            } catch (Exception ignored) { }
+            Document document;
+            try (InputStream input = connection.getInputStream()) {
+                document = factory.newDocumentBuilder().parse(input);
+            } catch (Exception exception) {
+                throw new IOException("Не удалось разобрать ответ WebDAV", exception);
+            }
+            NodeList responses = document.getElementsByTagNameNS("*", "response");
+            ArrayList<Entry> entries = new ArrayList<>();
+            for (int i = 0; i < responses.getLength(); i++) {
+                Element response = (Element) responses.item(i);
+                String href = textOf(response, "href");
+                if (href == null || href.trim().isEmpty()) continue;
+                String absolute = resolveHref(href.trim());
+                if (absolute == null) continue;
+                Element prop = firstElement(response, "prop");
+                if (prop == null) continue;
+                Entry entry = new Entry();
+                entry.url = absolute;
+                entry.name = textOf(prop, "displayname");
+                if (entry.name == null || entry.name.isEmpty()) {
+                    String path = new URL(absolute).getPath();
+                    entry.name = path.substring(path.lastIndexOf('/') + 1);
+                }
+                Element resourceType = firstElement(prop, "resourcetype");
+                entry.directory = resourceType != null &&
+                        resourceType.getElementsByTagNameNS("*", "collection").getLength() > 0;
+                String length = textOf(prop, "getcontentlength");
+                try { entry.size = length == null ? 0 : Long.parseLong(length.trim()); }
+                catch (NumberFormatException ignored) { entry.size = 0; }
+                entry.modifiedAt = parseHttpDate(textOf(prop, "getlastmodified"));
+                entries.add(entry);
+            }
+            return entries;
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private HttpURLConnection open(String target, String method) throws IOException {
+        URL url = new URL(target);
+        URL base = new URL(baseUrl);
+        if (!url.getHost().equalsIgnoreCase(base.getHost()) ||
+                !url.getProtocol().equalsIgnoreCase("https")) {
+            throw new IOException("Отклонён адрес вне сервера WebDAV");
+        }
+        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        connection.setRequestMethod(method);
+        connection.setConnectTimeout(TIMEOUT_MS);
+        connection.setReadTimeout(TIMEOUT_MS);
+        connection.setInstanceFollowRedirects(false);
+        connection.setRequestProperty("Authorization", authorization);
+        connection.setRequestProperty("User-Agent", "MailCloud-TV/1.0");
+        return connection;
+    }
+
+    private String resolveHref(String href) {
+        try {
+            URL resolved = new URL(new URL(baseUrl), href);
+            URL base = new URL(baseUrl);
+            if (!resolved.getHost().equalsIgnoreCase(base.getHost()) ||
+                    !resolved.getProtocol().equalsIgnoreCase("https")) return null;
+            return resolved.toExternalForm();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private boolean isInsideRoot(String value) {
+        try {
+            URL url = new URL(value);
+            URL root = new URL(baseUrl);
+            return url.getHost().equalsIgnoreCase(root.getHost()) &&
+                    url.getPath().startsWith(root.getPath());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private long readExifDate(String fileUrl) {
+        try {
+            byte[] data = download(fileUrl, EXIF_PREFIX_BYTES);
+            if (data.length == 0) return 0;
+            ExifInterface exif = new ExifInterface(new ByteArrayInputStream(data));
+            String date = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL);
+            if (date == null || date.trim().isEmpty()) date = exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED);
+            if (date == null || date.trim().isEmpty()) date = exif.getAttribute(ExifInterface.TAG_DATETIME);
+            if (date == null || date.trim().isEmpty()) return 0;
+            SimpleDateFormat format = new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US);
+            format.setLenient(false);
+            Date parsed = format.parse(date.trim());
+            return parsed == null ? 0 : parsed.getTime();
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private static long parseHttpDate(String value) {
+        if (value == null || value.trim().isEmpty()) return 0;
+        String[] formats = {
+                "EEE, dd MMM yyyy HH:mm:ss zzz",
+                "EEEE, dd-MMM-yy HH:mm:ss zzz",
+                "EEE MMM dd HH:mm:ss yyyy"
+        };
+        for (String pattern : formats) {
+            try {
+                SimpleDateFormat format = new SimpleDateFormat(pattern, Locale.US);
+                format.setTimeZone(TimeZone.getTimeZone("GMT"));
+                Date date = format.parse(value.trim());
+                if (date != null) return date.getTime();
+            } catch (ParseException ignored) { }
+        }
+        return 0;
+    }
+
+    private static String textOf(Element parent, String localName) {
+        Element element = firstElement(parent, localName);
+        if (element == null) return null;
+        String value = element.getTextContent();
+        return value == null ? null : value.trim();
+    }
+
+    private static Element firstElement(Element parent, String localName) {
+        NodeList list = parent.getElementsByTagNameNS("*", localName);
+        return list.getLength() == 0 ? null : (Element) list.item(0);
+    }
+
+    private static boolean isImage(String name) {
+        return endsWithAny(name, ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif", ".tif", ".tiff");
+    }
+
+    private static boolean isVideo(String name) {
+        return endsWithAny(name, ".mp4", ".m4v", ".mkv", ".mov", ".webm", ".avi", ".3gp", ".ts", ".mpeg", ".mpg");
+    }
+
+    private static boolean endsWithAny(String value, String... suffixes) {
+        for (String suffix : suffixes) if (value.endsWith(suffix)) return true;
+        return false;
+    }
+
+    private static String httpError(int code) {
+        if (code == 401 || code == 403) {
+            return "Mail.ru отклонил вход. Проверь почту и пароль внешнего приложения.";
+        }
+        if (code == 404) return "WebDAV-ресурс не найден (404).";
+        return "Ошибка WebDAV: HTTP " + code;
+    }
+}
