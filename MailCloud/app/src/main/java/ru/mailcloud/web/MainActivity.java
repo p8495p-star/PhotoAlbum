@@ -752,7 +752,7 @@ public class MainActivity extends Activity {
 
             Map<String, String> headers = new HashMap<>();
             headers.put("Authorization", client.authorizationHeader());
-            headers.put("User-Agent", "MailCloud-TV/1.5.3");
+            headers.put("User-Agent", "MailCloud-TV/1.5.6");
 
             OkHttpClient playbackHttp = new OkHttpClient.Builder()
                     .connectTimeout(30, TimeUnit.SECONDS)
@@ -764,7 +764,7 @@ public class MainActivity extends Activity {
                     .build();
 
             DataSource.Factory dataSourceFactory = new OkHttpDataSource.Factory(playbackHttp)
-                    .setUserAgent("MailCloud-TV/1.5.3")
+                    .setUserAgent("MailCloud-TV/1.5.6")
                     .setDefaultRequestProperties(headers);
             DefaultMediaSourceFactory mediaSourceFactory =
                     new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory);
