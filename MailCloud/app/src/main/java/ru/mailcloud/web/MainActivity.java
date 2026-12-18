@@ -1229,6 +1229,111 @@ public class MainActivity extends Activity {
         else selected.add(item.url);
     }
 
+    private void downloadSelectedMedia() {
+        if (selected.isEmpty()) return;
+        ArrayList<WebDavClient.MediaFile> files =
+                indexDatabase.loadFilesByUrls(new ArrayList<>(selected));
+        if (files.isEmpty()) {
+            Toast.makeText(this, "Не удалось найти выбранные файлы в индексе облака.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        downloadMediaFiles(files);
+    }
+
+    private void downloadCurrentViewerMedia() {
+        if (!showingViewer || currentViewer == null) return;
+        downloadMediaFiles(Collections.singletonList(currentViewer));
+    }
+
+    private void downloadMediaFiles(List<WebDavClient.MediaFile> files) {
+        if (files == null || files.isEmpty()) return;
+        if (downloadInProgress) {
+            Toast.makeText(this, "Скачивание уже выполняется.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        ArrayList<WebDavClient.MediaFile> copy = new ArrayList<>(files);
+        downloadInProgress = true;
+        Toast.makeText(this, "Скачиваю: " + copy.size() + " файл(ов)…", Toast.LENGTH_SHORT).show();
+        worker.execute(() -> {
+            int saved = 0;
+            ArrayList<String> errors = new ArrayList<>();
+            for (WebDavClient.MediaFile item : copy) {
+                try {
+                    saveMediaToDownloads(item);
+                    saved++;
+                } catch (Exception exception) {
+                    String message = exception.getMessage();
+                    errors.add(item.name + ": " +
+                            (message == null || message.trim().isEmpty() ? "ошибка скачивания" : message));
+                }
+            }
+
+            final int savedCount = saved;
+            final int totalCount = copy.size();
+            final ArrayList<String> failures = errors;
+            runOnUiThread(() -> {
+                downloadInProgress = false;
+                if (isFinishing()) return;
+                if (failures.isEmpty()) {
+                    Toast.makeText(this,
+                            "Сохранено в Загрузки/MailCloud: " + savedCount,
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    String detail = failures.get(0);
+                    if (failures.size() > 1) detail += "\\nИ ещё ошибок: " + (failures.size() - 1);
+                    Toast.makeText(this,
+                            "Скачано: " + savedCount + " из " + totalCount + ". " + detail,
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        });
+    }
+
+    private void saveMediaToDownloads(WebDavClient.MediaFile item) throws IOException {
+        String displayName = item.name == null ? "MailCloud-file" : item.name.trim();
+        displayName = displayName.replace("/", "_").replace("\\\\", "_");
+        if (displayName.isEmpty()) displayName = "MailCloud-file";
+        String mimeType = getMediaMimeType(displayName, item.video);
+
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+        values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH,
+                Environment.DIRECTORY_DOWNLOADS + "/MailCloud");
+        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+        Uri destination = getContentResolver().insert(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        if (destination == null) throw new IOException("Android не создал файл в папке Загрузки");
+
+        boolean completed = false;
+        try {
+            OutputStream output = getContentResolver().openOutputStream(destination, "w");
+            if (output == null) throw new IOException("Не удалось открыть файл для записи");
+            try (OutputStream stream = output) {
+                client.downloadTo(item.url, stream, null);
+            }
+
+            ContentValues ready = new ContentValues();
+            ready.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            getContentResolver().update(destination, ready, null, null);
+            completed = true;
+        } finally {
+            if (!completed) getContentResolver().delete(destination, null, null);
+        }
+    }
+
+    private String getMediaMimeType(String name, boolean video) {
+        int dot = name.lastIndexOf('.');
+        if (dot >= 0 && dot < name.length() - 1) {
+            String extension = name.substring(dot + 1).toLowerCase(Locale.ROOT);
+            String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+            if (mime != null) return mime;
+        }
+        return video ? "video/mp4" : "image/jpeg";
+    }
+
     private void confirmDelete(List<String> urls) {
         if (urls.isEmpty()) return;
         new AlertDialog.Builder(this)
