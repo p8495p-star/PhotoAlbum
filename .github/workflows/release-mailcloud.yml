@@ -29,9 +29,12 @@ jobs:
       - name: Configure persistent release signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.MAILCLOUD_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.MAILCLOUD_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.MAILCLOUD_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.MAILCLOUD_KEY_PASSWORD }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::error::Add MAILCLOUD_KEYSTORE_BASE64 and the other MAILCLOUD signing secrets in repository settings."
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Configure all four MAILCLOUD signing secrets in repository settings before publishing a release."
             exit 1
           fi
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/mailcloud-release.jks"
