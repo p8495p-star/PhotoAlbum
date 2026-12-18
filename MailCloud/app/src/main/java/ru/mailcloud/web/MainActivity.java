@@ -612,6 +612,8 @@ public class MainActivity extends Activity {
                 selectedDay = chosen;
                 level = 3;
                 mediaPage = 0;
+                galleryScrollY = 0;
+                galleryFocusUrl = null;
                 showCalendar();
             });
             cards.add(card);
@@ -1317,7 +1319,7 @@ public class MainActivity extends Activity {
                             Toast.LENGTH_LONG).show();
                 } else {
                     String detail = failures.get(0);
-                    if (failures.size() > 1) detail += "\\nИ ещё ошибок: " + (failures.size() - 1);
+                    if (failures.size() > 1) detail += "\nИ ещё ошибок: " + (failures.size() - 1);
                     Toast.makeText(this,
                             "Скачано: " + savedCount + " из " + totalCount + ". " + detail,
                             Toast.LENGTH_LONG).show();
