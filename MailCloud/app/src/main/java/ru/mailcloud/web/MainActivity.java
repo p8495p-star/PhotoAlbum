@@ -489,6 +489,12 @@ public class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER_VERTICAL);
         bar.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
         if (!selected.isEmpty()) {
+            if (level == 3) {
+                TextView download = toolbarAction("↓ Скачать");
+                download.setTextSize(12);
+                bar.addView(download);
+                download.setOnClickListener(v -> downloadSelectedMedia());
+            }
             TextView delete = toolbarAction("Удалить (" + selected.size() + ")");
             bar.addView(delete);
             delete.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
@@ -801,6 +807,11 @@ public class MainActivity extends Activity {
         bar.addView(viewerRadioNextAction);
         viewerRadioNextAction.setOnClickListener(v -> changeRadioStation(1));
 
+        viewerDownloadAction = compactToolbarAction("↓ Скачать");
+        viewerDownloadAction.setContentDescription("Скачать файл в Загрузки");
+        bar.addView(viewerDownloadAction);
+        viewerDownloadAction.setOnClickListener(v -> downloadCurrentViewerMedia());
+
         viewerDeleteAction = compactToolbarAction("Удалить");
         bar.addView(viewerDeleteAction);
         viewerDeleteAction.setOnClickListener(v -> confirmDeleteViewerItem());
@@ -996,6 +1007,7 @@ public class MainActivity extends Activity {
         viewerRadioPreviousAction = null;
         viewerRadioToggleAction = null;
         viewerRadioNextAction = null;
+        viewerDownloadAction = null;
         viewerDeleteAction = null;
         viewerMediaContainer = null;
         currentViewerNeedsTransition = false;
