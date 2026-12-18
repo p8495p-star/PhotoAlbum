@@ -120,6 +120,7 @@ public class MainActivity extends Activity {
     private boolean slideshowTransitionPending;
     private boolean currentViewerNeedsTransition;
     private boolean radioPlayRequested;
+    private boolean radioLoading;
     private boolean radioStationsLoaded;
     private int radioStationIndex;
     private long radioRequestToken;
@@ -744,7 +745,7 @@ public class MainActivity extends Activity {
         page.addView(viewerMediaContainer, new LinearLayout.LayoutParams(-1, 0, 1));
 
         if (item.video) {
-            videoPlayerView = createVideoPlayerView(currentViewerRotation != 0);
+            videoPlayerView = createVideoPlayerView(currentViewerRotation != 0 || slideshowActive);
             viewerContent = videoPlayerView;
             viewerMediaContainer.addView(videoPlayerView,
                     new FrameLayout.LayoutParams(-1, -1));
@@ -1154,6 +1155,7 @@ public class MainActivity extends Activity {
     }
 
     private void deleteFiles(List<String> urls) {
+        stopSlideshow();
         final boolean wasViewerDeletion = showingViewer
                 && currentViewer != null
                 && urls.contains(currentViewer.url);
@@ -1246,6 +1248,316 @@ public class MainActivity extends Activity {
                 showCalendar();
             });
         });
+    }
+
+    private void loadRadioStations() {
+        if (radioStationsLoaded) return;
+        try {
+            radioStations.addAll(RadioStation.load(this));
+            radioStationsLoaded = true;
+            if (!radioStations.isEmpty()) {
+                radioStationIndex = Math.floorMod(radioStationIndex, radioStations.size());
+            }
+        } catch (Exception exception) {
+            radioStationsLoaded = true;
+            Toast.makeText(this, "Не удалось загрузить список радио: " + exception.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void ensureRadioPlayer() {
+        if (radioPlayer != null) return;
+        radioPlayer = new ExoPlayer.Builder(this).build();
+        radioPlayer.addListener(new Player.Listener() {
+            @Override
+            public void onPlayerError(PlaybackException error) {
+                radioLoading = false;
+                radioPlayRequested = false;
+                updateViewerToolbarActions();
+                String message = error.getMessage();
+                Toast.makeText(MainActivity.this,
+                        "Радио не удалось запустить" +
+                                (message == null ? "" : ": " + message),
+                        Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    private void startRadioPlayback() {
+        loadRadioStations();
+        if (radioStations.isEmpty()) {
+            Toast.makeText(this, "В списке радио нет станций.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (radioPlayRequested || (radioPlayer != null && radioPlayer.isPlaying())) return;
+        playRadioStation(radioStationIndex);
+    }
+
+    private void playRadioStation(int index) {
+        loadRadioStations();
+        if (radioStations.isEmpty()) return;
+        radioStationIndex = Math.floorMod(index, radioStations.size());
+        getPreferences(Context.MODE_PRIVATE).edit()
+                .putInt("radio_index", radioStationIndex)
+                .apply();
+
+        RadioStation station = radioStations.get(radioStationIndex);
+        long requestToken = ++radioRequestToken;
+        radioPlayRequested = true;
+        radioLoading = true;
+        updateViewerToolbarActions();
+
+        radioWorker.execute(() -> {
+            String playableUrl = null;
+            String error = null;
+            try {
+                playableUrl = resolveRadioStreamUrl(station.url);
+            } catch (Exception exception) {
+                error = exception.getMessage();
+            }
+            final String resultUrl = playableUrl;
+            final String resultError = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || requestToken != radioRequestToken) return;
+                radioLoading = false;
+                if (resultUrl == null || resultUrl.trim().isEmpty()) {
+                    radioPlayRequested = false;
+                    updateViewerToolbarActions();
+                    Toast.makeText(this,
+                            "Не удалось открыть «" + station.name + "»: " + resultError,
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                ensureRadioPlayer();
+                radioPlayer.setMediaItem(MediaItem.fromUri(resultUrl));
+                radioPlayer.prepare();
+                radioPlayer.play();
+                radioPlayRequested = true;
+                updateViewerToolbarActions();
+                Toast.makeText(this, "Радио: " + station.name, Toast.LENGTH_SHORT).show();
+            });
+        });
+    }
+
+    private String resolveRadioStreamUrl(String sourceUrl) throws IOException {
+        String path = Uri.parse(sourceUrl).getPath();
+        String lowerPath = path == null ? "" : path.toLowerCase(Locale.US);
+        boolean isPlaylist = lowerPath.endsWith(".pls")
+                || lowerPath.endsWith(".m3u")
+                || lowerPath.endsWith(".asx")
+                || lowerPath.endsWith(".wax");
+        if (!isPlaylist) return sourceUrl;
+
+        Request request = new Request.Builder()
+                .url(sourceUrl)
+                .header("User-Agent", "MailCloud-TV/1.5.6")
+                .get()
+                .build();
+        String body;
+        try (Response response = radioHttpClient.newCall(request).execute()) {
+            if (!response.isSuccessful() || response.body() == null) {
+                throw new IOException("HTTP " + response.code());
+            }
+            body = response.body().string();
+        }
+
+        String candidate = null;
+        Matcher pls = Pattern.compile("(?im)^\\s*File\\d+\\s*=\\s*(\\S+)").matcher(body);
+        if (pls.find()) candidate = pls.group(1).trim();
+
+        if (candidate == null && (lowerPath.endsWith(".asx") || lowerPath.endsWith(".wax"))) {
+            Matcher asx = Pattern.compile("(?is)<ref[^>]+href\\s*=\\s*['\"]([^'\"]+)['\"]")
+                    .matcher(body);
+            if (asx.find()) candidate = asx.group(1).trim();
+        }
+
+        if (candidate == null) {
+            for (String line : body.split("\\r?\\n")) {
+                String value = line.trim();
+                if (value.isEmpty() || value.startsWith("#") || value.startsWith(";")) continue;
+                if (value.startsWith("http://") || value.startsWith("https://")) {
+                    candidate = value;
+                    break;
+                }
+            }
+        }
+        if (candidate == null) throw new IOException("плейлист не содержит прямой ссылки на поток");
+        try {
+            return new URI(sourceUrl).resolve(candidate).toString();
+        } catch (Exception exception) {
+            throw new IOException("неверная ссылка на поток", exception);
+        }
+    }
+
+    private void changeRadioStation(int offset) {
+        loadRadioStations();
+        if (radioStations.isEmpty()) return;
+        playRadioStation(radioStationIndex + offset);
+    }
+
+    private void stopRadioPlayback() {
+        radioRequestToken++;
+        radioLoading = false;
+        radioPlayRequested = false;
+        if (radioPlayer != null) {
+            radioPlayer.pause();
+            radioPlayer.stop();
+        }
+        updateViewerToolbarActions();
+    }
+
+    private void toggleRadioPlayback() {
+        if (radioPlayRequested || radioLoading || (radioPlayer != null && radioPlayer.isPlaying())) {
+            stopRadioPlayback();
+            stopSlideshow();
+        } else {
+            startRadioPlayback();
+        }
+    }
+
+    private void updateViewerToolbarActions() {
+        if (viewerSlideshowAction != null) {
+            viewerSlideshowAction.setText(slideshowActive ? "Ⅱ Слайд" : "▶ Слайд");
+        }
+        if (viewerRadioToggleAction != null) {
+            viewerRadioToggleAction.setText(radioPlayRequested || radioLoading ? "Ⅱ Радио" : "▶ Радио");
+        }
+    }
+
+    private void toggleSlideshow() {
+        if (slideshowActive) {
+            stopSlideshow();
+        } else {
+            startSlideshow();
+        }
+    }
+
+    private void startSlideshow() {
+        if (!showingViewer || currentViewer == null) return;
+        slideshowActive = true;
+        updateVideoSurfaceForRotation();
+        startRadioPlayback();
+        updateViewerToolbarActions();
+        scheduleSlideshowAdvance();
+    }
+
+    private void stopSlideshow() {
+        uiHandler.removeCallbacks(slideshowAdvanceRunnable);
+        if (!slideshowActive) {
+            slideshowTransitionPending = false;
+            return;
+        }
+        slideshowActive = false;
+        slideshowTransitionPending = false;
+        currentViewerNeedsTransition = false;
+        updateVideoSurfaceForRotation();
+        updateViewerToolbarActions();
+    }
+
+    private void scheduleSlideshowAdvance() {
+        uiHandler.removeCallbacks(slideshowAdvanceRunnable);
+        if (slideshowActive && showingViewer && currentViewer != null) {
+            uiHandler.postDelayed(slideshowAdvanceRunnable, SLIDESHOW_INTERVAL_MS);
+        }
+    }
+
+    private void advanceSlideshow() {
+        if (!slideshowActive || !showingViewer || currentViewer == null) return;
+
+        if (currentViewerIndex >= 0 && currentViewerIndex + 1 < media.size()) {
+            slideshowTransitionPending = true;
+            openViewer(media.get(currentViewerIndex + 1));
+            return;
+        }
+
+        if (hasMoreMedia) {
+            mediaPage++;
+            loadMediaPage();
+            if (!media.isEmpty()) {
+                slideshowTransitionPending = true;
+                openViewer(media.get(0));
+                return;
+            }
+        }
+
+        if (navigateAdjacentDay(1, true)) return;
+
+        long latest = indexDatabase.getLatestTimestamp(filter);
+        if (latest > 0L) {
+            Calendar firstDay = Calendar.getInstance();
+            firstDay.setTimeInMillis(latest);
+            selectedYear = firstDay.get(Calendar.YEAR);
+            selectedMonth = firstDay.get(Calendar.MONTH) + 1;
+            selectedDay = firstDay.get(Calendar.DAY_OF_MONTH);
+            level = 3;
+            mediaPage = 0;
+            loadMediaPage();
+            if (!media.isEmpty()) {
+                slideshowTransitionPending = true;
+                openViewer(media.get(0));
+                return;
+            }
+        }
+
+        stopSlideshow();
+        Toast.makeText(this, "В библиотеке больше нет медиа для слайдшоу.", Toast.LENGTH_SHORT).show();
+    }
+
+    private void applySlideshowTransition(View view) {
+        if (view == null) return;
+        view.animate().cancel();
+        float width = Math.max(dp(240), viewerMediaContainer == null
+                ? getResources().getDisplayMetrics().widthPixels
+                : viewerMediaContainer.getWidth());
+        float height = Math.max(dp(160), viewerMediaContainer == null
+                ? getResources().getDisplayMetrics().heightPixels
+                : viewerMediaContainer.getHeight());
+        view.setPivotX(view.getWidth() / 2f);
+        view.setPivotY(view.getHeight() / 2f);
+        view.setAlpha(1f);
+        view.setTranslationX(0f);
+        view.setTranslationY(0f);
+        view.setScaleX(1f);
+        view.setScaleY(1f);
+        view.setRotationY(0f);
+
+        switch (transitionRandom.nextInt(6)) {
+            case 0:
+                view.setAlpha(0f);
+                break;
+            case 1:
+                view.setTranslationX(width);
+                view.setAlpha(0.65f);
+                break;
+            case 2:
+                view.setTranslationX(-width);
+                view.setAlpha(0.65f);
+                break;
+            case 3:
+                view.setTranslationY(height * 0.65f);
+                view.setAlpha(0.55f);
+                break;
+            case 4:
+                view.setScaleX(0.72f);
+                view.setScaleY(0.72f);
+                view.setAlpha(0.45f);
+                break;
+            default:
+                view.setRotationY(65f);
+                view.setAlpha(0.15f);
+                break;
+        }
+
+        view.animate()
+                .alpha(1f)
+                .translationX(0f)
+                .translationY(0f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .rotationY(0f)
+                .setDuration(650L)
+                .setInterpolator(new AccelerateDecelerateInterpolator())
+                .start();
     }
 
     private void checkForAppUpdate() {
@@ -1487,6 +1799,13 @@ public class MainActivity extends Activity {
         return button;
     }
 
+    private TextView compactToolbarAction(String value) {
+        TextView view = toolbarAction(value);
+        view.setTextSize(11);
+        view.setPadding(dp(7), dp(7), dp(7), dp(7));
+        return view;
+    }
+
     private TextView text(String value, int size, int color, boolean bold) {
         TextView view = new TextView(this);
         view.setText(value);
@@ -1624,7 +1943,15 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        stopSlideshow();
+        stopRadioPlayback();
         releaseVideoPlayer();
+        if (radioPlayer != null) {
+            radioPlayer.release();
+            radioPlayer = null;
+        }
+        uiHandler.removeCallbacksAndMessages(null);
+        radioWorker.shutdownNow();
         worker.shutdownNow();
         thumbnails.shutdownNow();
         if (indexDatabase != null) indexDatabase.close();
