@@ -50,7 +50,6 @@ import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
-import androidx.media3.effect.ScaleAndRotateTransformation;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
@@ -853,87 +852,7 @@ public class MainActivity extends Activity {
             viewerMediaContainer.addView(videoPlayerView,
                     new FrameLayout.LayoutParams(-1, -1));
 
-            Map<String, String> headers = new HashMap<>();
-            headers.put("Authorization", client.authorizationHeader());
-            headers.put("User-Agent", "MailCloud-TV/1.5.12");
-
-            OkHttpClient playbackHttp = new OkHttpClient.Builder()
-                    .connectTimeout(30, TimeUnit.SECONDS)
-                    .readTimeout(60, TimeUnit.SECONDS)
-                    .writeTimeout(30, TimeUnit.SECONDS)
-                    .followRedirects(true)
-                    .followSslRedirects(true)
-                    .retryOnConnectionFailure(true)
-                    .build();
-
-            DataSource.Factory dataSourceFactory = new OkHttpDataSource.Factory(playbackHttp)
-                    .setUserAgent("MailCloud-TV/1.5.12")
-                    .setDefaultRequestProperties(headers);
-            DefaultMediaSourceFactory mediaSourceFactory =
-                    new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory);
-
-            videoPlayer = new ExoPlayer.Builder(this)
-                    .setMediaSourceFactory(mediaSourceFactory)
-                    .build();
-            videoPlayer.setRepeatMode(Player.REPEAT_MODE_OFF);
-            // Configure frame rotation before prepare and keep one stable decoder surface.
-            videoPlayer.setVideoEffects(createVideoRotationEffects(currentViewerRotation));
-            videoPlayer.addListener(new Player.Listener() {
-                @Override
-                public void onRenderedFirstFrame() {
-                    if (showingViewer && currentViewer == item && videoPlayerView != null) {
-                        onViewerMediaReady(videoPlayerView);
-                    }
-                }
-
-                @Override
-                public void onVideoSizeChanged(VideoSize videoSize) {
-                    if (showingViewer && currentViewer == item && videoPlayerView != null) {
-                        // Run after PlayerView's own listener so our rotation-aware
-                        // aspect ratio is not overwritten by the unrotated source ratio.
-                        videoPlayerView.post(MainActivity.this::applyVideoPlayerAspectRatio);
-                    }
-                }
-
-                @Override
-                public void onPlaybackStateChanged(int playbackState) {
-                    if (playbackState == Player.STATE_ENDED
-                            && showingViewer && currentViewer == item) {
-                        advanceSlideshowAfterVideo();
-                    }
-                }
-
-                @Override
-                public void onPlayerError(PlaybackException error) {
-                    if (showingViewer && currentViewer == item) {
-                        onViewerMediaReady(videoPlayerView);
-                    }
-                    String detail = error.getMessage();
-                    Throwable cause = error.getCause();
-                    if (cause != null && cause.getMessage() != null) {
-                        detail = (detail == null ? "" : detail + "\n") + cause.getMessage();
-                    }
-                    String errorText = (detail == null || detail.trim().isEmpty())
-                            ? "Проверь формат, кодек и доступ к файлу в облаке."
-                            : detail;
-                    if (slideshowActive) {
-                        Toast.makeText(MainActivity.this,
-                                "Видео пропущено: " + errorText,
-                                Toast.LENGTH_LONG).show();
-                        advanceSlideshowAfterVideo();
-                    } else {
-                        new AlertDialog.Builder(MainActivity.this)
-                                .setTitle("Не удалось воспроизвести видео")
-                                .setMessage(errorText + "\n\nЕсли файл использует неподдерживаемый кодек, телевизор не сможет его декодировать.")
-                                .setPositiveButton("ОК", null)
-                                .show();
-                    }
-                }
-            });
-            videoPlayerView.setPlayer(videoPlayer);
-            videoPlayer.setMediaItem(MediaItem.fromUri(item.url));
-            videoPlayer.prepare();
-            videoPlayer.play();
+            startViewerVideoPlayer(item, 0L, true);
         } else {
             ImageView image = new ImageView(this);
             image.setBackgroundColor(Color.BLACK);
@@ -978,6 +897,114 @@ public class MainActivity extends Activity {
         updateViewerToolbarActions();
     }
 
+
+    private void startViewerVideoPlayer(
+            WebDavClient.MediaFile item,
+            long positionMs,
+            boolean playWhenReady) {
+        if (!showingViewer || currentViewer != item || videoPlayerView == null) return;
+
+        currentViewerMediaReady = false;
+        uiHandler.removeCallbacks(slideshowAdvanceRunnable);
+        slideshowScheduledMediaUrl = null;
+
+        ExoPlayer previousPlayer = videoPlayer;
+        videoPlayer = null;
+        videoPlayerView.setPlayer(null);
+        if (previousPlayer != null) {
+            previousPlayer.release();
+        }
+
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Authorization", client.authorizationHeader());
+        headers.put("User-Agent", "MailCloud-TV/1.5.13");
+
+        OkHttpClient playbackHttp = new OkHttpClient.Builder()
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
+                .build();
+
+        DataSource.Factory dataSourceFactory = new OkHttpDataSource.Factory(playbackHttp)
+                .setUserAgent("MailCloud-TV/1.5.13")
+                .setDefaultRequestProperties(headers);
+        DefaultMediaSourceFactory mediaSourceFactory =
+                new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory);
+
+        ManualRotationRenderersFactory renderersFactory =
+                new ManualRotationRenderersFactory(this, () -> currentViewerRotation);
+        ExoPlayer player = new ExoPlayer.Builder(this, renderersFactory)
+                .setMediaSourceFactory(mediaSourceFactory)
+                .build();
+        videoPlayer = player;
+        player.setRepeatMode(Player.REPEAT_MODE_OFF);
+
+        player.addListener(new Player.Listener() {
+            @Override
+            public void onRenderedFirstFrame() {
+                if (videoPlayer == player && showingViewer && currentViewer == item
+                        && videoPlayerView != null) {
+                    onViewerMediaReady(videoPlayerView);
+                }
+            }
+
+            @Override
+            public void onVideoSizeChanged(VideoSize videoSize) {
+                if (videoPlayer == player && showingViewer && currentViewer == item
+                        && videoPlayerView != null) {
+                    videoPlayerView.post(MainActivity.this::applyVideoPlayerAspectRatio);
+                }
+            }
+
+            @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                if (videoPlayer == player && playbackState == Player.STATE_ENDED
+                        && showingViewer && currentViewer == item) {
+                    advanceSlideshowAfterVideo();
+                }
+            }
+
+            @Override
+            public void onPlayerError(PlaybackException error) {
+                if (videoPlayer != player || !showingViewer || currentViewer != item) return;
+                if (videoPlayerView != null) {
+                    onViewerMediaReady(videoPlayerView);
+                }
+                String detail = error.getMessage();
+                Throwable cause = error.getCause();
+                if (cause != null && cause.getMessage() != null) {
+                    detail = (detail == null ? "" : detail + "\n") + cause.getMessage();
+                }
+                String errorText = (detail == null || detail.trim().isEmpty())
+                        ? "Проверь формат, кодек и доступ к файлу в облаке."
+                        : detail;
+                if (slideshowActive) {
+                    Toast.makeText(MainActivity.this,
+                            "Видео пропущено: " + errorText,
+                            Toast.LENGTH_LONG).show();
+                    advanceSlideshowAfterVideo();
+                } else {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("Не удалось воспроизвести видео")
+                            .setMessage(errorText + "\n\nЕсли файл использует неподдерживаемый кодек, телевизор не сможет его декодировать.")
+                            .setPositiveButton("ОК", null)
+                            .show();
+                }
+            }
+        });
+
+        videoPlayerView.setPlayer(player);
+        player.setMediaItem(MediaItem.fromUri(item.url));
+        if (positionMs > 0L) {
+            player.seekTo(positionMs);
+        }
+        player.setPlayWhenReady(playWhenReady);
+        player.prepare();
+    }
+
     private PlayerView createVideoPlayerView() {
         // SurfaceView keeps the decoder on Android TV's efficient direct-output path.
         // Manual rotation is applied to decoded frames without replacing this view.
@@ -990,25 +1017,6 @@ public class MainActivity extends Activity {
         return playerView;
     }
 
-    private List<androidx.media3.common.Effect> createVideoRotationEffects(int rotation) {
-        int normalizedRotation = ((rotation % 360) + 360) % 360;
-        if (normalizedRotation == 0) return Collections.emptyList();
-
-        // View.setRotation uses clockwise degrees; Media3's transformation uses
-        // counter-clockwise degrees, so invert the persisted viewer rotation.
-        float counterClockwiseDegrees = (360f - normalizedRotation) % 360f;
-        return Collections.singletonList(
-                new ScaleAndRotateTransformation.Builder()
-                        .setRotationDegrees(counterClockwiseDegrees)
-                        .build());
-    }
-
-    private void applyVideoRotationEffect() {
-        if (videoPlayer == null || currentViewer == null || !currentViewer.video) return;
-        videoPlayer.setVideoEffects(createVideoRotationEffects(currentViewerRotation));
-        applyVideoPlayerAspectRatio();
-    }
-
     private void applyVideoPlayerAspectRatio() {
         if (videoPlayer == null || videoPlayerView == null
                 || currentViewer == null || !currentViewer.video) return;
@@ -1016,10 +1024,8 @@ public class MainActivity extends Activity {
         VideoSize size = videoPlayer.getVideoSize();
         if (size.width <= 0 || size.height <= 0) return;
 
+        // The custom MediaCodec renderer reports dimensions after hardware rotation.
         float aspectRatio = (size.width * size.pixelWidthHeightRatio) / size.height;
-        if (currentViewerRotation % 180 != 0) {
-            aspectRatio = 1f / aspectRatio;
-        }
 
         AspectRatioFrameLayout contentFrame =
                 videoPlayerView.findViewById(androidx.media3.ui.R.id.exo_content_frame);
@@ -1050,7 +1056,9 @@ public class MainActivity extends Activity {
         currentViewerRotation = (currentViewerRotation + 90) % 360;
         indexDatabase.setRotation(currentViewer.url, currentViewerRotation);
         if (currentViewer.video) {
-            applyVideoRotationEffect();
+            long positionMs = videoPlayer != null ? videoPlayer.getCurrentPosition() : 0L;
+            boolean playWhenReady = videoPlayer != null && videoPlayer.getPlayWhenReady();
+            startViewerVideoPlayer(currentViewer, positionMs, playWhenReady);
         } else {
             applyViewerRotation();
         }
