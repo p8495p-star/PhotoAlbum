@@ -1127,7 +1127,9 @@ public class MainActivity extends Activity {
                 && viewerSlideshowAction != null
                 && viewerSlideshowAction.isFocused()
                 && radioPlayKey
-                && event.getAction() == KeyEvent.ACTION_DOWN) {
+                && event.getAction() == KeyEvent.ACTION_DOWN
+                && event.getRepeatCount() == 0
+                && !slideshowKeyPressed) {
             slideshowKeyPressed = true;
             slideshowLongPressTriggered = false;
             uiHandler.removeCallbacks(slideshowLongPressRunnable);
@@ -1729,6 +1731,7 @@ public class MainActivity extends Activity {
             labels[i] = seconds + (seconds == 3 ? " секунды" : " секунд");
             if (seconds == currentSeconds) selectedIndex = i;
         }
+        final int initialSelectedIndex = selectedIndex;
 
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Скорость слайдшоу")
@@ -1756,7 +1759,7 @@ public class MainActivity extends Activity {
         dialog.setOnShowListener(ignored -> {
             ListView list = dialog.getListView();
             if (list != null) {
-                list.setSelection(selectedIndex);
+                list.setSelection(initialSelectedIndex);
                 list.requestFocus();
             }
         });
