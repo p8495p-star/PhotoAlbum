@@ -359,7 +359,7 @@ final class WebDavClient {
         }
         return new Request.Builder().url(target)
                 .header("Authorization", authorization)
-                .header("User-Agent", "MailCloud-TV/1.0");
+                .header("User-Agent", "MailCloud-TV/1.5.7");
     }
 
     private String resolveHref(String href) {
