@@ -1,14 +1,11 @@
 package ru.mailcloud.web;
 
-import org.w3c.dom.Document;
-import org.w3c.dom.Element;
-import org.w3c.dom.NodeList;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
-import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.SAXParserFactory;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -18,19 +15,19 @@ import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
+import org.xml.sax.SAXException;
+import org.xml.sax.helpers.DefaultHandler;
 
 final class WebDavClient {
     static final String DEFAULT_URL = "https://webdav.cloud.mail.ru/";
     private static final int TIMEOUT_MS = 25000;
-    private static final int MAX_FOLDERS = 10000;
-    private static final int MAX_MEDIA = 20000;
+    private static final int DATABASE_BATCH_SIZE = 300;
     private static final MediaType XML = MediaType.parse("application/xml; charset=utf-8");
     private final String baseUrl;
     private final String authorization;
@@ -41,7 +38,15 @@ final class WebDavClient {
             .build();
 
     interface Progress {
-        void onProgress(int folders, int files, String currentFolder);
+        void onProgress(int folders, long files, String currentFolder);
+    }
+
+    interface MediaSink {
+        void onBatch(List<MediaFile> batch) throws IOException;
+    }
+
+    private interface EntryConsumer {
+        void onEntry(Entry entry) throws IOException;
     }
 
     static final class MediaFile {
@@ -64,6 +69,7 @@ final class WebDavClient {
 
     private static final class Entry {
         String url;
+        String href;
         String name;
         boolean directory;
         long size;
@@ -78,45 +84,49 @@ final class WebDavClient {
     }
 
     void testConnection() throws IOException {
-        propfind(baseUrl);
+        propfind(baseUrl, entry -> { });
     }
 
-    ArrayList<MediaFile> scanIndex(Progress progress) throws IOException {
-        ArrayList<MediaFile> media = new ArrayList<>();
+    void scanIndex(MediaSink sink, Progress progress) throws IOException {
         ArrayDeque<String> folders = new ArrayDeque<>();
         Set<String> visited = new HashSet<>();
+        ArrayList<MediaFile> batch = new ArrayList<>(DATABASE_BATCH_SIZE);
+        final long[] mediaCount = new long[]{0L};
         folders.add(baseUrl);
         int folderCount = 0;
+
         while (!folders.isEmpty()) {
             String folder = folders.removeFirst();
             if (!visited.add(folder)) continue;
-            if (++folderCount > MAX_FOLDERS) {
-                throw new IOException("Слишком много папок. Ограничение сканирования: " + MAX_FOLDERS);
-            }
-            if (progress != null) progress.onProgress(folderCount, media.size(), folder);
-            ArrayList<Entry> entries = propfind(folder);
-            for (Entry entry : entries) {
+            folderCount++;
+            final int currentFolderCount = folderCount;
+            if (progress != null) progress.onProgress(currentFolderCount, mediaCount[0], folder);
+
+            propfind(folder, entry -> {
                 if (entry.directory) {
                     if (!entry.url.equals(folder) && isInsideRoot(entry.url)) folders.addLast(entry.url);
-                    continue;
+                    return;
                 }
+
                 String lower = entry.name.toLowerCase(Locale.ROOT);
                 boolean video = isVideo(lower);
-                if (!video && !isImage(lower)) continue;
+                if (!video && !isImage(lower)) return;
+                if (entry.modifiedAt <= 0L) return;
 
-                // Use the cloud modification timestamp for lazy calendar grouping.
-                // Do not download photo bodies just to inspect EXIF during the initial index.
-                if (entry.modifiedAt <= 0L) continue;
-                media.add(new MediaFile(entry.url, entry.name, video, entry.size,
+                batch.add(new MediaFile(entry.url, entry.name, video, entry.size,
                         entry.modifiedAt, entry.modifiedAt));
-                if (media.size() >= MAX_MEDIA) {
-                    throw new IOException("Слишком много медиафайлов. Ограничение: " + MAX_MEDIA);
+                mediaCount[0]++;
+                if (batch.size() >= DATABASE_BATCH_SIZE) {
+                    sink.onBatch(new ArrayList<>(batch));
+                    batch.clear();
                 }
-                if (progress != null) progress.onProgress(folderCount, media.size(), folder);
-            }
+                if (progress != null) {
+                    progress.onProgress(currentFolderCount, mediaCount[0], folder);
+                }
+            });
         }
-        Collections.sort(media, (a, b) -> Long.compare(b.dateTaken, a.dateTaken));
-        return media;
+
+        if (!batch.isEmpty()) sink.onBatch(new ArrayList<>(batch));
     }
 
     void delete(String fileUrl) throws IOException {
@@ -158,7 +168,7 @@ final class WebDavClient {
         return authorization;
     }
 
-    private ArrayList<Entry> propfind(String target) throws IOException {
+    private void propfind(String target, EntryConsumer consumer) throws IOException {
         String body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
                 "<d:propfind xmlns:d=\"DAV:\"><d:prop>" +
                 "<d:displayname/><d:getcontentlength/><d:getlastmodified/>" +
@@ -173,47 +183,108 @@ final class WebDavClient {
             int code = response.code();
             if (code != 207 && code != 200) throw new IOException(httpError(code));
             if (response.body() == null) throw new IOException("Пустой ответ WebDAV");
-            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+
+            SAXParserFactory factory = SAXParserFactory.newInstance();
             factory.setNamespaceAware(true);
             try {
                 factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
                 factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
                 factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+                factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
             } catch (Exception ignored) { }
-            Document document;
+
             try (InputStream input = response.body().byteStream()) {
-                document = factory.newDocumentBuilder().parse(input);
+                factory.newSAXParser().parse(input, new DefaultHandler() {
+                    private Entry current;
+                    private String activeField;
+                    private final StringBuilder fieldText = new StringBuilder();
+
+                    @Override
+                    public void startElement(String uri, String localName, String qName,
+                                             org.xml.sax.Attributes attributes) {
+                        String tag = localName == null || localName.isEmpty()
+                                ? stripPrefix(qName) : localName;
+                        if ("response".equals(tag)) {
+                            current = new Entry();
+                            activeField = null;
+                        } else if (current != null) {
+                            if ("collection".equals(tag)) current.directory = true;
+                            if ("href".equals(tag) || "displayname".equals(tag) ||
+                                    "getcontentlength".equals(tag) || "getlastmodified".equals(tag)) {
+                                activeField = tag;
+                                fieldText.setLength(0);
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void characters(char[] ch, int start, int length) {
+                        if (current != null && activeField != null) {
+                            fieldText.append(ch, start, length);
+                        }
+                    }
+
+                    @Override
+                    public void endElement(String uri, String localName, String qName) throws SAXException {
+                        String tag = localName == null || localName.isEmpty()
+                                ? stripPrefix(qName) : localName;
+                        if (current == null) return;
+
+                        if (activeField != null && tag.equals(activeField)) {
+                            String value = fieldText.toString().trim();
+                            if ("href".equals(activeField)) current.href = value;
+                            else if ("displayname".equals(activeField)) current.name = value;
+                            else if ("getcontentlength".equals(activeField)) {
+                                try { current.size = Long.parseLong(value); }
+                                catch (NumberFormatException ignored) { current.size = 0L; }
+                            } else if ("getlastmodified".equals(activeField)) {
+                                current.modifiedAt = parseHttpDate(value);
+                            }
+                            activeField = null;
+                            fieldText.setLength(0);
+                        }
+
+                        if ("response".equals(tag)) {
+                            if (current.href != null && !current.href.isEmpty()) {
+                                current.url = resolveHref(current.href);
+                                if (current.url != null) {
+                                    if (current.name == null || current.name.isEmpty()) {
+                                        try {
+                                            String path = new URL(current.url).getPath();
+                                            current.name = path.substring(path.lastIndexOf('/') + 1);
+                                        } catch (Exception ignored) {
+                                            current.name = "";
+                                        }
+                                    }
+                                    if (!current.name.isEmpty()) {
+                                        try {
+                                            consumer.onEntry(current);
+                                        } catch (IOException exception) {
+                                            throw new SAXException(exception);
+                                        }
+                                    }
+                                }
+                            }
+                            current = null;
+                            activeField = null;
+                        }
+                    }
+                });
+            } catch (SAXException exception) {
+                Exception nested = exception.getException();
+                if (nested instanceof IOException) throw (IOException) nested;
+                throw new IOException("Не удалось разобрать ответ WebDAV", exception);
             } catch (Exception exception) {
+                if (exception instanceof IOException) throw (IOException) exception;
                 throw new IOException("Не удалось разобрать ответ WebDAV", exception);
             }
-            NodeList responses = document.getElementsByTagNameNS("*", "response");
-            ArrayList<Entry> entries = new ArrayList<>();
-            for (int i = 0; i < responses.getLength(); i++) {
-                Element item = (Element) responses.item(i);
-                String href = textOf(item, "href");
-                if (href == null || href.trim().isEmpty()) continue;
-                String absolute = resolveHref(href.trim());
-                if (absolute == null) continue;
-                Element prop = firstElement(item, "prop");
-                if (prop == null) continue;
-                Entry entry = new Entry();
-                entry.url = absolute;
-                entry.name = textOf(prop, "displayname");
-                if (entry.name == null || entry.name.isEmpty()) {
-                    String path = new URL(absolute).getPath();
-                    entry.name = path.substring(path.lastIndexOf('/') + 1);
-                }
-                Element resourceType = firstElement(prop, "resourcetype");
-                entry.directory = resourceType != null &&
-                        resourceType.getElementsByTagNameNS("*", "collection").getLength() > 0;
-                String length = textOf(prop, "getcontentlength");
-                try { entry.size = length == null ? 0 : Long.parseLong(length.trim()); }
-                catch (NumberFormatException ignored) { entry.size = 0; }
-                entry.modifiedAt = parseHttpDate(textOf(prop, "getlastmodified"));
-                entries.add(entry);
-            }
-            return entries;
         }
+    }
+
+    private static String stripPrefix(String name) {
+        if (name == null) return "";
+        int colon = name.indexOf(':');
+        return colon >= 0 ? name.substring(colon + 1) : name;
     }
 
     private Request.Builder request(String target) throws IOException {

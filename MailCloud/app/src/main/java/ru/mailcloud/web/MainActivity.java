@@ -61,6 +61,7 @@ public class MainActivity extends Activity {
     private static final int TEXT = Color.WHITE;
     private static final int MUTED = Color.rgb(177, 190, 210);
     private static final String KEY_ALIAS = "mailcloud_tv_key";
+    private static final int MEDIA_PAGE_SIZE = 120;
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -82,6 +83,8 @@ public class MainActivity extends Activity {
     private boolean showingViewer;
     private WebDavClient.MediaFile currentViewer;
     private TextView pageTitle;
+    private int mediaPage;
+    private boolean hasMoreMedia;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -196,36 +199,36 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             try {
                 client.testConnection();
-
-                // The device index avoids walking the entire cloud on every app launch.
-                ArrayList<WebDavClient.MediaFile> cached = indexDatabase.loadAll();
-                if (!cached.isEmpty()) {
-                    media.clear();
-                    media.addAll(cached);
+                if (indexDatabase.isIndexComplete()) {
                     runOnUiThread(() -> {
                         if (!isFinishing()) {
                             selected.clear();
                             filter = "all";
+                            mediaPage = 0;
                             showLatestDay();
                         }
                     });
                     return;
                 }
 
-                runOnUiThread(() -> showProgress("Первичная индексация списка файлов…"));
-                ArrayList<WebDavClient.MediaFile> found = client.scanIndex((folders, files, folder) ->
-                        runOnUiThread(() -> {
-                            if (!isFinishing() && !showingViewer) {
-                                setProgressLabel("Папок: " + folders + " • медиа: " + files);
-                            }
-                        }));
-                indexDatabase.replaceAll(found);
-                media.clear();
-                media.addAll(found);
+                final String syncToken = java.util.UUID.randomUUID().toString();
+                indexDatabase.beginSync(syncToken);
+                runOnUiThread(() -> showProgress("Индексация метаданных облака…"));
+                client.scanIndex(
+                        batch -> indexDatabase.upsertBatch(batch, syncToken),
+                        (folders, files, folder) ->
+                                runOnUiThread(() -> {
+                                    if (!isFinishing() && !showingViewer) {
+                                        setProgressLabel("Папок: " + folders + " • медиа: " + files);
+                                    }
+                                }));
+                indexDatabase.finishSync(syncToken);
                 runOnUiThread(() -> {
                     if (!isFinishing()) {
                         selected.clear();
                         filter = "all";
+                        mediaPage = 0;
+                        media.clear();
                         showLatestDay();
                     }
                 });
@@ -238,11 +241,7 @@ public class MainActivity extends Activity {
     }
 
     private void showLatestDay() {
-        long latestTimestamp = 0L;
-        for (WebDavClient.MediaFile item : media) {
-            if (item.dateTaken > latestTimestamp) latestTimestamp = item.dateTaken;
-        }
-
+        long latestTimestamp = indexDatabase.getLatestTimestamp(filter);
         if (latestTimestamp > 0L) {
             Calendar latest = Calendar.getInstance();
             latest.setTimeInMillis(latestTimestamp);
@@ -250,8 +249,10 @@ public class MainActivity extends Activity {
             selectedMonth = latest.get(Calendar.MONTH) + 1;
             selectedDay = latest.get(Calendar.DAY_OF_MONTH);
             level = 3;
+            mediaPage = 0;
         } else {
             level = 0;
+            media.clear();
         }
         showCalendar();
     }
@@ -278,6 +279,8 @@ public class MainActivity extends Activity {
 
     private void showCalendar() {
         showingViewer = false;
+        if (level == 3) loadMediaPage();
+        else media.clear();
         root = newRoot();
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -361,6 +364,7 @@ public class MainActivity extends Activity {
         view.setOnClickListener(v -> {
             filter = value;
             selected.clear();
+            mediaPage = 0;
             showCalendar();
         });
         return view;
@@ -368,27 +372,19 @@ public class MainActivity extends Activity {
 
     private void renderCalendarLevel() {
         content.removeAllViews();
-        List<WebDavClient.MediaFile> visible = filteredMedia();
-        if (visible.isEmpty()) {
-            content.addView(text("Файлы не найдены. Проверь содержимое облака или обнови список.", 18, MUTED, false));
-            return;
-        }
-        if (level == 0) renderYears(visible);
-        else if (level == 1) renderMonths(visible);
-        else if (level == 2) renderDays(visible);
-        else renderMedia(visible);
+        if (level == 0) renderYears(indexDatabase.getYearCounts(filter));
+        else if (level == 1) renderMonths(indexDatabase.getMonthCounts(selectedYear, filter));
+        else if (level == 2) renderDays(indexDatabase.getDayCounts(selectedYear, selectedMonth, filter));
+        else renderMedia();
     }
 
-    private void renderYears(List<WebDavClient.MediaFile> items) {
-        LinkedHashMap<Integer, Integer> counts = new LinkedHashMap<>();
-        Calendar calendar = Calendar.getInstance();
-        for (WebDavClient.MediaFile item : items) {
-            calendar.setTimeInMillis(item.dateTaken);
-            int year = calendar.get(Calendar.YEAR);
-            counts.put(year, counts.containsKey(year) ? counts.get(year) + 1 : 1);
+    private void renderYears(Map<Integer, Long> counts) {
+        if (counts.isEmpty()) {
+            content.addView(text("В облаке пока нет медиафайлов.", 18, MUTED, false));
+            return;
         }
         ArrayList<View> cards = new ArrayList<>();
-        for (Map.Entry<Integer, Integer> entry : counts.entrySet()) {
+        for (Map.Entry<Integer, Long> entry : counts.entrySet()) {
             final int year = entry.getKey();
             TextView card = calendarCard(String.valueOf(year), entry.getValue() + " файлов");
             card.setOnClickListener(v -> {
@@ -401,20 +397,15 @@ public class MainActivity extends Activity {
         addGrid(cards, 3);
     }
 
-    private void renderMonths(List<WebDavClient.MediaFile> items) {
-        int[] counts = new int[13];
-        Calendar calendar = Calendar.getInstance();
-        for (WebDavClient.MediaFile item : items) {
-            calendar.setTimeInMillis(item.dateTaken);
-            if (calendar.get(Calendar.YEAR) == selectedYear) counts[calendar.get(Calendar.MONTH) + 1]++;
-        }
+    private void renderMonths(Map<Integer, Long> counts) {
         String[] names = {"", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
                 "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"};
         ArrayList<View> cards = new ArrayList<>();
         for (int month = 1; month <= 12; month++) {
-            if (counts[month] == 0) continue;
+            long count = counts.containsKey(month) ? counts.get(month) : 0L;
+            if (count == 0L) continue;
             final int chosen = month;
-            TextView card = calendarCard(names[month], counts[month] + " файлов");
+            TextView card = calendarCard(names[month], count + " файлов");
             card.setOnClickListener(v -> {
                 selectedMonth = chosen;
                 level = 2;
@@ -422,47 +413,73 @@ public class MainActivity extends Activity {
             });
             cards.add(card);
         }
-        addGrid(cards, 4);
+        if (cards.isEmpty()) content.addView(text("В этом году файлов нет.", 17, MUTED, false));
+        else addGrid(cards, 4);
     }
 
-    private void renderDays(List<WebDavClient.MediaFile> items) {
-        int[] counts = new int[32];
-        Calendar calendar = Calendar.getInstance();
-        for (WebDavClient.MediaFile item : items) {
-            calendar.setTimeInMillis(item.dateTaken);
-            if (calendar.get(Calendar.YEAR) == selectedYear &&
-                    calendar.get(Calendar.MONTH) + 1 == selectedMonth) {
-                counts[calendar.get(Calendar.DAY_OF_MONTH)]++;
-            }
-        }
+    private void renderDays(Map<Integer, Long> counts) {
         String monthName = new DateFormatSymbols(new Locale("ru")).getMonths()[selectedMonth - 1];
         ArrayList<View> cards = new ArrayList<>();
         for (int day = 1; day <= 31; day++) {
-            if (counts[day] == 0) continue;
+            long count = counts.containsKey(day) ? counts.get(day) : 0L;
+            if (count == 0L) continue;
             final int chosen = day;
-            TextView card = calendarCard(day + " " + monthName, counts[day] + " файлов");
+            TextView card = calendarCard(day + " " + monthName, count + " файлов");
             card.setOnClickListener(v -> {
                 selectedDay = chosen;
                 level = 3;
+                mediaPage = 0;
                 showCalendar();
             });
             cards.add(card);
         }
-        addGrid(cards, 4);
+        if (cards.isEmpty()) content.addView(text("В этом месяце файлов нет.", 17, MUTED, false));
+        else addGrid(cards, 4);
     }
 
-    private void renderMedia(List<WebDavClient.MediaFile> items) {
+    private void renderMedia() {
         ArrayList<View> cards = new ArrayList<>();
-        Calendar calendar = Calendar.getInstance();
-        for (WebDavClient.MediaFile item : items) {
-            calendar.setTimeInMillis(item.dateTaken);
-            if (calendar.get(Calendar.YEAR) != selectedYear ||
-                    calendar.get(Calendar.MONTH) + 1 != selectedMonth ||
-                    calendar.get(Calendar.DAY_OF_MONTH) != selectedDay) continue;
-            cards.add(mediaCard(item));
+        for (WebDavClient.MediaFile item : media) cards.add(mediaCard(item));
+        if (cards.isEmpty() && mediaPage == 0) {
+            content.addView(text("В этот день файлов нет.", 17, MUTED, false));
+        } else if (!cards.isEmpty()) {
+            addGrid(cards, 4);
         }
-        if (cards.isEmpty()) content.addView(text("В этот день файлов нет.", 17, MUTED, false));
-        else addGrid(cards, 4);
+        if (hasMoreMedia) {
+            TextView more = calendarCard("Показать ещё", "Следующие " + MEDIA_PAGE_SIZE + " файлов");
+            more.setOnClickListener(v -> {
+                mediaPage++;
+                showCalendar();
+            });
+            LinearLayout.LayoutParams lp = matchWrap();
+            lp.topMargin = dp(8);
+            content.addView(more, lp);
+        }
+    }
+
+    private void loadMediaPage() {
+        Calendar start = Calendar.getInstance();
+        start.set(Calendar.YEAR, selectedYear);
+        start.set(Calendar.MONTH, selectedMonth - 1);
+        start.set(Calendar.DAY_OF_MONTH, selectedDay);
+        start.set(Calendar.HOUR_OF_DAY, 0);
+        start.set(Calendar.MINUTE, 0);
+        start.set(Calendar.SECOND, 0);
+        start.set(Calendar.MILLISECOND, 0);
+        long from = start.getTimeInMillis();
+        Calendar end = (Calendar) start.clone();
+        end.add(Calendar.DAY_OF_MONTH, 1);
+        long to = end.getTimeInMillis();
+
+        long total = indexDatabase.countFiles(from, to, filter);
+        long offset = (long) mediaPage * MEDIA_PAGE_SIZE;
+        if (offset >= total && mediaPage > 0) {
+            mediaPage = (int) ((total - 1L) / MEDIA_PAGE_SIZE);
+            offset = (long) mediaPage * MEDIA_PAGE_SIZE;
+        }
+        media.clear();
+        media.addAll(indexDatabase.loadFiles(from, to, filter, MEDIA_PAGE_SIZE, offset));
+        hasMoreMedia = offset + media.size() < total;
     }
 
     private View mediaCard(WebDavClient.MediaFile item) {
@@ -752,34 +769,26 @@ public class MainActivity extends Activity {
         showProgress("Обновляю индекс облака…");
         worker.execute(() -> {
             try {
-                ArrayList<WebDavClient.MediaFile> found = client.scanIndex((folders, files, folder) ->
-                        runOnUiThread(() -> {
-                            if (!isFinishing()) {
-                                setProgressLabel("Папок: " + folders + " • медиа: " + files);
-                            }
-                        }));
-                indexDatabase.replaceAll(found);
-                media.clear();
-                media.addAll(found);
+                final String syncToken = java.util.UUID.randomUUID().toString();
+                indexDatabase.beginSync(syncToken);
+                client.scanIndex(
+                        batch -> indexDatabase.upsertBatch(batch, syncToken),
+                        (folders, files, folder) ->
+                                runOnUiThread(() -> {
+                                    if (!isFinishing()) {
+                                        setProgressLabel("Папок: " + folders + " • медиа: " + files);
+                                    }
+                                }));
+                indexDatabase.finishSync(syncToken);
                 runOnUiThread(() -> {
                     selected.clear();
+                    mediaPage = 0;
                     showLatestDay();
                 });
             } catch (Exception exception) {
                 runOnUiThread(() -> showLogin("Не удалось обновить облако: " + exception.getMessage()));
             }
         });
-    }
-
-    private List<WebDavClient.MediaFile> filteredMedia() {
-        ArrayList<WebDavClient.MediaFile> list = new ArrayList<>();
-        for (WebDavClient.MediaFile item : media) {
-            if ("photos".equals(filter) && item.video) continue;
-            if ("videos".equals(filter) && !item.video) continue;
-            list.add(item);
-        }
-        Collections.sort(list, (a, b) -> Long.compare(b.dateTaken, a.dateTaken));
-        return list;
     }
 
     private String levelTitle() {
