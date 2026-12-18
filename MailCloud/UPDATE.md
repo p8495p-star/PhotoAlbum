@@ -1,0 +1,44 @@
+# MailCloud in-app updates
+
+MailCloud checks GitHub Releases for tags named `mailcloud-vX.Y.Z` and downloads the asset `MailCloud-TV.apk`.
+The APK is checked against the GitHub release asset size and SHA-256 digest before the Android installer is opened.
+
+## One-time release signing setup
+
+Android only accepts an in-place update when the new APK is signed with the same certificate as the installed APK. Keep the release keystore private and back it up securely. Do not commit it to Git.
+
+Generate the long-lived keystore on a trusted Windows PC (keep the passwords safe):
+
+```powershell
+keytool -genkeypair -v -keystore mailcloud-release.jks -alias mailcloud -keyalg RSA -keysize 2048 -validity 10000
+```
+
+Encode it for the GitHub Actions secret:
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD\mailcloud-release.jks")) | Set-Clipboard
+```
+
+In GitHub repository Settings → Secrets and variables → Actions, create these repository secrets:
+- `MAILCLOUD_KEYSTORE_BASE64`: the Base64 value copied to the clipboard.
+- `MAILCLOUD_KEYSTORE_PASSWORD`: the keystore password.
+- `MAILCLOUD_KEY_ALIAS`: `mailcloud`.
+- `MAILCLOUD_KEY_PASSWORD`: the key password.
+
+## Publish an update
+
+The MailCloud TV player uses AndroidX Media3 ExoPlayer with the OkHttp data source and the same WebDAV authorization header for range requests. Video thumbnails are extracted from a real video frame with `MediaMetadataRetriever`; the video file is not downloaded just to create its thumbnail.
+
+
+Increase ``versionCode` and `versionName` in `MailCloud/app/build.gradle`, commit the change, then push a tag pointing to that commit, for example:
+
+```bash
+git tag mailcloud-v1.5.1
+git push origin mailcloud-v1.5.1
+```
+
+The `Publish MailCloud release` workflow builds a signed APK and attaches it to the matching GitHub Release as `MailCloud-TV.apk`. The app's update button then detects it.
+
+## Important migration note
+
+The previously distributed GitHub Actions debug APKs were signed with temporary runner-generated debug keys. A stable release-signed APK cannot update those installations in place. The first move from a debug APK to the release channel requires uninstalling the old app and installing the first signed release APK once. This removes the app's local data and saved login; subsequent releases signed with the same keystore install as normal updates.
