@@ -3,6 +3,8 @@ package ru.mailcloud.web;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.ContentValues;
+import android.content.SharedPreferences;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -12,12 +14,15 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.provider.MediaStore;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.text.InputType;
+import android.webkit.MimeTypeMap;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.TextureView;
@@ -29,6 +34,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -51,6 +57,7 @@ import okhttp3.Response;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
@@ -89,6 +96,7 @@ public class MainActivity extends Activity {
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
 
     private static final long SLIDESHOW_INTERVAL_MS = 3000L;
+    private static final long RADIO_LONG_PRESS_MS = 550L;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService thumbnails = Executors.newFixedThreadPool(3);
@@ -100,6 +108,7 @@ public class MainActivity extends Activity {
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Random transitionRandom = new Random();
     private final Runnable slideshowAdvanceRunnable = this::advanceSlideshow;
+    private final Runnable radioLongPressRunnable = this::handleRadioLongPress;
     private final OkHttpClient radioHttpClient = new OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
@@ -122,6 +131,9 @@ public class MainActivity extends Activity {
     private boolean radioPlayRequested;
     private boolean radioLoading;
     private boolean radioStationsLoaded;
+    private boolean radioKeyPressed;
+    private boolean radioLongPressTriggered;
+    private boolean downloadInProgress;
     private int radioStationIndex;
     private long radioRequestToken;
     private ExoPlayer radioPlayer;
@@ -143,11 +155,13 @@ public class MainActivity extends Activity {
     private TextView viewerRadioPreviousAction;
     private TextView viewerRadioToggleAction;
     private TextView viewerRadioNextAction;
+    private TextView viewerDownloadAction;
     private TextView viewerDeleteAction;
     private FrameLayout viewerMediaContainer;
     private int currentViewerRotation;
     private boolean viewerToolbarVisible;
     private AlertDialog viewerDeleteDialog;
+    private AlertDialog radioStationDialog;
     private TextView pageTitle;
     private int mediaPage;
     private boolean hasMoreMedia;
@@ -311,6 +325,11 @@ public class MainActivity extends Activity {
     }
 
     private void showLatestDay() {
+        if (restoreSavedGalleryPosition()) {
+            showCalendar();
+            return;
+        }
+        filter = "all";
         long latestTimestamp = indexDatabase.getLatestTimestamp(filter);
         if (latestTimestamp > 0L) {
             Calendar latest = Calendar.getInstance();
@@ -371,6 +390,52 @@ public class MainActivity extends Activity {
         root.addView(page, new LinearLayout.LayoutParams(-1, -1));
         renderCalendarLevel();
         restoreGalleryPosition();
+        persistGalleryPosition();
+    }
+
+    private boolean restoreSavedGalleryPosition() {
+        SharedPreferences preferences = getPreferences(Context.MODE_PRIVATE);
+        int year = preferences.getInt("last_gallery_year", 0);
+        int month = preferences.getInt("last_gallery_month", 0);
+        int day = preferences.getInt("last_gallery_day", 0);
+        if (year <= 0 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+
+        filter = preferences.getString("last_gallery_filter", "all");
+        selectedYear = year;
+        selectedMonth = month;
+        selectedDay = day;
+        level = 3;
+        mediaPage = Math.max(0, preferences.getInt("last_gallery_page", 0));
+        galleryScrollY = Math.max(0, preferences.getInt("last_gallery_scroll_y", 0));
+        galleryFocusUrl = preferences.getString("last_gallery_focus_url", null);
+
+        long[] bounds = selectedDayBounds();
+        if (indexDatabase.countFiles(bounds[0], bounds[1], filter) <= 0L) {
+            galleryFocusUrl = null;
+            mediaPage = 0;
+            galleryScrollY = 0;
+            return false;
+        }
+        return true;
+    }
+
+    private void persistGalleryPosition() {
+        if (galleryScrollView != null && level == 3) {
+            galleryScrollY = galleryScrollView.getScrollY();
+        }
+        if (selectedYear <= 0 || selectedMonth <= 0 || selectedDay <= 0) return;
+
+        String focusUrl = showingViewer && currentViewer != null
+                ? currentViewer.url : galleryFocusUrl;
+        SharedPreferences.Editor editor = getPreferences(Context.MODE_PRIVATE).edit()
+                .putInt("last_gallery_year", selectedYear)
+                .putInt("last_gallery_month", selectedMonth)
+                .putInt("last_gallery_day", selectedDay)
+                .putString("last_gallery_filter", filter)
+                .putInt("last_gallery_page", mediaPage)
+                .putInt("last_gallery_scroll_y", galleryScrollY);
+        if (focusUrl != null) editor.putString("last_gallery_focus_url", focusUrl);
+        editor.apply();
     }
 
     private void rememberGalleryState(String url) {
@@ -378,6 +443,7 @@ public class MainActivity extends Activity {
             galleryScrollY = galleryScrollView.getScrollY();
         }
         if (url != null) galleryFocusUrl = url;
+        persistGalleryPosition();
     }
 
     private void restoreGalleryPosition() {
