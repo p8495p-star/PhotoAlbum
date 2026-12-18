@@ -330,6 +330,7 @@ public class MainActivity extends Activity {
             TextView back = text("‹", 34, TEXT, true);
             back.setGravity(Gravity.CENTER);
             back.setFocusable(true);
+            applyFocusStyle(back, PANEL, 0xFF315783, 10);
             bar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
             back.setOnClickListener(v -> {
                 selected.clear();
@@ -382,6 +383,10 @@ public class MainActivity extends Activity {
         view.setPadding(dp(18), dp(10), dp(18), dp(10));
         view.setBackground(round(filter.equals(value) ? ACCENT : PANEL, 18));
         view.setFocusable(true);
+        applyFocusStyle(view,
+                filter.equals(value) ? ACCENT : PANEL,
+                filter.equals(value) ? 0xFF347DD0 : 0xFF315783,
+                18);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
         lp.rightMargin = dp(9);
         view.setLayoutParams(lp);
@@ -497,6 +502,12 @@ public class MainActivity extends Activity {
         long to = end.getTimeInMillis();
 
         long total = indexDatabase.countFiles(from, to, filter);
+        if (total <= 0L) {
+            mediaPage = 0;
+            media.clear();
+            hasMoreMedia = false;
+            return;
+        }
         long offset = (long) mediaPage * MEDIA_PAGE_SIZE;
         if (offset >= total && mediaPage > 0) {
             mediaPage = (int) ((total - 1L) / MEDIA_PAGE_SIZE);
@@ -512,6 +523,11 @@ public class MainActivity extends Activity {
         card.setBackground(round(selected.contains(item.url) ? ACCENT : PANEL, 12));
         card.setFocusable(true);
         card.setClickable(true);
+        boolean itemSelected = selected.contains(item.url);
+        applyFocusStyle(card,
+                itemSelected ? ACCENT : PANEL,
+                itemSelected ? 0xFF347DD0 : 0xFF315783,
+                12);
         LinearLayout inner = new LinearLayout(this);
         inner.setOrientation(LinearLayout.VERTICAL);
         inner.setPadding(dp(5), dp(5), dp(5), dp(5));
@@ -616,7 +632,7 @@ public class MainActivity extends Activity {
 
             Map<String, String> headers = new HashMap<>();
             headers.put("Authorization", client.authorizationHeader());
-            headers.put("User-Agent", "MailCloud-TV/1.5.2");
+            headers.put("User-Agent", "MailCloud-TV/1.5.3");
 
             OkHttpClient playbackHttp = new OkHttpClient.Builder()
                     .connectTimeout(30, TimeUnit.SECONDS)
@@ -628,7 +644,7 @@ public class MainActivity extends Activity {
                     .build();
 
             DataSource.Factory dataSourceFactory = new OkHttpDataSource.Factory(playbackHttp)
-                    .setUserAgent("MailCloud-TV/1.5.2")
+                    .setUserAgent("MailCloud-TV/1.5.3")
                     .setDefaultRequestProperties(headers);
             DefaultMediaSourceFactory mediaSourceFactory =
                     new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory);
@@ -807,10 +823,15 @@ public class MainActivity extends Activity {
         viewerDeleteDialog = dialog;
         dialog.setOnShowListener(ignored -> {
             Button ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            Button cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
             if (ok != null) {
                 ok.setFocusable(true);
                 ok.setFocusableInTouchMode(true);
+                applyFocusStyle(ok, 0xFF35465F, 0xFF315783, 8);
                 ok.requestFocus();
+            }
+            if (cancel != null) {
+                applyFocusStyle(cancel, 0xFF35465F, 0xFF315783, 8);
             }
         });
         dialog.setOnDismissListener(ignored -> {
@@ -880,6 +901,12 @@ public class MainActivity extends Activity {
     }
 
     private void deleteFiles(List<String> urls) {
+        final boolean wasViewerDeletion = showingViewer
+                && currentViewer != null
+                && urls.contains(currentViewer.url);
+        final int deletedViewerIndex = currentViewerIndex;
+        final String deletedViewerUrl = wasViewerDeletion ? currentViewer.url : null;
+
         showingViewer = false;
         clearViewerReferences();
         releaseVideoPlayer();
@@ -903,7 +930,50 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 if (isFinishing()) return;
                 selected.clear();
-                showingViewer = false;
+
+                if (wasViewerDeletion) {
+                    int oldPage = mediaPage;
+                    loadMediaPage();
+
+                    if (count == 0 && deletedViewerUrl != null) {
+                        for (int i = 0; i < media.size(); i++) {
+                            if (deletedViewerUrl.equals(media.get(i).url)) {
+                                Toast.makeText(this,
+                                        "Не удалось удалить файл: " + lastError,
+                                        Toast.LENGTH_LONG).show();
+                                openViewer(media.get(i));
+                                return;
+                            }
+                        }
+                    }
+
+                    if (media.isEmpty() && mediaPage > 0) {
+                        mediaPage--;
+                        loadMediaPage();
+                    }
+
+                    if (!media.isEmpty()) {
+                        int nextIndex;
+                        if (mediaPage < oldPage) {
+                            nextIndex = media.size() - 1;
+                        } else {
+                            nextIndex = Math.min(
+                                    Math.max(0, deletedViewerIndex),
+                                    media.size() - 1);
+                        }
+
+                        if (lastError != null) {
+                            Toast.makeText(this,
+                                    "Удалено: " + count + ". Ошибка: " + lastError,
+                                    Toast.LENGTH_LONG).show();
+                        } else {
+                            Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
+                        }
+                        openViewer(media.get(nextIndex));
+                        return;
+                    }
+                }
+
                 if (lastError != null) {
                     Toast.makeText(this, "Удалено: " + count + ". Ошибка: " + lastError, Toast.LENGTH_LONG).show();
                 } else {
@@ -1080,6 +1150,7 @@ public class MainActivity extends Activity {
         card.setBackground(round(PANEL, 14));
         card.setFocusable(true);
         card.setClickable(true);
+        applyFocusStyle(card, PANEL, 0xFF315783, 14);
         return card;
     }
 
@@ -1110,12 +1181,33 @@ public class MainActivity extends Activity {
         return view;
     }
 
+    private void applyFocusStyle(View view, int normalColor, int focusedColor, int radius) {
+        view.setFocusable(true);
+        view.setOnFocusChangeListener((focusedView, hasFocus) -> {
+            GradientDrawable background = new GradientDrawable();
+            background.setColor(hasFocus ? focusedColor : normalColor);
+            background.setCornerRadius(dp(radius));
+            background.setStroke(
+                    dp(hasFocus ? 3 : 1),
+                    hasFocus ? 0xFFB8DCFF : 0xFF46566F);
+            focusedView.setBackground(background);
+            focusedView.setElevation(hasFocus ? dp(6) : 0f);
+        });
+
+        GradientDrawable initial = new GradientDrawable();
+        initial.setColor(normalColor);
+        initial.setCornerRadius(dp(radius));
+        initial.setStroke(dp(1), 0xFF46566F);
+        view.setBackground(initial);
+    }
+
     private TextView toolbarAction(String value) {
         TextView view = text(value, 14, TEXT, true);
         view.setGravity(Gravity.CENTER);
         view.setPadding(dp(12), dp(8), dp(12), dp(8));
         view.setBackground(round(0xFF35465F, 10));
         view.setFocusable(true);
+        applyFocusStyle(view, 0xFF35465F, 0xFF315783, 10);
         return view;
     }
 
@@ -1127,6 +1219,7 @@ public class MainActivity extends Activity {
         button.setAllCaps(false);
         button.setBackground(round(ACCENT, 12));
         button.setFocusable(true);
+        applyFocusStyle(button, ACCENT, 0xFF347DD0, 12);
         return button;
     }
 
