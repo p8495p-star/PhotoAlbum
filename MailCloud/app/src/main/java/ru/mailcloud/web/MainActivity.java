@@ -95,7 +95,9 @@ public class MainActivity extends Activity {
     private static final int MEDIA_PAGE_SIZE = 120;
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
 
-    private static final long PHOTO_SLIDESHOW_INTERVAL_MS = 3000L;
+    private static final int DEFAULT_SLIDESHOW_INTERVAL_SECONDS = 3;
+    private static final int[] SLIDESHOW_INTERVAL_OPTIONS_SECONDS = {3, 5, 7, 10, 15};
+    private static final String PREF_SLIDESHOW_INTERVAL_SECONDS = "slideshow_interval_seconds";
     private static final long RADIO_LONG_PRESS_MS = 550L;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -109,6 +111,7 @@ public class MainActivity extends Activity {
     private final Random transitionRandom = new Random();
     private final Runnable slideshowAdvanceRunnable = this::advanceSlideshow;
     private final Runnable radioLongPressRunnable = this::handleRadioLongPress;
+    private final Runnable slideshowLongPressRunnable = this::handleSlideshowLongPress;
     private final OkHttpClient radioHttpClient = new OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
@@ -133,6 +136,8 @@ public class MainActivity extends Activity {
     private boolean radioStationsLoaded;
     private boolean radioKeyPressed;
     private boolean radioLongPressTriggered;
+    private boolean slideshowKeyPressed;
+    private boolean slideshowLongPressTriggered;
     private boolean downloadInProgress;
     private boolean currentViewerMediaReady;
     private String slideshowScheduledMediaUrl;
@@ -164,6 +169,7 @@ public class MainActivity extends Activity {
     private boolean viewerToolbarVisible;
     private AlertDialog viewerDeleteDialog;
     private AlertDialog radioStationDialog;
+    private AlertDialog slideshowSpeedDialog;
     private TextView pageTitle;
     private int mediaPage;
     private boolean hasMoreMedia;
@@ -801,6 +807,10 @@ public class MainActivity extends Activity {
         viewerSlideshowAction = compactToolbarAction("▶ Слайд");
         bar.addView(viewerSlideshowAction);
         viewerSlideshowAction.setOnClickListener(v -> toggleSlideshow());
+        viewerSlideshowAction.setOnLongClickListener(v -> {
+            showSlideshowSpeedDialog();
+            return true;
+        });
 
         viewerRadioPreviousAction = compactToolbarAction("◀ Радио");
         bar.addView(viewerRadioPreviousAction);
@@ -833,7 +843,7 @@ public class MainActivity extends Activity {
         page.addView(viewerMediaContainer, new LinearLayout.LayoutParams(-1, 0, 1));
 
         if (item.video) {
-            videoPlayerView = createVideoPlayerView(currentViewerRotation != 0 || slideshowActive);
+            videoPlayerView = createVideoPlayerView(currentViewerRotation != 0);
             viewerContent = videoPlayerView;
             viewerMediaContainer.addView(videoPlayerView,
                     new FrameLayout.LayoutParams(-1, -1));
@@ -973,17 +983,17 @@ public class MainActivity extends Activity {
     private void onViewerMediaReady(View view) {
         if (!showingViewer || currentViewer == null) return;
         currentViewerMediaReady = true;
-        if (currentViewerNeedsTransition) {
-            applySlideshowTransition(view);
-            currentViewerNeedsTransition = false;
-        }
+        applyViewerTransitionIfNeeded(view);
         scheduleSlideshowAdvance();
     }
 
     private void updateVideoSurfaceForRotation() {
         if (videoPlayer == null || videoPlayerView == null || viewerMediaContainer == null) return;
 
-        boolean shouldUseTexture = currentViewerRotation != 0 || slideshowActive;
+        // TextureView is required only for manual rotation. Using it just because
+        // slideshow is active adds composition overhead and can stutter video.
+        // Keep the efficient SurfaceView for unrotated playback.
+        boolean shouldUseTexture = currentViewerRotation != 0;
         boolean currentlyUsesTexture =
                 videoPlayerView.getVideoSurfaceView() instanceof TextureView;
         if (shouldUseTexture == currentlyUsesTexture) return;
@@ -1003,11 +1013,20 @@ public class MainActivity extends Activity {
         if (currentViewerNeedsTransition) {
             replacement.post(() -> {
                 if (viewerContent == replacement && currentViewerNeedsTransition) {
-                    applySlideshowTransition(replacement);
-                    currentViewerNeedsTransition = false;
+                    applyViewerTransitionIfNeeded(replacement);
                 }
             });
         }
+    }
+
+    private void applyViewerTransitionIfNeeded(View view) {
+        if (!currentViewerNeedsTransition) return;
+        // Animated transforms on a video surface compete with video composition.
+        // Keep animated slideshow transitions for photos only.
+        if (currentViewer != null && !currentViewer.video) {
+            applySlideshowTransition(view);
+        }
+        currentViewerNeedsTransition = false;
     }
 
     private void rotateViewerItem() {
@@ -1072,6 +1091,17 @@ public class MainActivity extends Activity {
                 || keyCode == KeyEvent.KEYCODE_ENTER
                 || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
 
+        if (showingViewer && slideshowKeyPressed && radioPlayKey) {
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                uiHandler.removeCallbacks(slideshowLongPressRunnable);
+                boolean wasLongPress = slideshowLongPressTriggered;
+                slideshowKeyPressed = false;
+                slideshowLongPressTriggered = false;
+                if (!wasLongPress) toggleSlideshow();
+            }
+            return true;
+        }
+
         if (showingViewer && radioKeyPressed && radioPlayKey) {
             if (event.getAction() == KeyEvent.ACTION_UP) {
                 uiHandler.removeCallbacks(radioLongPressRunnable);
@@ -1083,11 +1113,26 @@ public class MainActivity extends Activity {
             return true;
         }
 
+        if (showingViewer && slideshowSpeedDialog != null && slideshowSpeedDialog.isShowing()) {
+            return super.dispatchKeyEvent(event);
+        }
         if (showingViewer && radioStationDialog != null && radioStationDialog.isShowing()) {
             return super.dispatchKeyEvent(event);
         }
         if (showingViewer && viewerDeleteDialog != null && viewerDeleteDialog.isShowing()) {
             return super.dispatchKeyEvent(event);
+        }
+
+        if (showingViewer && viewerToolbarVisible
+                && viewerSlideshowAction != null
+                && viewerSlideshowAction.isFocused()
+                && radioPlayKey
+                && event.getAction() == KeyEvent.ACTION_DOWN) {
+            slideshowKeyPressed = true;
+            slideshowLongPressTriggered = false;
+            uiHandler.removeCallbacks(slideshowLongPressRunnable);
+            uiHandler.postDelayed(slideshowLongPressRunnable, RADIO_LONG_PRESS_MS);
+            return true;
         }
 
         if (showingViewer && viewerToolbarVisible
@@ -1654,6 +1699,76 @@ public class MainActivity extends Activity {
         showRadioStationDialog();
     }
 
+    private void handleSlideshowLongPress() {
+        if (!slideshowKeyPressed || !showingViewer || !viewerToolbarVisible
+                || viewerSlideshowAction == null || !viewerSlideshowAction.isFocused()) return;
+        slideshowLongPressTriggered = true;
+        showSlideshowSpeedDialog();
+    }
+
+    private int getSlideshowIntervalSeconds() {
+        SharedPreferences preferences = getPreferences(Context.MODE_PRIVATE);
+        int saved = preferences.getInt(
+                PREF_SLIDESHOW_INTERVAL_SECONDS, DEFAULT_SLIDESHOW_INTERVAL_SECONDS);
+        for (int option : SLIDESHOW_INTERVAL_OPTIONS_SECONDS) {
+            if (option == saved) return saved;
+        }
+        return DEFAULT_SLIDESHOW_INTERVAL_SECONDS;
+    }
+
+    private void showSlideshowSpeedDialog() {
+        if (!showingViewer || (slideshowSpeedDialog != null && slideshowSpeedDialog.isShowing())) {
+            return;
+        }
+
+        String[] labels = new String[SLIDESHOW_INTERVAL_OPTIONS_SECONDS.length];
+        int selectedIndex = 0;
+        int currentSeconds = getSlideshowIntervalSeconds();
+        for (int i = 0; i < SLIDESHOW_INTERVAL_OPTIONS_SECONDS.length; i++) {
+            int seconds = SLIDESHOW_INTERVAL_OPTIONS_SECONDS[i];
+            labels[i] = seconds + (seconds == 3 ? " секунды" : " секунд");
+            if (seconds == currentSeconds) selectedIndex = i;
+        }
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Скорость слайдшоу")
+                .setSingleChoiceItems(labels, selectedIndex, (opened, which) -> {
+                    int seconds = SLIDESHOW_INTERVAL_OPTIONS_SECONDS[which];
+                    getPreferences(Context.MODE_PRIVATE).edit()
+                            .putInt(PREF_SLIDESHOW_INTERVAL_SECONDS, seconds)
+                            .apply();
+
+                    // Apply the new interval immediately to the current photo.
+                    // A video already playing is never interrupted by this setting.
+                    if (slideshowActive && showingViewer && currentViewer != null
+                            && !currentViewer.video) {
+                        uiHandler.removeCallbacks(slideshowAdvanceRunnable);
+                        slideshowScheduledMediaUrl = null;
+                        scheduleSlideshowAdvance();
+                    }
+                    Toast.makeText(this, "Интервал слайдшоу: " + seconds + " с",
+                            Toast.LENGTH_SHORT).show();
+                    opened.dismiss();
+                })
+                .setNegativeButton("Закрыть", (opened, which) -> opened.dismiss())
+                .create();
+        slideshowSpeedDialog = dialog;
+        dialog.setOnShowListener(ignored -> {
+            ListView list = dialog.getListView();
+            if (list != null) {
+                list.setSelection(selectedIndex);
+                list.requestFocus();
+            }
+        });
+        dialog.setOnDismissListener(ignored -> {
+            if (slideshowSpeedDialog == dialog) slideshowSpeedDialog = null;
+            if (showingViewer && viewerSlideshowAction != null && viewerToolbarVisible) {
+                viewerSlideshowAction.requestFocus();
+            }
+        });
+        dialog.show();
+    }
+
     private void showRadioStationDialog() {
         if (!showingViewer || (radioStationDialog != null && radioStationDialog.isShowing())) return;
         loadRadioStations();
@@ -1765,14 +1880,14 @@ public class MainActivity extends Activity {
                 || !currentViewerMediaReady || currentViewer.video) return;
 
         // A video can report another rendered-first-frame event after its
-        // SurfaceView/TextureView is recreated. Do not restart the 3-second
-        // timer for the same item on those callbacks.
+        // surface is recreated. Do not restart the timer for the same item.
         String mediaUrl = currentViewer.url;
         if (mediaUrl.equals(slideshowScheduledMediaUrl)) return;
 
         uiHandler.removeCallbacks(slideshowAdvanceRunnable);
         slideshowScheduledMediaUrl = mediaUrl;
-        uiHandler.postDelayed(slideshowAdvanceRunnable, PHOTO_SLIDESHOW_INTERVAL_MS);
+        uiHandler.postDelayed(slideshowAdvanceRunnable,
+                getSlideshowIntervalSeconds() * 1000L);
     }
 
     private void advanceSlideshowAfterVideo() {
