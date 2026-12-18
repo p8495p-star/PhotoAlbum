@@ -12,6 +12,8 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -21,6 +23,7 @@ import android.view.KeyEvent;
 import android.view.TextureView;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.animation.AccelerateDecelerateInterpolator;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -43,8 +46,12 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.ui.PlayerView;
 
 import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
 
 import java.io.File;
+import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.text.DateFormatSymbols;
@@ -58,6 +65,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.Random;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -78,15 +88,42 @@ public class MainActivity extends Activity {
     private static final int MEDIA_PAGE_SIZE = 120;
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
 
+    private static final long SLIDESHOW_INTERVAL_MS = 3000L;
+
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService thumbnails = Executors.newFixedThreadPool(3);
+    private final ExecutorService radioWorker = Executors.newSingleThreadExecutor();
     private final ArrayList<WebDavClient.MediaFile> media = new ArrayList<>();
     private final Set<String> selected = new HashSet<>();
+    private final Map<String, View> mediaCardViews = new HashMap<>();
+    private final ArrayList<RadioStation> radioStations = new ArrayList<>();
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Random transitionRandom = new Random();
+    private final Runnable slideshowAdvanceRunnable = this::advanceSlideshow;
+    private final OkHttpClient radioHttpClient = new OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build();
     private WebDavClient client;
     private MediaIndexDatabase indexDatabase;
     private File pendingUpdateFile;
     private LinearLayout root;
     private LinearLayout content;
+    private ScrollView galleryScrollView;
+    private int galleryScrollY;
+    private String galleryFocusUrl;
+    private boolean slideshowActive;
+    private boolean slideshowTransitionPending;
+    private boolean currentViewerNeedsTransition;
+    private boolean radioPlayRequested;
+    private boolean radioStationsLoaded;
+    private int radioStationIndex;
+    private long radioRequestToken;
+    private ExoPlayer radioPlayer;
     private String email = "";
     private String password = "";
     private String filter = "all";
@@ -97,10 +134,14 @@ public class MainActivity extends Activity {
     private boolean showingViewer;
     private WebDavClient.MediaFile currentViewer;
     private int currentViewerIndex = -1;
-    private FrameLayout viewerToolbar;
+    private LinearLayout viewerToolbar;
     private View viewerContent;
     private TextView viewerBackAction;
     private TextView viewerRotateAction;
+    private TextView viewerSlideshowAction;
+    private TextView viewerRadioPreviousAction;
+    private TextView viewerRadioToggleAction;
+    private TextView viewerRadioNextAction;
     private TextView viewerDeleteAction;
     private FrameLayout viewerMediaContainer;
     private int currentViewerRotation;
@@ -123,6 +164,8 @@ public class MainActivity extends Activity {
                 View.SYSTEM_UI_FLAG_FULLSCREEN |
                 View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         indexDatabase = new MediaIndexDatabase(this);
+        radioStationIndex = getPreferences(Context.MODE_PRIVATE).getInt("radio_index", 0);
+        loadRadioStations();
         email = getPreferences(Context.MODE_PRIVATE).getString("email", "");
         password = decrypt(getPreferences(Context.MODE_PRIVATE).getString("password", ""));
         showLogin(null);
@@ -307,6 +350,8 @@ public class MainActivity extends Activity {
         releaseVideoPlayer();
         showingViewer = false;
         clearViewerReferences();
+        mediaCardViews.clear();
+        galleryScrollView = null;
         if (level == 3) loadMediaPage();
         else media.clear();
         root = newRoot();
@@ -318,11 +363,41 @@ public class MainActivity extends Activity {
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(18), dp(12), dp(18), dp(28));
         ScrollView scroll = new ScrollView(this);
+        galleryScrollView = scroll;
         scroll.setFillViewport(false);
         scroll.addView(content);
         page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         root.addView(page, new LinearLayout.LayoutParams(-1, -1));
         renderCalendarLevel();
+        restoreGalleryPosition();
+    }
+
+    private void rememberGalleryState(String url) {
+        if (galleryScrollView != null && level == 3) {
+            galleryScrollY = galleryScrollView.getScrollY();
+        }
+        if (url != null) galleryFocusUrl = url;
+    }
+
+    private void restoreGalleryPosition() {
+        if (level != 3 || galleryScrollView == null) return;
+        ScrollView expectedScroll = galleryScrollView;
+        expectedScroll.post(() -> {
+            if (galleryScrollView != expectedScroll || content == null) return;
+            int maxScroll = Math.max(0, content.getHeight() - expectedScroll.getHeight());
+            expectedScroll.scrollTo(0, Math.min(galleryScrollY, maxScroll));
+            View target = galleryFocusUrl == null ? null : mediaCardViews.get(galleryFocusUrl);
+            if (target == null && !media.isEmpty()) {
+                target = mediaCardViews.get(media.get(0).url);
+            }
+            if (target != null) target.requestFocus();
+        });
+    }
+
+    private void returnToGallery() {
+        if (currentViewer != null) rememberGalleryState(currentViewer.url);
+        stopSlideshow();
+        showCalendar();
     }
 
     private LinearLayout makeToolbar() {
@@ -398,6 +473,8 @@ public class MainActivity extends Activity {
             filter = value;
             selected.clear();
             mediaPage = 0;
+            galleryFocusUrl = null;
+            galleryScrollY = 0;
             showCalendar();
         });
         return view;
@@ -530,6 +607,8 @@ public class MainActivity extends Activity {
 
     private View mediaCard(WebDavClient.MediaFile item) {
         FrameLayout card = new FrameLayout(this);
+        card.setTag(item.url);
+        mediaCardViews.put(item.url, card);
         card.setBackground(round(selected.contains(item.url) ? ACCENT : PANEL, 12));
         card.setFocusable(true);
         card.setClickable(true);
@@ -568,6 +647,7 @@ public class MainActivity extends Activity {
             card.addView(check, new FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP | Gravity.RIGHT));
         }
         card.setOnClickListener(v -> {
+            rememberGalleryState(item.url);
             if (!selected.isEmpty()) {
                 toggleSelected(item);
                 showCalendar();
@@ -576,6 +656,7 @@ public class MainActivity extends Activity {
             }
         });
         card.setOnLongClickListener(v -> {
+            rememberGalleryState(item.url);
             toggleSelected(item);
             showCalendar();
             return true;
@@ -598,9 +679,12 @@ public class MainActivity extends Activity {
     }
 
     private void openViewer(WebDavClient.MediaFile item) {
+        rememberGalleryState(item.url);
         releaseVideoPlayer();
         showingViewer = true;
         currentViewer = item;
+        currentViewerNeedsTransition = slideshowActive && slideshowTransitionPending;
+        slideshowTransitionPending = false;
         currentViewerIndex = media.indexOf(item);
         currentViewerRotation = indexDatabase.getRotation(item.url);
         viewerToolbarVisible = false;
@@ -610,39 +694,48 @@ public class MainActivity extends Activity {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
 
-        FrameLayout bar = new FrameLayout(this);
-        bar.setPadding(dp(14), dp(8), dp(14), dp(8));
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(10), dp(6), dp(10), dp(6));
         bar.setBackgroundColor(PANEL);
         bar.setVisibility(View.GONE);
         viewerToolbar = bar;
 
-        viewerBackAction = toolbarAction("‹ Назад");
-        FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(
-                -2, dp(46), Gravity.LEFT | Gravity.CENTER_VERTICAL);
-        bar.addView(viewerBackAction, backParams);
-        viewerBackAction.setOnClickListener(v -> showCalendar());
+        viewerBackAction = compactToolbarAction("‹ Назад");
+        bar.addView(viewerBackAction);
+        viewerBackAction.setOnClickListener(v -> returnToGallery());
 
-        TextView title = text(item.name, 15, TEXT, true);
+        TextView title = text(item.name, 13, TEXT, true);
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setGravity(Gravity.CENTER_VERTICAL);
-        int titleWidth = Math.max(dp(120),
-                getResources().getDisplayMetrics().widthPixels / 2 - dp(145));
-        FrameLayout.LayoutParams titleParams = new FrameLayout.LayoutParams(
-                titleWidth, dp(46), Gravity.LEFT | Gravity.CENTER_VERTICAL);
-        titleParams.leftMargin = dp(112);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        titleParams.leftMargin = dp(8);
+        titleParams.rightMargin = dp(6);
         bar.addView(title, titleParams);
 
-        viewerRotateAction = toolbarAction("↻ 90°");
-        FrameLayout.LayoutParams rotateParams = new FrameLayout.LayoutParams(
-                -2, dp(46), Gravity.CENTER);
-        bar.addView(viewerRotateAction, rotateParams);
+        viewerRotateAction = compactToolbarAction("↻ 90°");
+        bar.addView(viewerRotateAction);
         viewerRotateAction.setOnClickListener(v -> rotateViewerItem());
 
-        viewerDeleteAction = toolbarAction("Удалить");
-        FrameLayout.LayoutParams deleteParams = new FrameLayout.LayoutParams(
-                -2, dp(46), Gravity.RIGHT | Gravity.CENTER_VERTICAL);
-        bar.addView(viewerDeleteAction, deleteParams);
+        viewerSlideshowAction = compactToolbarAction("▶ Слайд");
+        bar.addView(viewerSlideshowAction);
+        viewerSlideshowAction.setOnClickListener(v -> toggleSlideshow());
+
+        viewerRadioPreviousAction = compactToolbarAction("◀ Радио");
+        bar.addView(viewerRadioPreviousAction);
+        viewerRadioPreviousAction.setOnClickListener(v -> changeRadioStation(-1));
+
+        viewerRadioToggleAction = compactToolbarAction("▶ Радио");
+        bar.addView(viewerRadioToggleAction);
+        viewerRadioToggleAction.setOnClickListener(v -> toggleRadioPlayback());
+
+        viewerRadioNextAction = compactToolbarAction("Радио ▶");
+        bar.addView(viewerRadioNextAction);
+        viewerRadioNextAction.setOnClickListener(v -> changeRadioStation(1));
+
+        viewerDeleteAction = compactToolbarAction("Удалить");
+        bar.addView(viewerDeleteAction);
         viewerDeleteAction.setOnClickListener(v -> confirmDeleteViewerItem());
         page.addView(bar);
 
@@ -717,6 +810,10 @@ public class MainActivity extends Activity {
                         if (showingViewer && currentViewer == item && viewerContent == image) {
                             image.setImageBitmap(bitmap);
                             applyViewerRotation();
+                            if (currentViewerNeedsTransition) {
+                                applySlideshowTransition(image);
+                                currentViewerNeedsTransition = false;
+                            }
                         }
                     });
                 } catch (Exception exception) {
@@ -731,9 +828,17 @@ public class MainActivity extends Activity {
 
         root.addView(page, new LinearLayout.LayoutParams(-1, -1));
         if (viewerMediaContainer != null) {
-            viewerMediaContainer.post(this::applyViewerRotation);
+            viewerMediaContainer.post(() -> {
+                applyViewerRotation();
+                if (currentViewerNeedsTransition && viewerContent != null) {
+                    applySlideshowTransition(viewerContent);
+                    currentViewerNeedsTransition = false;
+                }
+            });
         }
         if (viewerContent != null) viewerContent.requestFocus();
+        updateViewerToolbarActions();
+        scheduleSlideshowAdvance();
     }
 
     private PlayerView createVideoPlayerView(boolean useTextureSurface) {
@@ -757,7 +862,7 @@ public class MainActivity extends Activity {
     private void updateVideoSurfaceForRotation() {
         if (videoPlayer == null || videoPlayerView == null || viewerMediaContainer == null) return;
 
-        boolean shouldUseTexture = currentViewerRotation != 0;
+        boolean shouldUseTexture = currentViewerRotation != 0 || slideshowActive;
         boolean currentlyUsesTexture =
                 videoPlayerView.getVideoSurfaceView() instanceof TextureView;
         if (shouldUseTexture == currentlyUsesTexture) return;
@@ -774,6 +879,14 @@ public class MainActivity extends Activity {
         viewerContent = replacement;
         viewerMediaContainer.addView(replacement,
                 new FrameLayout.LayoutParams(-1, -1));
+        if (currentViewerNeedsTransition) {
+            replacement.post(() -> {
+                if (viewerContent == replacement && currentViewerNeedsTransition) {
+                    applySlideshowTransition(replacement);
+                    currentViewerNeedsTransition = false;
+                }
+            });
+        }
     }
 
     private void rotateViewerItem() {
@@ -805,8 +918,13 @@ public class MainActivity extends Activity {
         viewerContent = null;
         viewerBackAction = null;
         viewerRotateAction = null;
+        viewerSlideshowAction = null;
+        viewerRadioPreviousAction = null;
+        viewerRadioToggleAction = null;
+        viewerRadioNextAction = null;
         viewerDeleteAction = null;
         viewerMediaContainer = null;
+        currentViewerNeedsTransition = false;
         currentViewerRotation = 0;
         viewerToolbarVisible = false;
         currentViewer = null;
@@ -908,6 +1026,10 @@ public class MainActivity extends Activity {
     }
 
     private boolean navigateAdjacentDay(int direction) {
+        return navigateAdjacentDay(direction, false);
+    }
+
+    private boolean navigateAdjacentDay(int direction, boolean slideshowTransition) {
         if (level != 3 || selectedYear <= 0 || selectedMonth <= 0 || selectedDay <= 0) {
             return false;
         }
@@ -931,6 +1053,7 @@ public class MainActivity extends Activity {
 
         if (media.isEmpty()) return false;
         // loadFiles() sorts DESC, so index 0 is the first item in the next day segment.
+        slideshowTransitionPending = slideshowTransition && slideshowActive;
         openViewer(media.get(0));
         return true;
     }
@@ -1489,7 +1612,7 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (showingViewer) {
-            showCalendar();
+            returnToGallery();
         } else if (level > 0) {
             selected.clear();
             level--;
