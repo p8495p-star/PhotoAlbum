@@ -99,7 +99,10 @@ public class MainActivity extends Activity {
     private LinearLayout viewerToolbar;
     private View viewerContent;
     private TextView viewerBackAction;
+    private TextView viewerRotateAction;
     private TextView viewerDeleteAction;
+    private FrameLayout viewerMediaContainer;
+    private int currentViewerRotation;
     private boolean viewerToolbarVisible;
     private AlertDialog viewerDeleteDialog;
     private TextView pageTitle;
@@ -598,6 +601,7 @@ public class MainActivity extends Activity {
         showingViewer = true;
         currentViewer = item;
         currentViewerIndex = media.indexOf(item);
+        currentViewerRotation = indexDatabase.getRotation(item.url);
         viewerToolbarVisible = false;
         viewerDeleteDialog = null;
 
@@ -621,10 +625,18 @@ public class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER_VERTICAL);
         bar.addView(title, new LinearLayout.LayoutParams(0, dp(46), 1));
 
+        viewerRotateAction = toolbarAction("↻ 90°");
+        bar.addView(viewerRotateAction);
+        viewerRotateAction.setOnClickListener(v -> rotateViewerItem());
+
         viewerDeleteAction = toolbarAction("Удалить");
         bar.addView(viewerDeleteAction);
         viewerDeleteAction.setOnClickListener(v -> confirmDeleteViewerItem());
         page.addView(bar);
+
+        viewerMediaContainer = new FrameLayout(this);
+        viewerMediaContainer.setBackgroundColor(Color.BLACK);
+        page.addView(viewerMediaContainer, new LinearLayout.LayoutParams(-1, 0, 1));
 
         if (item.video) {
             videoPlayerView = new PlayerView(this);
@@ -634,7 +646,8 @@ public class MainActivity extends Activity {
             videoPlayerView.setFocusable(true);
             videoPlayerView.setFocusableInTouchMode(true);
             viewerContent = videoPlayerView;
-            page.addView(videoPlayerView, new LinearLayout.LayoutParams(-1, 0, 1));
+            viewerMediaContainer.addView(videoPlayerView,
+                    new FrameLayout.LayoutParams(-1, -1));
 
             Map<String, String> headers = new HashMap<>();
             headers.put("Authorization", client.authorizationHeader());
@@ -688,14 +701,15 @@ public class MainActivity extends Activity {
             image.setContentDescription(item.name);
             image.setOnClickListener(v -> setViewerToolbarVisible(true));
             viewerContent = image;
-            page.addView(image, new LinearLayout.LayoutParams(-1, 0, 1));
+            viewerMediaContainer.addView(image, new FrameLayout.LayoutParams(-1, -1));
             thumbnails.execute(() -> {
                 try {
                     byte[] bytes = client.download(item.url, 32 * 1024 * 1024);
-                    Bitmap bitmap = decodeThumbnail(bytes);
+                    Bitmap bitmap = decodeViewerImage(bytes);
                     if (bitmap != null) runOnUiThread(() -> {
                         if (showingViewer && currentViewer == item && viewerContent == image) {
                             image.setImageBitmap(bitmap);
+                            applyViewerRotation();
                         }
                     });
                 } catch (Exception exception) {
@@ -709,14 +723,43 @@ public class MainActivity extends Activity {
         }
 
         root.addView(page, new LinearLayout.LayoutParams(-1, -1));
+        if (viewerMediaContainer != null) {
+            viewerMediaContainer.post(this::applyViewerRotation);
+        }
         if (viewerContent != null) viewerContent.requestFocus();
+    }
+
+    private void rotateViewerItem() {
+        if (!showingViewer || currentViewer == null) return;
+        currentViewerRotation = (currentViewerRotation + 90) % 360;
+        indexDatabase.setRotation(currentViewer.url, currentViewerRotation);
+        applyViewerRotation();
+        Toast.makeText(this, "Поворот: " + currentViewerRotation + "°", Toast.LENGTH_SHORT).show();
+    }
+
+    private void applyViewerRotation() {
+        if (viewerMediaContainer == null || viewerContent == null) return;
+        int containerWidth = viewerMediaContainer.getWidth();
+        int containerHeight = viewerMediaContainer.getHeight();
+        if (containerWidth <= 0 || containerHeight <= 0) return;
+
+        boolean quarterTurn = currentViewerRotation % 180 != 0;
+        int childWidth = quarterTurn ? containerHeight : containerWidth;
+        int childHeight = quarterTurn ? containerWidth : containerHeight;
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                childWidth, childHeight, Gravity.CENTER);
+        viewerContent.setLayoutParams(params);
+        viewerContent.setRotation(currentViewerRotation);
     }
 
     private void clearViewerReferences() {
         viewerToolbar = null;
         viewerContent = null;
         viewerBackAction = null;
+        viewerRotateAction = null;
         viewerDeleteAction = null;
+        viewerMediaContainer = null;
+        currentViewerRotation = 0;
         viewerToolbarVisible = false;
         currentViewer = null;
         currentViewerIndex = -1;
@@ -1309,6 +1352,35 @@ public class MainActivity extends Activity {
         if (size < 1024) return size + " Б";
         if (size < 1024 * 1024) return String.format(Locale.getDefault(), "%.1f КБ", size / 1024.0);
         return String.format(Locale.getDefault(), "%.1f МБ", size / (1024.0 * 1024.0));
+    }
+
+    private Bitmap decodeViewerImage(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return null;
+
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+
+        int screenLong = Math.max(
+                getResources().getDisplayMetrics().widthPixels,
+                getResources().getDisplayMetrics().heightPixels);
+        int screenShort = Math.min(
+                getResources().getDisplayMetrics().widthPixels,
+                getResources().getDisplayMetrics().heightPixels);
+        int imageLong = Math.max(bounds.outWidth, bounds.outHeight);
+        int imageShort = Math.min(bounds.outWidth, bounds.outHeight);
+
+        int sample = 1;
+        while (imageLong / (sample * 2) >= screenLong
+                && imageShort / (sample * 2) >= screenShort) {
+            sample *= 2;
+        }
+
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = sample;
+        options.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
     }
 
     private Bitmap decodeThumbnail(byte[] bytes) {
