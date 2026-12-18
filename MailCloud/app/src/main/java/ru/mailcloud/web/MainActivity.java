@@ -96,7 +96,7 @@ public class MainActivity extends Activity {
     private boolean showingViewer;
     private WebDavClient.MediaFile currentViewer;
     private int currentViewerIndex = -1;
-    private LinearLayout viewerToolbar;
+    private FrameLayout viewerToolbar;
     private View viewerContent;
     private TextView viewerBackAction;
     private TextView viewerRotateAction;
@@ -609,28 +609,39 @@ public class MainActivity extends Activity {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
 
-        LinearLayout bar = new LinearLayout(this);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout bar = new FrameLayout(this);
         bar.setPadding(dp(14), dp(8), dp(14), dp(8));
         bar.setBackgroundColor(PANEL);
         bar.setVisibility(View.GONE);
         viewerToolbar = bar;
 
         viewerBackAction = toolbarAction("‹ Назад");
-        bar.addView(viewerBackAction);
+        FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(
+                -2, dp(46), Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        bar.addView(viewerBackAction, backParams);
         viewerBackAction.setOnClickListener(v -> showCalendar());
 
         TextView title = text(item.name, 15, TEXT, true);
         title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setGravity(Gravity.CENTER_VERTICAL);
-        bar.addView(title, new LinearLayout.LayoutParams(0, dp(46), 1));
+        int titleWidth = Math.max(dp(120),
+                getResources().getDisplayMetrics().widthPixels / 2 - dp(145));
+        FrameLayout.LayoutParams titleParams = new FrameLayout.LayoutParams(
+                titleWidth, dp(46), Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        titleParams.leftMargin = dp(112);
+        bar.addView(title, titleParams);
 
         viewerRotateAction = toolbarAction("↻ 90°");
-        bar.addView(viewerRotateAction);
+        FrameLayout.LayoutParams rotateParams = new FrameLayout.LayoutParams(
+                -2, dp(46), Gravity.CENTER);
+        bar.addView(viewerRotateAction, rotateParams);
         viewerRotateAction.setOnClickListener(v -> rotateViewerItem());
 
         viewerDeleteAction = toolbarAction("Удалить");
-        bar.addView(viewerDeleteAction);
+        FrameLayout.LayoutParams deleteParams = new FrameLayout.LayoutParams(
+                -2, dp(46), Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        bar.addView(viewerDeleteAction, deleteParams);
         viewerDeleteAction.setOnClickListener(v -> confirmDeleteViewerItem());
         page.addView(bar);
 
@@ -1365,15 +1376,10 @@ public class MainActivity extends Activity {
         int screenLong = Math.max(
                 getResources().getDisplayMetrics().widthPixels,
                 getResources().getDisplayMetrics().heightPixels);
-        int screenShort = Math.min(
-                getResources().getDisplayMetrics().widthPixels,
-                getResources().getDisplayMetrics().heightPixels);
         int imageLong = Math.max(bounds.outWidth, bounds.outHeight);
-        int imageShort = Math.min(bounds.outWidth, bounds.outHeight);
 
         int sample = 1;
-        while (imageLong / (sample * 2) >= screenLong
-                && imageShort / (sample * 2) >= screenShort) {
+        while (imageLong / (sample * 2) >= screenLong) {
             sample *= 2;
         }
 
