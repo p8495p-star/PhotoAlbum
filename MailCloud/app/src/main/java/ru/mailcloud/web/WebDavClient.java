@@ -1,6 +1,5 @@
 package ru.mailcloud.web;
 
-import android.media.ExifInterface;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
@@ -10,7 +9,6 @@ import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 import javax.xml.parsers.DocumentBuilderFactory;
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -33,7 +31,6 @@ final class WebDavClient {
     private static final int TIMEOUT_MS = 25000;
     private static final int MAX_FOLDERS = 10000;
     private static final int MAX_MEDIA = 20000;
-    private static final int EXIF_PREFIX_BYTES = 256 * 1024;
     private static final MediaType XML = MediaType.parse("application/xml; charset=utf-8");
     private final String baseUrl;
     private final String authorization;
@@ -84,7 +81,7 @@ final class WebDavClient {
         propfind(baseUrl);
     }
 
-    ArrayList<MediaFile> scan(Progress progress) throws IOException {
+    ArrayList<MediaFile> scanIndex(Progress progress) throws IOException {
         ArrayList<MediaFile> media = new ArrayList<>();
         ArrayDeque<String> folders = new ArrayDeque<>();
         Set<String> visited = new HashSet<>();
@@ -106,12 +103,12 @@ final class WebDavClient {
                 String lower = entry.name.toLowerCase(Locale.ROOT);
                 boolean video = isVideo(lower);
                 if (!video && !isImage(lower)) continue;
-                long taken = entry.modifiedAt;
-                if (!video) {
-                    long exif = readExifDate(entry.url);
-                    if (exif > 0) taken = exif;
-                }
-                media.add(new MediaFile(entry.url, entry.name, video, entry.size, entry.modifiedAt, taken));
+
+                // Use the cloud modification timestamp for lazy calendar grouping.
+                // Do not download photo bodies just to inspect EXIF during the initial index.
+                if (entry.modifiedAt <= 0L) continue;
+                media.add(new MediaFile(entry.url, entry.name, video, entry.size,
+                        entry.modifiedAt, entry.modifiedAt));
                 if (media.size() >= MAX_MEDIA) {
                     throw new IOException("Слишком много медиафайлов. Ограничение: " + MAX_MEDIA);
                 }
@@ -251,24 +248,6 @@ final class WebDavClient {
                     url.getPath().startsWith(root.getPath());
         } catch (Exception ignored) {
             return false;
-        }
-    }
-
-    private long readExifDate(String fileUrl) {
-        try {
-            byte[] data = download(fileUrl, EXIF_PREFIX_BYTES);
-            if (data.length == 0) return 0;
-            ExifInterface exif = new ExifInterface(new ByteArrayInputStream(data));
-            String date = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL);
-            if (date == null || date.trim().isEmpty()) date = exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED);
-            if (date == null || date.trim().isEmpty()) date = exif.getAttribute(ExifInterface.TAG_DATETIME);
-            if (date == null || date.trim().isEmpty()) return 0;
-            SimpleDateFormat format = new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US);
-            format.setLenient(false);
-            Date parsed = format.parse(date.trim());
-            return parsed == null ? 0 : parsed.getTime();
-        } catch (Exception ignored) {
-            return 0;
         }
     }
 
