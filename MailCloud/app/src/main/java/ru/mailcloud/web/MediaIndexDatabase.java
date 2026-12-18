@@ -185,6 +185,25 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         return items;
     }
 
+    synchronized ArrayList<WebDavClient.MediaFile> loadFilesByUrls(List<String> urls) {
+        ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
+        if (urls == null || urls.isEmpty()) return items;
+        SQLiteDatabase db = getReadableDatabase();
+        for (String url : urls) {
+            try (Cursor cursor = db.rawQuery(
+                    "SELECT url, name, is_video, size, modified_at FROM " + TABLE_MEDIA + " WHERE url = ?",
+                    new String[]{url})) {
+                if (cursor.moveToFirst()) {
+                    long modifiedAt = cursor.getLong(4);
+                    items.add(new WebDavClient.MediaFile(
+                            cursor.getString(0), cursor.getString(1), cursor.getInt(2) != 0,
+                            cursor.getLong(3), modifiedAt, modifiedAt));
+                }
+            }
+        }
+        return items;
+    }
+
     synchronized void removeUrls(List<String> urls) {
         if (urls == null || urls.isEmpty()) return;
         SQLiteDatabase db = getWritableDatabase();
