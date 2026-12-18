@@ -1328,7 +1328,7 @@ public class MainActivity extends Activity {
 
     private void saveMediaToDownloads(WebDavClient.MediaFile item) throws IOException {
         String displayName = item.name == null ? "MailCloud-file" : item.name.trim();
-        displayName = displayName.replace("/", "_").replace("\\\\", "_");
+        displayName = displayName.replace("/", "_").replace("\\", "_");
         if (displayName.isEmpty()) displayName = "MailCloud-file";
         String mimeType = getMediaMimeType(displayName, item.video);
 
@@ -2200,6 +2200,15 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        if (showingViewer && currentViewer != null) {
+            galleryFocusUrl = currentViewer.url;
+        }
+        persistGalleryPosition();
+        super.onPause();
+    }
+
+    @Override
     public void onBackPressed() {
         if (showingViewer) {
             returnToGallery();
@@ -2214,6 +2223,11 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        persistGalleryPosition();
+        uiHandler.removeCallbacks(radioLongPressRunnable);
+        if (radioStationDialog != null && radioStationDialog.isShowing()) {
+            radioStationDialog.dismiss();
+        }
         stopSlideshow();
         stopRadioPlayback();
         releaseVideoPlayer();
