@@ -45,12 +45,14 @@ import androidx.exifinterface.media.ExifInterface;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.effect.ScaleAndRotateTransformation;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
 
 import okhttp3.OkHttpClient;
@@ -885,6 +887,15 @@ public class MainActivity extends Activity {
                 }
 
                 @Override
+                public void onVideoSizeChanged(VideoSize videoSize) {
+                    if (showingViewer && currentViewer == item && videoPlayerView != null) {
+                        // Run after PlayerView's own listener so our rotation-aware
+                        // aspect ratio is not overwritten by the unrotated source ratio.
+                        videoPlayerView.post(MainActivity.this::applyVideoPlayerAspectRatio);
+                    }
+                }
+
+                @Override
                 public void onPlaybackStateChanged(int playbackState) {
                     if (playbackState == Player.STATE_ENDED
                             && showingViewer && currentViewer == item) {
@@ -995,6 +1006,26 @@ public class MainActivity extends Activity {
     private void applyVideoRotationEffect() {
         if (videoPlayer == null || currentViewer == null || !currentViewer.video) return;
         videoPlayer.setVideoEffects(createVideoRotationEffects(currentViewerRotation));
+        applyVideoPlayerAspectRatio();
+    }
+
+    private void applyVideoPlayerAspectRatio() {
+        if (videoPlayer == null || videoPlayerView == null
+                || currentViewer == null || !currentViewer.video) return;
+
+        VideoSize size = videoPlayer.getVideoSize();
+        if (size.width <= 0 || size.height <= 0) return;
+
+        float aspectRatio = (size.width * size.pixelWidthHeightRatio) / size.height;
+        if (currentViewerRotation % 180 != 0) {
+            aspectRatio = 1f / aspectRatio;
+        }
+
+        AspectRatioFrameLayout contentFrame =
+                videoPlayerView.findViewById(androidx.media3.ui.R.id.exo_content_frame);
+        if (contentFrame != null) {
+            contentFrame.setAspectRatio(aspectRatio);
+        }
     }
 
     private void onViewerMediaReady(View view) {
@@ -1869,8 +1900,8 @@ public class MainActivity extends Activity {
         if (!slideshowActive || !showingViewer || currentViewer == null
                 || !currentViewerMediaReady || currentViewer.video) return;
 
-        // A video can report another rendered-first-frame event after its
-        // surface is recreated. Do not restart the timer for the same item.
+        // A player can report more than one rendered-first-frame event for the
+        // same item. Do not restart the timer for that item.
         String mediaUrl = currentViewer.url;
         if (mediaUrl.equals(slideshowScheduledMediaUrl)) return;
 
