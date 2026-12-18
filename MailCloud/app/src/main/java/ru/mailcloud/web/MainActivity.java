@@ -774,12 +774,20 @@ public class MainActivity extends Activity {
                     .build();
             videoPlayer.addListener(new Player.Listener() {
                 @Override
+                public void onRenderedFirstFrame() {
+                    if (showingViewer && currentViewer == item && videoPlayerView != null) {
+                        onViewerMediaReady(videoPlayerView);
+                    }
+                }
+
+                @Override
                 public void onPlayerError(PlaybackException error) {
                     String detail = error.getMessage();
                     Throwable cause = error.getCause();
                     if (cause != null && cause.getMessage() != null) {
                         detail = (detail == null ? "" : detail + "\n") + cause.getMessage();
                     }
+                    scheduleSlideshowAdvance();
                     new AlertDialog.Builder(MainActivity.this)
                             .setTitle("Не удалось воспроизвести видео")
                             .setMessage((detail == null || detail.trim().isEmpty())
@@ -811,16 +819,14 @@ public class MainActivity extends Activity {
                         if (showingViewer && currentViewer == item && viewerContent == image) {
                             image.setImageBitmap(bitmap);
                             applyViewerRotation();
-                            if (currentViewerNeedsTransition) {
-                                applySlideshowTransition(image);
-                                currentViewerNeedsTransition = false;
-                            }
+                            onViewerMediaReady(image);
                         }
                     });
                 } catch (Exception exception) {
                     runOnUiThread(() -> {
                         if (showingViewer && currentViewer == item) {
                             Toast.makeText(this, "Ошибка загрузки фото: " + exception.getMessage(), Toast.LENGTH_LONG).show();
+                            scheduleSlideshowAdvance();
                         }
                     });
                 }
@@ -829,17 +835,10 @@ public class MainActivity extends Activity {
 
         root.addView(page, new LinearLayout.LayoutParams(-1, -1));
         if (viewerMediaContainer != null) {
-            viewerMediaContainer.post(() -> {
-                applyViewerRotation();
-                if (currentViewerNeedsTransition && viewerContent != null) {
-                    applySlideshowTransition(viewerContent);
-                    currentViewerNeedsTransition = false;
-                }
-            });
+            viewerMediaContainer.post(this::applyViewerRotation);
         }
         if (viewerContent != null) viewerContent.requestFocus();
         updateViewerToolbarActions();
-        scheduleSlideshowAdvance();
     }
 
     private PlayerView createVideoPlayerView(boolean useTextureSurface) {
@@ -858,6 +857,14 @@ public class MainActivity extends Activity {
         playerView.setFocusable(true);
         playerView.setFocusableInTouchMode(true);
         return playerView;
+    }
+
+    private void onViewerMediaReady(View view) {
+        if (currentViewerNeedsTransition) {
+            applySlideshowTransition(view);
+            currentViewerNeedsTransition = false;
+        }
+        scheduleSlideshowAdvance();
     }
 
     private void updateVideoSurfaceForRotation() {
