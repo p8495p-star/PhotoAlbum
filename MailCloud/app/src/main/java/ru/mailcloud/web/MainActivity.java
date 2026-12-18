@@ -879,13 +879,20 @@ public class MainActivity extends Activity {
                     if (cause != null && cause.getMessage() != null) {
                         detail = (detail == null ? "" : detail + "\n") + cause.getMessage();
                     }
-                    new AlertDialog.Builder(MainActivity.this)
-                            .setTitle("Не удалось воспроизвести видео")
-                            .setMessage((detail == null || detail.trim().isEmpty())
-                                    ? "Проверь формат и кодек видео, а также доступ к файлу в облаке."
-                                    : detail + "\n\nЕсли файл использует неподдерживаемый кодек, телевизор не сможет его декодировать.")
-                            .setPositiveButton("ОК", null)
-                            .show();
+                    String errorText = (detail == null || detail.trim().isEmpty())
+                            ? "Проверь формат, кодек и доступ к файлу в облаке."
+                            : detail;
+                    if (slideshowActive) {
+                        Toast.makeText(MainActivity.this,
+                                "Видео пропущено: " + errorText,
+                                Toast.LENGTH_LONG).show();
+                    } else {
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Не удалось воспроизвести видео")
+                                .setMessage(errorText + "\n\nЕсли файл использует неподдерживаемый кодек, телевизор не сможет его декодировать.")
+                                .setPositiveButton("ОК", null)
+                                .show();
+                    }
                 }
             });
             videoPlayerView.setPlayer(videoPlayer);
@@ -906,18 +913,22 @@ public class MainActivity extends Activity {
                 try {
                     byte[] bytes = client.download(item.url, 32 * 1024 * 1024);
                     Bitmap bitmap = decodeViewerImage(bytes);
-                    if (bitmap != null) runOnUiThread(() -> {
-                        if (showingViewer && currentViewer == item && viewerContent == image) {
+                    runOnUiThread(() -> {
+                        if (!showingViewer || currentViewer != item || viewerContent != image) return;
+                        if (bitmap != null) {
                             image.setImageBitmap(bitmap);
                             applyViewerRotation();
-                            onViewerMediaReady(image);
+                        } else {
+                            Toast.makeText(this, "Не удалось декодировать фото: " + item.name,
+                                    Toast.LENGTH_LONG).show();
                         }
+                        onViewerMediaReady(image);
                     });
                 } catch (Exception exception) {
                     runOnUiThread(() -> {
                         if (showingViewer && currentViewer == item) {
                             Toast.makeText(this, "Ошибка загрузки фото: " + exception.getMessage(), Toast.LENGTH_LONG).show();
-                            scheduleSlideshowAdvance();
+                            onViewerMediaReady(image);
                         }
                     });
                 }
