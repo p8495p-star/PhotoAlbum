@@ -8,6 +8,7 @@ import android.content.SharedPreferences;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
 import android.media.MediaMetadataRetriever;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -41,6 +42,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
+import androidx.exifinterface.media.ExifInterface;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
@@ -55,6 +57,7 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -850,7 +853,7 @@ public class MainActivity extends Activity {
 
             Map<String, String> headers = new HashMap<>();
             headers.put("Authorization", client.authorizationHeader());
-            headers.put("User-Agent", "MailCloud-TV/1.5.9");
+            headers.put("User-Agent", "MailCloud-TV/1.5.11");
 
             OkHttpClient playbackHttp = new OkHttpClient.Builder()
                     .connectTimeout(30, TimeUnit.SECONDS)
@@ -862,7 +865,7 @@ public class MainActivity extends Activity {
                     .build();
 
             DataSource.Factory dataSourceFactory = new OkHttpDataSource.Factory(playbackHttp)
-                    .setUserAgent("MailCloud-TV/1.5.9")
+                    .setUserAgent("MailCloud-TV/1.5.11")
                     .setDefaultRequestProperties(headers);
             DefaultMediaSourceFactory mediaSourceFactory =
                     new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory);
@@ -1301,7 +1304,7 @@ public class MainActivity extends Activity {
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", client.authorizationHeader());
-        headers.put("User-Agent", "MailCloud-TV/1.5.9");
+        headers.put("User-Agent", "MailCloud-TV/1.5.11");
         try {
             // MediaMetadataRetriever requests the video with the same WebDAV credentials
             // and extracts a real sync frame. Do not feed an MP4/MKV container to BitmapFactory.
@@ -1655,7 +1658,7 @@ public class MainActivity extends Activity {
 
         Request request = new Request.Builder()
                 .url(sourceUrl)
-                .header("User-Agent", "MailCloud-TV/1.5.9")
+                .header("User-Agent", "MailCloud-TV/1.5.11")
                 .get()
                 .build();
         String body;
@@ -2310,7 +2313,8 @@ public class MainActivity extends Activity {
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inSampleSize = sample;
         options.inPreferredConfig = Bitmap.Config.ARGB_8888;
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        return applyExifOrientation(bitmap, bytes);
     }
 
     private Bitmap decodeThumbnail(byte[] bytes) {
@@ -2324,7 +2328,32 @@ public class MainActivity extends Activity {
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inSampleSize = sample;
         options.inPreferredConfig = Bitmap.Config.RGB_565;
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        return applyExifOrientation(bitmap, bytes);
+    }
+
+    private Bitmap applyExifOrientation(Bitmap bitmap, byte[] bytes) {
+        if (bitmap == null || bytes == null || bytes.length == 0) return bitmap;
+
+        try {
+            ExifInterface exif = new ExifInterface(new ByteArrayInputStream(bytes));
+            int rotationDegrees = exif.getRotationDegrees();
+            boolean flipped = exif.isFlipped();
+            if (rotationDegrees == 0 && !flipped) return bitmap;
+
+            Matrix transform = new Matrix();
+            if (rotationDegrees != 0) transform.postRotate(rotationDegrees);
+            if (flipped) transform.postScale(-1f, 1f);
+
+            Bitmap oriented = Bitmap.createBitmap(
+                    bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), transform, true);
+            if (oriented != bitmap) bitmap.recycle();
+            return oriented;
+        } catch (IOException | RuntimeException ignored) {
+            // Some formats or damaged files may not contain readable EXIF data.
+            // Keep the decoded pixels rather than failing to display the image.
+            return bitmap;
+        }
     }
 
     private String encrypt(String value) {
