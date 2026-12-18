@@ -95,7 +95,7 @@ public class MainActivity extends Activity {
     private static final int MEDIA_PAGE_SIZE = 120;
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
 
-    private static final long SLIDESHOW_INTERVAL_MS = 3000L;
+    private static final long PHOTO_SLIDESHOW_INTERVAL_MS = 3000L;
     private static final long RADIO_LONG_PRESS_MS = 550L;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -840,7 +840,7 @@ public class MainActivity extends Activity {
 
             Map<String, String> headers = new HashMap<>();
             headers.put("Authorization", client.authorizationHeader());
-            headers.put("User-Agent", "MailCloud-TV/1.5.8");
+            headers.put("User-Agent", "MailCloud-TV/1.5.9");
 
             OkHttpClient playbackHttp = new OkHttpClient.Builder()
                     .connectTimeout(30, TimeUnit.SECONDS)
@@ -852,7 +852,7 @@ public class MainActivity extends Activity {
                     .build();
 
             DataSource.Factory dataSourceFactory = new OkHttpDataSource.Factory(playbackHttp)
-                    .setUserAgent("MailCloud-TV/1.5.8")
+                    .setUserAgent("MailCloud-TV/1.5.9")
                     .setDefaultRequestProperties(headers);
             DefaultMediaSourceFactory mediaSourceFactory =
                     new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory);
@@ -866,6 +866,14 @@ public class MainActivity extends Activity {
                 public void onRenderedFirstFrame() {
                     if (showingViewer && currentViewer == item && videoPlayerView != null) {
                         onViewerMediaReady(videoPlayerView);
+                    }
+                }
+
+                @Override
+                public void onPlaybackStateChanged(int playbackState) {
+                    if (playbackState == Player.STATE_ENDED
+                            && showingViewer && currentViewer == item) {
+                        advanceSlideshowAfterVideo();
                     }
                 }
 
@@ -886,6 +894,7 @@ public class MainActivity extends Activity {
                         Toast.makeText(MainActivity.this,
                                 "Видео пропущено: " + errorText,
                                 Toast.LENGTH_LONG).show();
+                        advanceSlideshowAfterVideo();
                     } else {
                         new AlertDialog.Builder(MainActivity.this)
                                 .setTitle("Не удалось воспроизвести видео")
@@ -1245,7 +1254,7 @@ public class MainActivity extends Activity {
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", client.authorizationHeader());
-        headers.put("User-Agent", "MailCloud-TV/1.5.8");
+        headers.put("User-Agent", "MailCloud-TV/1.5.9");
         try {
             // MediaMetadataRetriever requests the video with the same WebDAV credentials
             // and extracts a real sync frame. Do not feed an MP4/MKV container to BitmapFactory.
@@ -1599,7 +1608,7 @@ public class MainActivity extends Activity {
 
         Request request = new Request.Builder()
                 .url(sourceUrl)
-                .header("User-Agent", "MailCloud-TV/1.5.8")
+                .header("User-Agent", "MailCloud-TV/1.5.9")
                 .get()
                 .build();
         String body;
@@ -1732,8 +1741,8 @@ public class MainActivity extends Activity {
         updateVideoSurfaceForRotation();
         startRadioPlayback();
         updateViewerToolbarActions();
-        // The three-second interval starts only after this photo is decoded or
-        // the first video frame is rendered. Never time the buffering period.
+        // Photos use the three-second interval. Videos advance only after
+        // ExoPlayer reports STATE_ENDED.
         scheduleSlideshowAdvance();
     }
 
@@ -1753,7 +1762,7 @@ public class MainActivity extends Activity {
 
     private void scheduleSlideshowAdvance() {
         if (!slideshowActive || !showingViewer || currentViewer == null
-                || !currentViewerMediaReady) return;
+                || !currentViewerMediaReady || currentViewer.video) return;
 
         // A video can report another rendered-first-frame event after its
         // SurfaceView/TextureView is recreated. Do not restart the 3-second
@@ -1763,7 +1772,14 @@ public class MainActivity extends Activity {
 
         uiHandler.removeCallbacks(slideshowAdvanceRunnable);
         slideshowScheduledMediaUrl = mediaUrl;
-        uiHandler.postDelayed(slideshowAdvanceRunnable, SLIDESHOW_INTERVAL_MS);
+        uiHandler.postDelayed(slideshowAdvanceRunnable, PHOTO_SLIDESHOW_INTERVAL_MS);
+    }
+
+    private void advanceSlideshowAfterVideo() {
+        if (!slideshowActive || !showingViewer || currentViewer == null
+                || !currentViewer.video) return;
+        slideshowScheduledMediaUrl = currentViewer.url;
+        advanceSlideshow();
     }
 
     private void advanceSlideshow() {
@@ -1771,12 +1787,8 @@ public class MainActivity extends Activity {
         if (slideshowScheduledMediaUrl == null
                 || !slideshowScheduledMediaUrl.equals(currentViewer.url)) return;
 
-        // Stop the current video at the three-second boundary, including when
-        // it is the last item and there is no next item to open.
-        if (videoPlayer != null) {
-            videoPlayer.pause();
-            videoPlayer.stop();
-        }
+        // openViewer() releases the completed or failed video when moving to
+        // the next item. Videos are never stopped by the photo timer.
         slideshowScheduledMediaUrl = null;
 
         if (currentViewerIndex >= 0 && currentViewerIndex + 1 < media.size()) {
