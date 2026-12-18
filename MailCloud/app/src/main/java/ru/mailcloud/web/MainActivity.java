@@ -26,7 +26,6 @@ import android.text.InputType;
 import android.webkit.MimeTypeMap;
 import android.view.Gravity;
 import android.view.KeyEvent;
-import android.view.TextureView;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.animation.AccelerateDecelerateInterpolator;
@@ -50,6 +49,7 @@ import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.effect.ScaleAndRotateTransformation;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.ui.PlayerView;
 
@@ -846,14 +846,14 @@ public class MainActivity extends Activity {
         page.addView(viewerMediaContainer, new LinearLayout.LayoutParams(-1, 0, 1));
 
         if (item.video) {
-            videoPlayerView = createVideoPlayerView(currentViewerRotation != 0);
+            videoPlayerView = createVideoPlayerView();
             viewerContent = videoPlayerView;
             viewerMediaContainer.addView(videoPlayerView,
                     new FrameLayout.LayoutParams(-1, -1));
 
             Map<String, String> headers = new HashMap<>();
             headers.put("Authorization", client.authorizationHeader());
-            headers.put("User-Agent", "MailCloud-TV/1.5.11");
+            headers.put("User-Agent", "MailCloud-TV/1.5.12");
 
             OkHttpClient playbackHttp = new OkHttpClient.Builder()
                     .connectTimeout(30, TimeUnit.SECONDS)
@@ -865,7 +865,7 @@ public class MainActivity extends Activity {
                     .build();
 
             DataSource.Factory dataSourceFactory = new OkHttpDataSource.Factory(playbackHttp)
-                    .setUserAgent("MailCloud-TV/1.5.11")
+                    .setUserAgent("MailCloud-TV/1.5.12")
                     .setDefaultRequestProperties(headers);
             DefaultMediaSourceFactory mediaSourceFactory =
                     new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory);
@@ -874,6 +874,8 @@ public class MainActivity extends Activity {
                     .setMediaSourceFactory(mediaSourceFactory)
                     .build();
             videoPlayer.setRepeatMode(Player.REPEAT_MODE_OFF);
+            // Configure frame rotation before prepare and keep one stable decoder surface.
+            videoPlayer.setVideoEffects(createVideoRotationEffects(currentViewerRotation));
             videoPlayer.addListener(new Player.Listener() {
                 @Override
                 public void onRenderedFirstFrame() {
@@ -965,16 +967,10 @@ public class MainActivity extends Activity {
         updateViewerToolbarActions();
     }
 
-    private PlayerView createVideoPlayerView(boolean useTextureSurface) {
-        PlayerView playerView;
-        if (useTextureSurface) {
-            playerView = (PlayerView) getLayoutInflater().inflate(
-                    R.layout.player_view_texture, viewerMediaContainer, false);
-        } else {
-            // Keep SurfaceView for normal playback. It is preferred on Android TV
-            // for full-resolution video output and efficient composition.
-            playerView = new PlayerView(this);
-        }
+    private PlayerView createVideoPlayerView() {
+        // SurfaceView keeps the decoder on Android TV's efficient direct-output path.
+        // Manual rotation is applied to decoded frames without replacing this view.
+        PlayerView playerView = new PlayerView(this);
         playerView.setBackgroundColor(Color.BLACK);
         playerView.setUseController(false);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
@@ -983,43 +979,29 @@ public class MainActivity extends Activity {
         return playerView;
     }
 
+    private List<androidx.media3.common.Effect> createVideoRotationEffects(int rotation) {
+        int normalizedRotation = ((rotation % 360) + 360) % 360;
+        if (normalizedRotation == 0) return Collections.emptyList();
+
+        // View.setRotation uses clockwise degrees; Media3's transformation uses
+        // counter-clockwise degrees, so invert the persisted viewer rotation.
+        float counterClockwiseDegrees = (360f - normalizedRotation) % 360f;
+        return Collections.singletonList(
+                new ScaleAndRotateTransformation.Builder()
+                        .setRotationDegrees(counterClockwiseDegrees)
+                        .build());
+    }
+
+    private void applyVideoRotationEffect() {
+        if (videoPlayer == null || currentViewer == null || !currentViewer.video) return;
+        videoPlayer.setVideoEffects(createVideoRotationEffects(currentViewerRotation));
+    }
+
     private void onViewerMediaReady(View view) {
         if (!showingViewer || currentViewer == null) return;
         currentViewerMediaReady = true;
         applyViewerTransitionIfNeeded(view);
         scheduleSlideshowAdvance();
-    }
-
-    private void updateVideoSurfaceForRotation() {
-        if (videoPlayer == null || videoPlayerView == null || viewerMediaContainer == null) return;
-
-        // TextureView is required only for manual rotation. Using it just because
-        // slideshow is active adds composition overhead and can stutter video.
-        // Keep the efficient SurfaceView for unrotated playback.
-        boolean shouldUseTexture = currentViewerRotation != 0;
-        boolean currentlyUsesTexture =
-                videoPlayerView.getVideoSurfaceView() instanceof TextureView;
-        if (shouldUseTexture == currentlyUsesTexture) return;
-
-        // SurfaceView does not follow arbitrary View rotation transforms. Switch to
-        // TextureView only while manually rotated, then restore SurfaceView at 0°.
-        PlayerView oldPlayerView = videoPlayerView;
-        oldPlayerView.setPlayer(null);
-        viewerMediaContainer.removeView(oldPlayerView);
-
-        PlayerView replacement = createVideoPlayerView(shouldUseTexture);
-        replacement.setPlayer(videoPlayer);
-        videoPlayerView = replacement;
-        viewerContent = replacement;
-        viewerMediaContainer.addView(replacement,
-                new FrameLayout.LayoutParams(-1, -1));
-        if (currentViewerNeedsTransition) {
-            replacement.post(() -> {
-                if (viewerContent == replacement && currentViewerNeedsTransition) {
-                    applyViewerTransitionIfNeeded(replacement);
-                }
-            });
-        }
     }
 
     private void applyViewerTransitionIfNeeded(View view) {
@@ -1036,13 +1018,17 @@ public class MainActivity extends Activity {
         if (!showingViewer || currentViewer == null) return;
         currentViewerRotation = (currentViewerRotation + 90) % 360;
         indexDatabase.setRotation(currentViewer.url, currentViewerRotation);
-        updateVideoSurfaceForRotation();
-        applyViewerRotation();
+        if (currentViewer.video) {
+            applyVideoRotationEffect();
+        } else {
+            applyViewerRotation();
+        }
         Toast.makeText(this, "Поворот: " + currentViewerRotation + "°", Toast.LENGTH_SHORT).show();
     }
 
     private void applyViewerRotation() {
-        if (viewerMediaContainer == null || viewerContent == null) return;
+        if (viewerMediaContainer == null || viewerContent == null
+                || (currentViewer != null && currentViewer.video)) return;
         int containerWidth = viewerMediaContainer.getWidth();
         int containerHeight = viewerMediaContainer.getHeight();
         if (containerWidth <= 0 || containerHeight <= 0) return;
@@ -1304,7 +1290,7 @@ public class MainActivity extends Activity {
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", client.authorizationHeader());
-        headers.put("User-Agent", "MailCloud-TV/1.5.11");
+        headers.put("User-Agent", "MailCloud-TV/1.5.12");
         try {
             // MediaMetadataRetriever requests the video with the same WebDAV credentials
             // and extracts a real sync frame. Do not feed an MP4/MKV container to BitmapFactory.
@@ -1658,7 +1644,7 @@ public class MainActivity extends Activity {
 
         Request request = new Request.Builder()
                 .url(sourceUrl)
-                .header("User-Agent", "MailCloud-TV/1.5.11")
+                .header("User-Agent", "MailCloud-TV/1.5.12")
                 .get()
                 .build();
         String body;
@@ -1859,7 +1845,6 @@ public class MainActivity extends Activity {
     private void startSlideshow() {
         if (!showingViewer || currentViewer == null) return;
         slideshowActive = true;
-        updateVideoSurfaceForRotation();
         startRadioPlayback();
         updateViewerToolbarActions();
         // Photos use the three-second interval. Videos advance only after
@@ -1877,7 +1862,6 @@ public class MainActivity extends Activity {
         slideshowActive = false;
         slideshowTransitionPending = false;
         currentViewerNeedsTransition = false;
-        updateVideoSurfaceForRotation();
         updateViewerToolbarActions();
     }
 
