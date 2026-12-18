@@ -17,6 +17,7 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -94,6 +95,13 @@ public class MainActivity extends Activity {
     private int selectedDay;
     private boolean showingViewer;
     private WebDavClient.MediaFile currentViewer;
+    private int currentViewerIndex = -1;
+    private LinearLayout viewerToolbar;
+    private View viewerContent;
+    private TextView viewerBackAction;
+    private TextView viewerDeleteAction;
+    private boolean viewerToolbarVisible;
+    private AlertDialog viewerDeleteDialog;
     private TextView pageTitle;
     private int mediaPage;
     private boolean hasMoreMedia;
@@ -294,6 +302,7 @@ public class MainActivity extends Activity {
     private void showCalendar() {
         releaseVideoPlayer();
         showingViewer = false;
+        clearViewerReferences();
         if (level == 3) loadMediaPage();
         else media.clear();
         root = newRoot();
@@ -563,39 +572,51 @@ public class MainActivity extends Activity {
     }
 
     private void openViewer(WebDavClient.MediaFile item) {
+        releaseVideoPlayer();
         showingViewer = true;
         currentViewer = item;
+        currentViewerIndex = media.indexOf(item);
+        viewerToolbarVisible = false;
+        viewerDeleteDialog = null;
+
         root = newRoot();
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
+
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(14), dp(8), dp(14), dp(8));
         bar.setBackgroundColor(PANEL);
-        TextView back = toolbarAction("‹ Назад");
-        bar.addView(back);
-        back.setOnClickListener(v -> showCalendar());
+        bar.setVisibility(View.GONE);
+        viewerToolbar = bar;
+
+        viewerBackAction = toolbarAction("‹ Назад");
+        bar.addView(viewerBackAction);
+        viewerBackAction.setOnClickListener(v -> showCalendar());
+
         TextView title = text(item.name, 15, TEXT, true);
         title.setSingleLine(true);
         title.setGravity(Gravity.CENTER_VERTICAL);
         bar.addView(title, new LinearLayout.LayoutParams(0, dp(46), 1));
-        TextView delete = toolbarAction("Удалить");
-        bar.addView(delete);
-        delete.setOnClickListener(v -> confirmDelete(Collections.singletonList(item.url)));
+
+        viewerDeleteAction = toolbarAction("Удалить");
+        bar.addView(viewerDeleteAction);
+        viewerDeleteAction.setOnClickListener(v -> confirmDeleteViewerItem());
         page.addView(bar);
 
         if (item.video) {
             videoPlayerView = new PlayerView(this);
             videoPlayerView.setBackgroundColor(Color.BLACK);
-            videoPlayerView.setUseController(true);
-            videoPlayerView.setControllerAutoShow(true);
+            videoPlayerView.setUseController(false);
             videoPlayerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
             videoPlayerView.setFocusable(true);
+            videoPlayerView.setFocusableInTouchMode(true);
+            viewerContent = videoPlayerView;
             page.addView(videoPlayerView, new LinearLayout.LayoutParams(-1, 0, 1));
 
             Map<String, String> headers = new HashMap<>();
             headers.put("Authorization", client.authorizationHeader());
-            headers.put("User-Agent", "MailCloud-TV/1.5.0");
+            headers.put("User-Agent", "MailCloud-TV/1.5.2");
 
             OkHttpClient playbackHttp = new OkHttpClient.Builder()
                     .connectTimeout(30, TimeUnit.SECONDS)
@@ -607,7 +628,7 @@ public class MainActivity extends Activity {
                     .build();
 
             DataSource.Factory dataSourceFactory = new OkHttpDataSource.Factory(playbackHttp)
-                    .setUserAgent("MailCloud-TV/1.5.0")
+                    .setUserAgent("MailCloud-TV/1.5.2")
                     .setDefaultRequestProperties(headers);
             DefaultMediaSourceFactory mediaSourceFactory =
                     new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory);
@@ -636,25 +657,169 @@ public class MainActivity extends Activity {
             videoPlayer.setMediaItem(MediaItem.fromUri(item.url));
             videoPlayer.prepare();
             videoPlayer.play();
-            videoPlayerView.requestFocus();
         } else {
             ImageView image = new ImageView(this);
             image.setBackgroundColor(Color.BLACK);
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            image.setFocusable(true);
+            image.setFocusableInTouchMode(true);
+            image.setContentDescription(item.name);
+            image.setOnClickListener(v -> setViewerToolbarVisible(true));
+            viewerContent = image;
             page.addView(image, new LinearLayout.LayoutParams(-1, 0, 1));
             thumbnails.execute(() -> {
                 try {
                     byte[] bytes = client.download(item.url, 32 * 1024 * 1024);
                     Bitmap bitmap = decodeThumbnail(bytes);
                     if (bitmap != null) runOnUiThread(() -> {
-                        if (showingViewer && currentViewer == item) image.setImageBitmap(bitmap);
+                        if (showingViewer && currentViewer == item && viewerContent == image) {
+                            image.setImageBitmap(bitmap);
+                        }
                     });
                 } catch (Exception exception) {
-                    runOnUiThread(() -> Toast.makeText(this, "Ошибка загрузки фото: " + exception.getMessage(), Toast.LENGTH_LONG).show());
+                    runOnUiThread(() -> {
+                        if (showingViewer && currentViewer == item) {
+                            Toast.makeText(this, "Ошибка загрузки фото: " + exception.getMessage(), Toast.LENGTH_LONG).show();
+                        }
+                    });
                 }
             });
         }
+
         root.addView(page, new LinearLayout.LayoutParams(-1, -1));
+        if (viewerContent != null) viewerContent.requestFocus();
+    }
+
+    private void clearViewerReferences() {
+        viewerToolbar = null;
+        viewerContent = null;
+        viewerBackAction = null;
+        viewerDeleteAction = null;
+        viewerToolbarVisible = false;
+        currentViewer = null;
+        currentViewerIndex = -1;
+        viewerDeleteDialog = null;
+    }
+
+    private void setViewerToolbarVisible(boolean visible) {
+        if (!showingViewer || viewerToolbar == null) return;
+        viewerToolbarVisible = visible;
+        viewerToolbar.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (visible && viewerBackAction != null) {
+            viewerBackAction.requestFocus();
+        } else if (viewerContent != null) {
+            viewerContent.requestFocus();
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (showingViewer && viewerDeleteDialog != null && viewerDeleteDialog.isShowing()) {
+            return super.dispatchKeyEvent(event);
+        }
+        if (showingViewer && event.getAction() == KeyEvent.ACTION_DOWN) {
+            boolean toolbarHasFocus = viewerToolbarVisible
+                    && viewerToolbar != null
+                    && viewerToolbar.hasFocus();
+            switch (event.getKeyCode()) {
+                case KeyEvent.KEYCODE_DPAD_UP:
+                    if (event.getRepeatCount() == 0) {
+                        setViewerToolbarVisible(!viewerToolbarVisible);
+                    }
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                    if (!toolbarHasFocus) {
+                        if (event.getRepeatCount() == 0) navigateViewer(-1);
+                        return true;
+                    }
+                    break;
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    if (!toolbarHasFocus) {
+                        if (event.getRepeatCount() == 0) navigateViewer(1);
+                        return true;
+                    }
+                    break;
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                    if (event.getRepeatCount() == 0) confirmDeleteViewerItem();
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_CENTER:
+                case KeyEvent.KEYCODE_ENTER:
+                case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                    if (!toolbarHasFocus) {
+                        if (videoPlayer != null) {
+                            if (videoPlayer.isPlaying()) videoPlayer.pause();
+                            else videoPlayer.play();
+                        } else {
+                            setViewerToolbarVisible(true);
+                        }
+                        return true;
+                    }
+                    break;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private void navigateViewer(int direction) {
+        if (!showingViewer || currentViewer == null || currentViewerIndex < 0) return;
+        int target = currentViewerIndex + direction;
+        if (target >= 0 && target < media.size()) {
+            openViewer(media.get(target));
+            return;
+        }
+
+        if (direction > 0 && hasMoreMedia) {
+            mediaPage++;
+            loadMediaPage();
+            if (!media.isEmpty()) {
+                openViewer(media.get(0));
+                return;
+            }
+        } else if (direction < 0 && mediaPage > 0) {
+            mediaPage--;
+            loadMediaPage();
+            if (!media.isEmpty()) {
+                openViewer(media.get(media.size() - 1));
+                return;
+            }
+        }
+
+        Toast.makeText(this,
+                direction < 0 ? "Это первое фото или видео за этот день." : "Это последнее фото или видео за этот день.",
+                Toast.LENGTH_SHORT).show();
+    }
+
+    private void confirmDeleteViewerItem() {
+        if (!showingViewer || currentViewer == null
+                || (viewerDeleteDialog != null && viewerDeleteDialog.isShowing())) return;
+
+        WebDavClient.MediaFile item = currentViewer;
+        boolean[] accepted = {false};
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Удалить файл?")
+                .setMessage("Удалить «" + item.name + "» из облака Mail.ru?")
+                .setPositiveButton("ОК", (dialogInterface, which) -> {
+                    accepted[0] = true;
+                    deleteFiles(Collections.singletonList(item.url));
+                })
+                .setNegativeButton("Отмена", null)
+                .create();
+        viewerDeleteDialog = dialog;
+        dialog.setOnShowListener(ignored -> {
+            Button ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            if (ok != null) {
+                ok.setFocusable(true);
+                ok.setFocusableInTouchMode(true);
+                ok.requestFocus();
+            }
+        });
+        dialog.setOnDismissListener(ignored -> {
+            if (viewerDeleteDialog == dialog) viewerDeleteDialog = null;
+            if (!accepted[0] && showingViewer && viewerContent != null) {
+                viewerContent.requestFocus();
+            }
+        });
+        dialog.show();
     }
 
     private Bitmap loadVideoThumbnail(String videoUrl) {
@@ -715,6 +880,8 @@ public class MainActivity extends Activity {
     }
 
     private void deleteFiles(List<String> urls) {
+        showingViewer = false;
+        clearViewerReferences();
         releaseVideoPlayer();
         showProgress("Удаляю файлы из облака…");
         ArrayList<String> copy = new ArrayList<>(urls);
