@@ -802,6 +802,10 @@ public class MainActivity extends Activity {
         viewerRadioToggleAction = compactToolbarAction("▶ Радио");
         bar.addView(viewerRadioToggleAction);
         viewerRadioToggleAction.setOnClickListener(v -> toggleRadioPlayback());
+        viewerRadioToggleAction.setOnLongClickListener(v -> {
+            showRadioStationDialog();
+            return true;
+        });
 
         viewerRadioNextAction = compactToolbarAction("Радио ▶");
         bar.addView(viewerRadioNextAction);
@@ -1031,9 +1035,41 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        boolean radioPlayKey = keyCode == KeyEvent.KEYCODE_DPAD_CENTER
+                || keyCode == KeyEvent.KEYCODE_ENTER
+                || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
+
+        if (showingViewer && radioKeyPressed && radioPlayKey) {
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                uiHandler.removeCallbacks(radioLongPressRunnable);
+                boolean wasLongPress = radioLongPressTriggered;
+                radioKeyPressed = false;
+                radioLongPressTriggered = false;
+                if (!wasLongPress) toggleRadioPlayback();
+            }
+            return true;
+        }
+
+        if (showingViewer && radioStationDialog != null && radioStationDialog.isShowing()) {
+            return super.dispatchKeyEvent(event);
+        }
         if (showingViewer && viewerDeleteDialog != null && viewerDeleteDialog.isShowing()) {
             return super.dispatchKeyEvent(event);
         }
+
+        if (showingViewer && viewerToolbarVisible
+                && viewerRadioToggleAction != null
+                && viewerRadioToggleAction.isFocused()
+                && radioPlayKey
+                && event.getAction() == KeyEvent.ACTION_DOWN) {
+            radioKeyPressed = true;
+            radioLongPressTriggered = false;
+            uiHandler.removeCallbacks(radioLongPressRunnable);
+            uiHandler.postDelayed(radioLongPressRunnable, RADIO_LONG_PRESS_MS);
+            return true;
+        }
+
         if (showingViewer && event.getAction() == KeyEvent.ACTION_DOWN) {
             boolean toolbarHasFocus = viewerToolbarVisible
                     && viewerToolbar != null
@@ -1577,6 +1613,51 @@ public class MainActivity extends Activity {
         } catch (Exception exception) {
             throw new IOException("неверная ссылка на поток", exception);
         }
+    }
+
+    private void handleRadioLongPress() {
+        if (!radioKeyPressed || !showingViewer || !viewerToolbarVisible
+                || viewerRadioToggleAction == null || !viewerRadioToggleAction.isFocused()) return;
+        radioLongPressTriggered = true;
+        showRadioStationDialog();
+    }
+
+    private void showRadioStationDialog() {
+        if (!showingViewer || (radioStationDialog != null && radioStationDialog.isShowing())) return;
+        loadRadioStations();
+        if (radioStations.isEmpty()) {
+            Toast.makeText(this, "Список радиостанций пуст.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        String[] stationNames = new String[radioStations.size()];
+        for (int i = 0; i < radioStations.size(); i++) {
+            stationNames[i] = radioStations.get(i).name;
+        }
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Выбрать радиостанцию")
+                .setSingleChoiceItems(stationNames, radioStationIndex, (opened, which) -> {
+                    opened.dismiss();
+                    playRadioStation(which);
+                })
+                .setNegativeButton("Закрыть", (opened, which) -> opened.dismiss())
+                .create();
+        radioStationDialog = dialog;
+        dialog.setOnShowListener(ignored -> {
+            ListView list = dialog.getListView();
+            if (list != null) {
+                list.setSelection(radioStationIndex);
+                list.requestFocus();
+            }
+        });
+        dialog.setOnDismissListener(ignored -> {
+            if (radioStationDialog == dialog) radioStationDialog = null;
+            if (showingViewer && viewerRadioToggleAction != null && viewerToolbarVisible) {
+                viewerRadioToggleAction.requestFocus();
+            }
+        });
+        dialog.show();
     }
 
     private void changeRadioStation(int offset) {
