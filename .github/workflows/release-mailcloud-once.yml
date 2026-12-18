@@ -12,7 +12,6 @@ permissions:
 
 jobs:
   publish:
-    if: github.event.head_commit.message == 'ci(release): publish signed MailCloud 1.5.6 once'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout release source
