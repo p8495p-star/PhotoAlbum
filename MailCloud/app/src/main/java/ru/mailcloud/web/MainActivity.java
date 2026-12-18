@@ -134,6 +134,8 @@ public class MainActivity extends Activity {
     private boolean radioKeyPressed;
     private boolean radioLongPressTriggered;
     private boolean downloadInProgress;
+    private boolean currentViewerMediaReady;
+    private String slideshowScheduledMediaUrl;
     private int radioStationIndex;
     private long radioRequestToken;
     private ExoPlayer radioPlayer;
@@ -755,6 +757,9 @@ public class MainActivity extends Activity {
 
     private void openViewer(WebDavClient.MediaFile item) {
         rememberGalleryState(item.url);
+        uiHandler.removeCallbacks(slideshowAdvanceRunnable);
+        slideshowScheduledMediaUrl = null;
+        currentViewerMediaReady = false;
         releaseVideoPlayer();
         showingViewer = true;
         currentViewer = item;
@@ -855,6 +860,7 @@ public class MainActivity extends Activity {
             videoPlayer = new ExoPlayer.Builder(this)
                     .setMediaSourceFactory(mediaSourceFactory)
                     .build();
+            videoPlayer.setRepeatMode(Player.REPEAT_MODE_OFF);
             videoPlayer.addListener(new Player.Listener() {
                 @Override
                 public void onRenderedFirstFrame() {
@@ -865,12 +871,14 @@ public class MainActivity extends Activity {
 
                 @Override
                 public void onPlayerError(PlaybackException error) {
+                    if (showingViewer && currentViewer == item) {
+                        onViewerMediaReady(videoPlayerView);
+                    }
                     String detail = error.getMessage();
                     Throwable cause = error.getCause();
                     if (cause != null && cause.getMessage() != null) {
                         detail = (detail == null ? "" : detail + "\n") + cause.getMessage();
                     }
-                    scheduleSlideshowAdvance();
                     new AlertDialog.Builder(MainActivity.this)
                             .setTitle("Не удалось воспроизвести видео")
                             .setMessage((detail == null || detail.trim().isEmpty())
@@ -943,6 +951,8 @@ public class MainActivity extends Activity {
     }
 
     private void onViewerMediaReady(View view) {
+        if (!showingViewer || currentViewer == null) return;
+        currentViewerMediaReady = true;
         if (currentViewerNeedsTransition) {
             applySlideshowTransition(view);
             currentViewerNeedsTransition = false;
@@ -1711,11 +1721,14 @@ public class MainActivity extends Activity {
         updateVideoSurfaceForRotation();
         startRadioPlayback();
         updateViewerToolbarActions();
+        // The three-second interval starts only after this photo is decoded or
+        // the first video frame is rendered. Never time the buffering period.
         scheduleSlideshowAdvance();
     }
 
     private void stopSlideshow() {
         uiHandler.removeCallbacks(slideshowAdvanceRunnable);
+        slideshowScheduledMediaUrl = null;
         if (!slideshowActive) {
             slideshowTransitionPending = false;
             return;
@@ -1728,14 +1741,32 @@ public class MainActivity extends Activity {
     }
 
     private void scheduleSlideshowAdvance() {
+        if (!slideshowActive || !showingViewer || currentViewer == null
+                || !currentViewerMediaReady) return;
+
+        // A video can report another rendered-first-frame event after its
+        // SurfaceView/TextureView is recreated. Do not restart the 3-second
+        // timer for the same item on those callbacks.
+        String mediaUrl = currentViewer.url;
+        if (mediaUrl.equals(slideshowScheduledMediaUrl)) return;
+
         uiHandler.removeCallbacks(slideshowAdvanceRunnable);
-        if (slideshowActive && showingViewer && currentViewer != null) {
-            uiHandler.postDelayed(slideshowAdvanceRunnable, SLIDESHOW_INTERVAL_MS);
-        }
+        slideshowScheduledMediaUrl = mediaUrl;
+        uiHandler.postDelayed(slideshowAdvanceRunnable, SLIDESHOW_INTERVAL_MS);
     }
 
     private void advanceSlideshow() {
         if (!slideshowActive || !showingViewer || currentViewer == null) return;
+        if (slideshowScheduledMediaUrl == null
+                || !slideshowScheduledMediaUrl.equals(currentViewer.url)) return;
+
+        // Stop the current video at the three-second boundary, including when
+        // it is the last item and there is no next item to open.
+        if (videoPlayer != null) {
+            videoPlayer.pause();
+            videoPlayer.stop();
+        }
+        slideshowScheduledMediaUrl = null;
 
         if (currentViewerIndex >= 0 && currentViewerIndex + 1 < media.size()) {
             slideshowTransitionPending = true;
