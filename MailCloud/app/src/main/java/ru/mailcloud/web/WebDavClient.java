@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.List;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
@@ -120,7 +121,7 @@ final class WebDavClient {
                     sink.onBatch(new ArrayList<>(batch));
                     batch.clear();
                 }
-                if (progress != null) {
+                if (progress != null && mediaCount[0] % 100L == 0L) {
                     progress.onProgress(currentFolderCount, mediaCount[0], folder);
                 }
             });
@@ -251,6 +252,9 @@ final class WebDavClient {
                                     if (current.name == null || current.name.isEmpty()) {
                                         try {
                                             String path = new URL(current.url).getPath();
+                                            while (path.length() > 1 && path.endsWith("/")) {
+                                                path = path.substring(0, path.length() - 1);
+                                            }
                                             current.name = path.substring(path.lastIndexOf('/') + 1);
                                         } catch (Exception ignored) {
                                             current.name = "";
