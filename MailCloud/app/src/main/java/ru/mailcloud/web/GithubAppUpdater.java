@@ -88,6 +88,7 @@ final class GithubAppUpdater {
 
             String installedVersion = currentVersion(context);
             UpdateInfo best = null;
+            boolean hasPublishedMailCloudRelease = false;
             for (int i = 0; i < releases.length(); i++) {
                 JSONObject release = releases.optJSONObject(i);
                 if (release == null || release.optBoolean("draft", true) ||
@@ -103,6 +104,7 @@ final class GithubAppUpdater {
                 for (int a = 0; a < assets.length(); a++) {
                     JSONObject asset = assets.optJSONObject(a);
                     if (asset == null || !APK_ASSET_NAME.equals(asset.optString("name"))) continue;
+                    hasPublishedMailCloudRelease = true;
                     String url = asset.optString("browser_download_url", "");
                     if (url.isEmpty() || !url.startsWith("https://github.com/")) continue;
 
@@ -117,6 +119,10 @@ final class GithubAppUpdater {
                         best = candidate;
                     }
                 }
+            }
+            if (!hasPublishedMailCloudRelease) {
+                throw new IOException("На GitHub ещё не опубликован установочный релиз MailCloud. " +
+                        "Проверь позже: автоматическая публикация APK пока не настроена.");
             }
             return best;
         }

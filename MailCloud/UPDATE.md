@@ -30,11 +30,11 @@ In GitHub repository Settings → Secrets and variables → Actions, create thes
 The MailCloud TV player uses AndroidX Media3 ExoPlayer with the OkHttp data source and the same WebDAV authorization header for range requests. Video thumbnails are extracted from a real video frame with `MediaMetadataRetriever`; the video file is not downloaded just to create its thumbnail.
 
 
-Increase `versionCode` and `versionName` in `MailCloud/app/build.gradle`, commit the change, then push a tag pointing to that commit, for example:
+Increase ``versionCode` and `versionName` in `MailCloud/app/build.gradle`, commit the change, then push a tag pointing to that commit, for example:
 
 ```bash
-git tag mailcloud-v1.5.0
-git push origin mailcloud-v1.5.0
+git tag mailcloud-v1.5.1
+git push origin mailcloud-v1.5.1
 ```
 
 The `Publish MailCloud release` workflow builds a signed APK and attaches it to the matching GitHub Release as `MailCloud-TV.apk`. The app's update button then detects it.
