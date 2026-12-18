@@ -63,8 +63,10 @@ jobs:
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner 2>/dev/null | sort -V | tail -n 1)"
           test -n "$APKSIGNER"
           "$APKSIGNER" verify --verbose --print-certs MailCloud-TV.apk
-          ACTUAL="$( "$APKSIGNER" verify --print-certs MailCloud-TV.apk | awk -F': ' '/certificate SHA-256 digest:/ { gsub(":", "", $2); print toupper($2); exit }' )"
+          ACTUAL="$( "$APKSIGNER" verify --print-certs MailCloud-TV.apk | awk -F': ' '/certificate SHA-256 digest:/ { gsub(":", "", $NF); print toupper($NF); exit }' )"
           EXPECTED="CBA086028D361286D2D9E498FD4C892DAB3CEA67F1DA695E99739D805DB3A474"
+          echo "Actual certificate SHA-256: $ACTUAL"
+          echo "Expected certificate SHA-256: $EXPECTED"
           if [ "$ACTUAL" != "$EXPECTED" ]; then
             echo "::error::Signing certificate mismatch. Refusing to publish an APK that cannot update the previous installation."
             exit 1
