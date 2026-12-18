@@ -835,7 +835,7 @@ public class MainActivity extends Activity {
 
             Map<String, String> headers = new HashMap<>();
             headers.put("Authorization", client.authorizationHeader());
-            headers.put("User-Agent", "MailCloud-TV/1.5.6");
+            headers.put("User-Agent", "MailCloud-TV/1.5.7");
 
             OkHttpClient playbackHttp = new OkHttpClient.Builder()
                     .connectTimeout(30, TimeUnit.SECONDS)
@@ -847,7 +847,7 @@ public class MainActivity extends Activity {
                     .build();
 
             DataSource.Factory dataSourceFactory = new OkHttpDataSource.Factory(playbackHttp)
-                    .setUserAgent("MailCloud-TV/1.5.6")
+                    .setUserAgent("MailCloud-TV/1.5.7")
                     .setDefaultRequestProperties(headers);
             DefaultMediaSourceFactory mediaSourceFactory =
                     new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory);
@@ -1224,7 +1224,7 @@ public class MainActivity extends Activity {
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", client.authorizationHeader());
-        headers.put("User-Agent", "MailCloud-TV/1.5.0");
+        headers.put("User-Agent", "MailCloud-TV/1.5.7");
         try {
             // MediaMetadataRetriever requests the video with the same WebDAV credentials
             // and extracts a real sync frame. Do not feed an MP4/MKV container to BitmapFactory.
@@ -1578,7 +1578,7 @@ public class MainActivity extends Activity {
 
         Request request = new Request.Builder()
                 .url(sourceUrl)
-                .header("User-Agent", "MailCloud-TV/1.5.6")
+                .header("User-Agent", "MailCloud-TV/1.5.7")
                 .get()
                 .build();
         String body;
