@@ -50,38 +50,51 @@ jobs:
         run: |
           gradle -p MailCloud assembleTvRelease assembleMobileRelease
           cp MailCloud/app/build/outputs/apk/mobile/release/app-mobile-release.apk "$GITHUB_WORKSPACE/MailCloud-Mobile.apk"
+          cp MailCloud/app/build/outputs/apk/tv/release/app-tv-release.apk "$GITHUB_WORKSPACE/MailCloud-TV.apk"
 
-      - name: Create the mobile release tag for a branch build
+      - name: Create mobile and TV release tags for a branch build
         if: github.ref_type == 'branch'
         uses: actions/github-script@v7
         with:
           script: |
-            const tagName = "mailcloud-mobile-v1.0.0";
-            try {
-              await github.rest.git.createRef({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                ref: `refs/tags/${tagName}`,
-                sha: context.sha
-              });
-            } catch (error) {
-              if (error.status !== 422) throw error;
-              const existing = await github.rest.git.getRef({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                ref: `tags/${tagName}`
-              });
-              if (existing.data.object.sha !== context.sha) {
-                throw new Error(`Tag ${tagName} already points to a different commit.`);
+            const tags = ["mailcloud-mobile-v1.0.1", "mailcloud-v1.5.14"];
+            for (const tagName of tags) {
+              try {
+                await github.rest.git.createRef({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  ref: `refs/tags/${tagName}`,
+                  sha: context.sha
+                });
+              } catch (error) {
+                if (error.status !== 422) throw error;
+                const existing = await github.rest.git.getRef({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  ref: `tags/${tagName}`
+                });
+                if (existing.data.object.sha !== context.sha) {
+                  throw new Error(`Tag ${tagName} already points to a different commit.`);
+                }
               }
             }
 
       - name: Publish phone APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.0' }}
-          name: MailCloud Mobile v1.0.0
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.1' }}
+          name: MailCloud Mobile v1.0.1
           files: MailCloud-Mobile.apk
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+
+      - name: Publish TV APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mailcloud-v1.5.14
+          name: MailCloud TV v1.5.14
+          files: MailCloud-TV.apk
           generate_release_notes: true
           draft: false
           prerelease: false
