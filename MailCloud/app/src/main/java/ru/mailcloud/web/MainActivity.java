@@ -92,6 +92,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ConcurrentHashMap;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -122,6 +124,18 @@ public class MainActivity extends Activity {
     private final ExecutorService viewerLoader = Executors.newSingleThreadExecutor();
     private final ExecutorService thumbnails = Executors.newFixedThreadPool(2);
     private final ExecutorService radioWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService backgroundIndexer = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            task.run();
+        }, "mailcloud-background-index");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final AtomicBoolean automaticIndexSyncScheduled = new AtomicBoolean(false);
+    private final Set<String> deletedUrlsDuringBackgroundSync = ConcurrentHashMap.newKeySet();
+    private static final long FULL_BACKGROUND_SCAN_INTERVAL_MS = TimeUnit.DAYS.toMillis(7);
+    private long userInteractionVersion;
     private final ArrayList<WebDavClient.MediaFile> media = new ArrayList<>();
     private final Set<String> selected = new HashSet<>();
     private final Map<String, View> mediaCardViews = new HashMap<>();
@@ -335,12 +349,14 @@ public class MainActivity extends Activity {
             try {
                 client.testConnection();
                 if (indexDatabase.isIndexComplete()) {
+                    long previousLatestTimestamp = indexDatabase.getLatestTimestamp("all");
                     runOnUiThread(() -> {
                         if (!isFinishing()) {
                             selected.clear();
                             filter = "all";
                             mediaPage = 0;
                             showLatestDay();
+                            scheduleAutomaticIndexSync(previousLatestTimestamp);
                         }
                     });
                     return;
@@ -373,6 +389,85 @@ public class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private void scheduleAutomaticIndexSync(long previousLatestTimestamp) {
+        if (!automaticIndexSyncScheduled.compareAndSet(false, true)) return;
+        final long interactionVersionAtStart = userInteractionVersion;
+
+        backgroundIndexer.execute(() -> {
+            boolean incrementalCompleted = false;
+            try {
+                long lastSync = indexDatabase.getLastSyncTimestamp();
+                if (lastSync <= 0L) lastSync = previousLatestTimestamp;
+                if (lastSync <= 0L) lastSync = System.currentTimeMillis();
+
+                long scanFrom = startOfLocalDay(lastSync);
+                client.scanIndexSince(scanFrom, batch -> upsertAutomaticScanBatch(batch), null);
+                indexDatabase.finishIncrementalSync(System.currentTimeMillis());
+                incrementalCompleted = true;
+
+                runOnUiThread(() -> refreshCalendarAfterAutomaticSync(interactionVersionAtStart));
+
+                long lastFullScan = indexDatabase.getLastFullScanTimestamp();
+                long now = System.currentTimeMillis();
+                if (lastFullScan <= 0L || now - lastFullScan >= FULL_BACKGROUND_SCAN_INTERVAL_MS) {
+                    client.scanIndexInBackground(this::upsertBackgroundScanBatch);
+                    indexDatabase.finishBackgroundScan(System.currentTimeMillis());
+                    runOnUiThread(() -> refreshCalendarAfterAutomaticSync(interactionVersionAtStart));
+                }
+            } catch (Exception exception) {
+                if (!incrementalCompleted) {
+                    runOnUiThread(() -> {
+                        if (!isFinishing()) {
+                            Toast.makeText(this,
+                                    "Автопроверка облака не завершена. Повторю при следующем запуске.",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+            } finally {
+                synchronized (deletedUrlsDuringBackgroundSync) {
+                    deletedUrlsDuringBackgroundSync.clear();
+                }
+                automaticIndexSyncScheduled.set(false);
+            }
+        });
+    }
+
+    private void upsertAutomaticScanBatch(List<WebDavClient.MediaFile> batch) throws IOException {
+        upsertBackgroundBatchSafely(batch);
+    }
+
+    private void upsertBackgroundScanBatch(List<WebDavClient.MediaFile> batch) throws IOException {
+        upsertBackgroundBatchSafely(batch);
+    }
+
+    private void upsertBackgroundBatchSafely(List<WebDavClient.MediaFile> batch) {
+        synchronized (deletedUrlsDuringBackgroundSync) {
+            ArrayList<WebDavClient.MediaFile> safeItems = new ArrayList<>(batch.size());
+            for (WebDavClient.MediaFile item : batch) {
+                if (!deletedUrlsDuringBackgroundSync.contains(item.url)) safeItems.add(item);
+            }
+            if (!safeItems.isEmpty()) indexDatabase.upsertBatchPreservingScanToken(safeItems);
+        }
+    }
+
+    private void refreshCalendarAfterAutomaticSync(long interactionVersionAtStart) {
+        if (!isFinishing() && !showingViewer
+                && userInteractionVersion == interactionVersionAtStart) {
+            showCalendar();
+        }
+    }
+
+    private long startOfLocalDay(long timestamp) {
+        java.util.Calendar calendar = java.util.Calendar.getInstance();
+        calendar.setTimeInMillis(timestamp);
+        calendar.set(java.util.Calendar.HOUR_OF_DAY, 0);
+        calendar.set(java.util.Calendar.MINUTE, 0);
+        calendar.set(java.util.Calendar.SECOND, 0);
+        calendar.set(java.util.Calendar.MILLISECOND, 0);
+        return calendar.getTimeInMillis();
     }
 
     private void showLatestDay() {
@@ -1677,7 +1772,15 @@ public class MainActivity extends Activity {
                 ok.setFocusable(true);
                 ok.setFocusableInTouchMode(true);
                 applyFocusStyle(ok, 0xFF35465F, 0xFF315783, 8);
-                ok.requestFocus();
+                GradientDrawable selectedButton = new GradientDrawable();
+                selectedButton.setColor(0xFF315783);
+                selectedButton.setCornerRadius(dp(8));
+                selectedButton.setStroke(dp(3), 0xFFB8DCFF);
+                ok.setBackground(selectedButton);
+                ok.setTextColor(TEXT);
+                ok.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                ok.setElevation(dp(4));
+                ok.post(ok::requestFocus);
             }
             if (cancel != null) {
                 applyFocusStyle(cancel, 0xFF35465F, 0xFF315783, 8);
@@ -1873,6 +1976,9 @@ public class MainActivity extends Activity {
             for (String url : copy) {
                 try {
                     client.delete(url);
+                    synchronized (deletedUrlsDuringBackgroundSync) {
+                        deletedUrlsDuringBackgroundSync.add(url);
+                    }
                     deletedUrls.add(url);
                 } catch (Exception exception) {
                     error = exception.getMessage();
@@ -2650,7 +2756,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.3" : "MailCloud-TV/1.5.15";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.4" : "MailCloud-TV/1.5.16";
     }
 
     private LinearLayout newRoot() {
@@ -2888,6 +2994,12 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        userInteractionVersion++;
+    }
+
+    @Override
     protected void onPause() {
         if (showingViewer && currentViewer != null) {
             galleryFocusUrl = currentViewer.url;
@@ -2928,6 +3040,7 @@ public class MainActivity extends Activity {
         for (Future<?> task : thumbnailTasks.values()) task.cancel(true);
         thumbnailTasks.clear();
         radioWorker.shutdownNow();
+        backgroundIndexer.shutdownNow();
         worker.shutdownNow();
         viewerLoader.shutdownNow();
         thumbnails.shutdownNow();

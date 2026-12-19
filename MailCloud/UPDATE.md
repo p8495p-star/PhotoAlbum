@@ -86,3 +86,19 @@ all media actions on the second row. Actions are sized to fit the phone width
 instead of requiring a clipped horizontal toolbar. Swipe directions follow the
 on-screen navigation: right-to-left = next, left-to-right = previous,
 top-to-bottom = menu, bottom-to-top = delete confirmation.
+
+
+## Automatic incremental and historical library sync (TV 1.5.16 / Mobile 1.0.4)
+
+On launch, after the existing library is shown, MailCloud checks the cloud from the
+saved last-successful-sync date (local day start) through the current time. New and
+changed media from this range are merged into the local index without clearing older
+entries. The app then performs a low-priority historical scan in a separate worker,
+with a short pause between folders, on first upgrade and then at most once every
+seven days. The historical pass adds older items without blocking browsing or
+playback and never deletes existing index entries if interrupted. A successful
+full initial/manual scan also updates both sync markers.
+
+The adaptive launcher cloud is scaled down to fit Android's safe icon mask. The
+cloud-delete dialog now gives the default OK action a persistent highlighted border
+and requests focus after the dialog is shown.

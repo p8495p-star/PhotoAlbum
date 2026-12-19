@@ -42,12 +42,14 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/mailcloud-release.jks"
           echo "MAILCLOUD_KEYSTORE_PATH=$RUNNER_TEMP/mailcloud-release.jks" >> "$GITHUB_ENV"
 
-      - name: Build signed mobile APK
+      - name: Build signed TV and mobile APKs sequentially
         env:
           MAILCLOUD_KEYSTORE_PASSWORD: ${{ secrets.MAILCLOUD_KEYSTORE_PASSWORD }}
           MAILCLOUD_KEY_ALIAS: ${{ secrets.MAILCLOUD_KEY_ALIAS }}
           MAILCLOUD_KEY_PASSWORD: ${{ secrets.MAILCLOUD_KEY_PASSWORD }}
         run: |
+          gradle -p MailCloud --no-daemon --max-workers=2 assembleTvRelease
+          cp MailCloud/app/build/outputs/apk/tv/release/app-tv-release.apk "$GITHUB_WORKSPACE/MailCloud-TV.apk"
           gradle -p MailCloud --no-daemon --max-workers=2 assembleMobileRelease
           cp MailCloud/app/build/outputs/apk/mobile/release/app-mobile-release.apk "$GITHUB_WORKSPACE/MailCloud-Mobile.apk"
 
@@ -56,7 +58,7 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const tags = ["mailcloud-mobile-v1.0.3"];
+            const tags = ["mailcloud-mobile-v1.0.4", "mailcloud-v1.5.16"];
             for (const tagName of tags) {
               try {
                 await github.rest.git.createRef({
@@ -81,10 +83,20 @@ jobs:
       - name: Publish phone APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.3' }}
-          name: MailCloud Mobile v1.0.3
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.4' }}
+          name: MailCloud Mobile v1.0.4
           files: MailCloud-Mobile.apk
           generate_release_notes: true
           draft: false
           prerelease: false
 
+
+      - name: Publish TV APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mailcloud-v1.5.16
+          name: MailCloud TV v1.5.16
+          files: MailCloud-TV.apk
+          generate_release_notes: true
+          draft: false
+          prerelease: false

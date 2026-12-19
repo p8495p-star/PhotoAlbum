@@ -95,6 +95,21 @@ final class WebDavClient {
     }
 
     void scanIndex(MediaSink sink, Progress progress) throws IOException {
+        scanIndexInternal(0L, 0L, sink, progress);
+    }
+
+    void scanIndexSince(long modifiedAtInclusive, MediaSink sink, Progress progress)
+            throws IOException {
+        scanIndexInternal(Math.max(0L, modifiedAtInclusive), 0L, sink, progress);
+    }
+
+    void scanIndexInBackground(MediaSink sink) throws IOException {
+        // Slow the historical pass down so browsing and playback retain priority.
+        scanIndexInternal(0L, 180L, sink, null);
+    }
+
+    private void scanIndexInternal(long modifiedAtInclusive, long folderDelayMs,
+                                   MediaSink sink, Progress progress) throws IOException {
         ArrayDeque<String> folders = new ArrayDeque<>();
         Set<String> visited = new HashSet<>();
         ArrayList<MediaFile> batch = new ArrayList<>(DATABASE_BATCH_SIZE);
@@ -106,6 +121,16 @@ final class WebDavClient {
             String folder = folders.removeFirst();
             if (!visited.add(folder)) continue;
             folderCount++;
+
+            if (folderDelayMs > 0L && folderCount > 1) {
+                try {
+                    Thread.sleep(folderDelayMs);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Фоновая индексация прервана", interrupted);
+                }
+            }
+
             final int currentFolderCount = folderCount;
             if (progress != null) progress.onProgress(currentFolderCount, mediaCount[0], folder);
 
@@ -118,7 +143,7 @@ final class WebDavClient {
                 String lower = entry.name.toLowerCase(Locale.ROOT);
                 boolean video = isVideo(lower);
                 if (!video && !isImage(lower)) return;
-                if (entry.modifiedAt <= 0L) return;
+                if (entry.modifiedAt <= 0L || entry.modifiedAt < modifiedAtInclusive) return;
 
                 batch.add(new MediaFile(entry.url, entry.name, video, entry.size,
                         entry.modifiedAt, entry.modifiedAt));
@@ -361,7 +386,8 @@ final class WebDavClient {
         }
         return new Request.Builder().url(target)
                 .header("Authorization", authorization)
-                .header("User-Agent", "MailCloud-TV/1.5.9");
+                .header("User-Agent", BuildConfig.IS_MOBILE
+                        ? "MailCloud-Mobile/1.0.4" : "MailCloud-TV/1.5.16");
     }
 
     private String resolveHref(String href) {

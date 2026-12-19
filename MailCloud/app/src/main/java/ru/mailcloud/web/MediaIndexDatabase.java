@@ -12,7 +12,7 @@ import java.util.List;
 
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
-    private static final int DATABASE_VERSION = 4;
+    private static final int DATABASE_VERSION = 5;
     private static final String TABLE_MEDIA = "media";
     private static final String TABLE_META = "index_meta";
     private static final String TABLE_ROTATION = "media_rotation";
@@ -39,6 +39,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE " + TABLE_META + " (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)");
         db.execSQL("CREATE TABLE " + TABLE_ROTATION + " (url TEXT PRIMARY KEY NOT NULL, rotation_degrees INTEGER NOT NULL)");
         setMeta(db, "index_complete", "0");
+        setMeta(db, "last_sync_at", "0");
+        setMeta(db, "last_full_scan_at", "0");
     }
 
     @Override
@@ -62,6 +64,14 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_type_modified_order ON " + TABLE_MEDIA +
                     "(is_video, modified_at DESC, name COLLATE NOCASE ASC)");
         }
+        if (oldVersion < 5) {
+            long latestIndexed = queryLong(db,
+                    "SELECT COALESCE(MAX(modified_at), 0) FROM " + TABLE_MEDIA, null);
+            // Existing v4 libraries are already indexed. Start the delta pass on
+            // the day of their newest item and schedule one safe historical backfill.
+            setMeta(db, "last_sync_at", String.valueOf(latestIndexed));
+            setMeta(db, "last_full_scan_at", "0");
+        }
     }
 
     synchronized boolean isIndexComplete() {
@@ -69,6 +79,34 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         try (Cursor cursor = db.query(TABLE_META, new String[]{"value"},
                 "key = ?", new String[]{"index_complete"}, null, null, null)) {
             return cursor.moveToFirst() && "1".equals(cursor.getString(0));
+        }
+    }
+
+    synchronized long getLastSyncTimestamp() {
+        return getMetaLong("last_sync_at");
+    }
+
+    synchronized long getLastFullScanTimestamp() {
+        return getMetaLong("last_full_scan_at");
+    }
+
+    synchronized void finishIncrementalSync(long completedAt) {
+        setMeta(getWritableDatabase(), "last_sync_at", String.valueOf(completedAt));
+    }
+
+    synchronized void finishBackgroundScan(long completedAt) {
+        setMeta(getWritableDatabase(), "last_full_scan_at", String.valueOf(completedAt));
+    }
+
+    private long getMetaLong(String key) {
+        try (Cursor cursor = getReadableDatabase().query(TABLE_META, new String[]{"value"},
+                "key = ?", new String[]{key}, null, null, null)) {
+            if (!cursor.moveToFirst()) return 0L;
+            try {
+                return Long.parseLong(cursor.getString(0));
+            } catch (NumberFormatException ignored) {
+                return 0L;
+            }
         }
     }
 
@@ -97,6 +135,32 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         }
     }
 
+    synchronized void upsertBatchPreservingScanToken(List<WebDavClient.MediaFile> items) {
+        if (items == null || items.isEmpty()) return;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            for (WebDavClient.MediaFile item : items) {
+                ContentValues values = new ContentValues();
+                values.put("name", item.name);
+                values.put("is_video", item.video ? 1 : 0);
+                values.put("size", item.size);
+                values.put("modified_at", item.modifiedAt);
+
+                int updated = db.update(TABLE_MEDIA, values, "url = ?", new String[]{item.url});
+                if (updated == 0) {
+                    values.put("url", item.url);
+                    values.put("scan_token", "");
+                    db.insertWithOnConflict(
+                            TABLE_MEDIA, null, values, SQLiteDatabase.CONFLICT_IGNORE);
+                }
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
     synchronized void finishSync(String token) {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
@@ -104,7 +168,10 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             db.delete(TABLE_MEDIA, "scan_token <> ?", new String[]{token});
             db.delete(TABLE_ROTATION,
                     "url NOT IN (SELECT url FROM " + TABLE_MEDIA + ")", null);
+            long completedAt = System.currentTimeMillis();
             setMeta(db, "index_complete", "1");
+            setMeta(db, "last_sync_at", String.valueOf(completedAt));
+            setMeta(db, "last_full_scan_at", String.valueOf(completedAt));
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
