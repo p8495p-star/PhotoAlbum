@@ -7,11 +7,14 @@ import android.content.ContentValues;
 import android.content.SharedPreferences;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Rect;
 import android.graphics.BitmapFactory;
 import android.graphics.Matrix;
 import android.media.MediaMetadataRetriever;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
@@ -27,10 +30,10 @@ import android.webkit.MimeTypeMap;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.PixelCopy;
 import android.view.ViewConfiguration;
 import android.view.View;
 import android.view.WindowManager;
-import android.view.animation.AccelerateDecelerateInterpolator;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -79,7 +82,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.Random;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.concurrent.ExecutorService;
@@ -115,7 +117,6 @@ public class MainActivity extends Activity {
     private final Map<String, View> mediaCardViews = new HashMap<>();
     private final ArrayList<RadioStation> radioStations = new ArrayList<>();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
-    private final Random transitionRandom = new Random();
     private final Runnable slideshowAdvanceRunnable = this::advanceSlideshow;
     private final Runnable radioLongPressRunnable = this::handleRadioLongPress;
     private final Runnable slideshowLongPressRunnable = this::handleSlideshowLongPress;
@@ -172,6 +173,8 @@ public class MainActivity extends Activity {
     private TextView viewerDownloadAction;
     private TextView viewerDeleteAction;
     private FrameLayout viewerMediaContainer;
+    private ImageView viewerTransitionOverlay;
+    private long viewerOpenRequestToken;
     private int currentViewerRotation;
     private boolean viewerToolbarVisible;
     private AlertDialog viewerDeleteDialog;
@@ -387,6 +390,8 @@ public class MainActivity extends Activity {
     }
 
     private void showCalendar() {
+        viewerOpenRequestToken++;
+        clearViewerTransitionOverlay();
         releaseVideoPlayer();
         showingViewer = false;
         clearViewerReferences();
@@ -774,11 +779,100 @@ public class MainActivity extends Activity {
     }
 
     private void openViewer(WebDavClient.MediaFile item) {
-        rememberGalleryState(item.url);
+        if (item == null) return;
+
         uiHandler.removeCallbacks(slideshowAdvanceRunnable);
         slideshowScheduledMediaUrl = null;
+        long requestToken = ++viewerOpenRequestToken;
+
+        if (showingViewer && currentViewer != null && viewerMediaContainer != null) {
+            captureViewerFrameAndOpen(item, requestToken);
+        } else {
+            openViewer(item, null, requestToken);
+        }
+    }
+
+    /**
+     * Keeps the last rendered frame visible while the next file is fetched or
+     * the video decoder prepares its first frame. Photo views can be captured
+     * synchronously; SurfaceView video output is captured with PixelCopy.
+     */
+    private void captureViewerFrameAndOpen(WebDavClient.MediaFile nextItem, long requestToken) {
+        FrameLayout previousContainer = viewerMediaContainer;
+        if (previousContainer == null || previousContainer.getWidth() <= 0
+                || previousContainer.getHeight() <= 0) {
+            openViewer(nextItem, null, requestToken);
+            return;
+        }
+
+        if (currentViewer == null || !currentViewer.video) {
+            openViewer(nextItem, captureViewerFrame(previousContainer), requestToken);
+            return;
+        }
+
+        int width = previousContainer.getWidth();
+        int height = previousContainer.getHeight();
+        int[] location = new int[2];
+        previousContainer.getLocationInWindow(location);
+        Rect sourceRect = new Rect(
+                location[0], location[1],
+                location[0] + width, location[1] + height);
+
+        View decor = getWindow().getDecorView();
+        Rect windowBounds = new Rect(0, 0, decor.getWidth(), decor.getHeight());
+        if (!sourceRect.intersect(windowBounds) || sourceRect.isEmpty()) {
+            openViewer(nextItem, captureViewerFrame(previousContainer), requestToken);
+            return;
+        }
+
+        Bitmap frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        try {
+            PixelCopy.request(getWindow(), sourceRect, frame, copyResult -> {
+                if (requestToken != viewerOpenRequestToken) {
+                    if (!frame.isRecycled()) frame.recycle();
+                    return;
+                }
+                if (copyResult == PixelCopy.SUCCESS) {
+                    openViewer(nextItem, frame, requestToken);
+                } else {
+                    if (!frame.isRecycled()) frame.recycle();
+                    openViewer(nextItem, captureViewerFrame(previousContainer), requestToken);
+                }
+            }, uiHandler);
+        } catch (RuntimeException exception) {
+            if (!frame.isRecycled()) frame.recycle();
+            openViewer(nextItem, captureViewerFrame(previousContainer), requestToken);
+        }
+    }
+
+    private Bitmap captureViewerFrame(View view) {
+        if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0) return null;
+        Bitmap frame = null;
+        try {
+            frame = Bitmap.createBitmap(
+                    view.getWidth(), view.getHeight(), Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(frame);
+            view.draw(canvas);
+            return frame;
+        } catch (RuntimeException exception) {
+            if (frame != null && !frame.isRecycled()) frame.recycle();
+            return null;
+        }
+    }
+
+    private void openViewer(
+            WebDavClient.MediaFile item,
+            Bitmap previousFrame,
+            long requestToken) {
+        if (requestToken != viewerOpenRequestToken || item == null) {
+            if (previousFrame != null && !previousFrame.isRecycled()) previousFrame.recycle();
+            return;
+        }
+
+        rememberGalleryState(item.url);
         currentViewerMediaReady = false;
         releaseVideoPlayer();
+        clearViewerTransitionOverlay();
         showingViewer = true;
         currentViewer = item;
         currentViewerNeedsTransition = slideshowActive && slideshowTransitionPending;
@@ -901,13 +995,16 @@ public class MainActivity extends Activity {
                     runOnUiThread(() -> {
                         if (showingViewer && currentViewer == item) {
                             Toast.makeText(this, "Ошибка загрузки фото: " + exception.getMessage(), Toast.LENGTH_LONG).show();
-                            onViewerMediaReady(image);
+                            onViewerMediaFailed();
                         }
                     });
                 }
             });
         }
 
+        if (previousFrame != null && !previousFrame.isRecycled()) {
+            showViewerTransitionOverlay(previousFrame);
+        }
         root.addView(page, new LinearLayout.LayoutParams(-1, -1));
         if (viewerMediaContainer != null) {
             viewerMediaContainer.post(this::applyViewerRotation);
@@ -990,7 +1087,7 @@ public class MainActivity extends Activity {
             public void onPlayerError(PlaybackException error) {
                 if (videoPlayer != player || !showingViewer || currentViewer != item) return;
                 if (videoPlayerView != null) {
-                    onViewerMediaReady(videoPlayerView);
+                    onViewerMediaFailed();
                 }
                 String detail = error.getMessage();
                 Throwable cause = error.getCause();
@@ -1028,7 +1125,8 @@ public class MainActivity extends Activity {
         // SurfaceView keeps the decoder on Android TV's efficient direct-output path.
         // Manual rotation is applied to decoded frames without replacing this view.
         PlayerView playerView = new PlayerView(this);
-        playerView.setBackgroundColor(Color.BLACK);
+        playerView.setBackgroundColor(Color.TRANSPARENT);
+        playerView.setShutterBackgroundColor(Color.TRANSPARENT);
         playerView.setUseController(false);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
         playerView.setFocusable(true);
@@ -1057,17 +1155,71 @@ public class MainActivity extends Activity {
         if (!showingViewer || currentViewer == null) return;
         currentViewerMediaReady = true;
         applyViewerTransitionIfNeeded(view);
+        fadeViewerTransitionOverlay();
         scheduleSlideshowAdvance();
     }
 
-    private void applyViewerTransitionIfNeeded(View view) {
-        if (!currentViewerNeedsTransition) return;
-        // Animated transforms on a video surface compete with video composition.
-        // Keep animated slideshow transitions for photos only.
-        if (currentViewer != null && !currentViewer.video) {
-            applySlideshowTransition(view);
+    private void onViewerMediaFailed() {
+        if (!showingViewer || currentViewer == null) return;
+        // Keep the previous frame visible on a failed load instead of exposing
+        // the black placeholder. Slideshow can still move past the failed file.
+        currentViewerMediaReady = true;
+        if (slideshowActive && !currentViewer.video) {
+            scheduleSlideshowAdvance();
         }
+    }
+
+    private void applyViewerTransitionIfNeeded(View view) {
+        // The previous frame overlay now provides the transition. Do not start
+        // old random transforms from a transparent/black starting frame.
         currentViewerNeedsTransition = false;
+    }
+
+    private void showViewerTransitionOverlay(Bitmap frame) {
+        if (viewerMediaContainer == null || frame == null || frame.isRecycled()) return;
+        ImageView overlay = new ImageView(this);
+        overlay.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        overlay.setImageBitmap(frame);
+        overlay.setFocusable(false);
+        overlay.setClickable(false);
+        viewerMediaContainer.addView(overlay,
+                new FrameLayout.LayoutParams(-1, -1));
+        overlay.bringToFront();
+        viewerTransitionOverlay = overlay;
+    }
+
+    private void fadeViewerTransitionOverlay() {
+        ImageView overlay = viewerTransitionOverlay;
+        if (overlay == null) return;
+
+        overlay.animate().cancel();
+        overlay.animate()
+                .alpha(0f)
+                .setDuration(320L)
+                .withEndAction(() -> removeViewerTransitionOverlay(overlay))
+                .start();
+    }
+
+    private void clearViewerTransitionOverlay() {
+        ImageView overlay = viewerTransitionOverlay;
+        if (overlay != null) {
+            removeViewerTransitionOverlay(overlay);
+        }
+    }
+
+    private void removeViewerTransitionOverlay(ImageView overlay) {
+        if (overlay == null) return;
+        overlay.animate().cancel();
+        if (viewerTransitionOverlay == overlay) viewerTransitionOverlay = null;
+        android.graphics.drawable.Drawable drawable = overlay.getDrawable();
+        overlay.setImageDrawable(null);
+        if (overlay.getParent() instanceof FrameLayout) {
+            ((FrameLayout) overlay.getParent()).removeView(overlay);
+        }
+        if (drawable instanceof BitmapDrawable) {
+            Bitmap bitmap = ((BitmapDrawable) drawable).getBitmap();
+            if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+        }
     }
 
     private void rotateViewerItem() {
@@ -1101,6 +1253,7 @@ public class MainActivity extends Activity {
     }
 
     private void clearViewerReferences() {
+        clearViewerTransitionOverlay();
         viewerToolbar = null;
         viewerContent = null;
         viewerBackAction = null;
@@ -1999,63 +2152,6 @@ public class MainActivity extends Activity {
         Toast.makeText(this, "В библиотеке больше нет медиа для слайдшоу.", Toast.LENGTH_SHORT).show();
     }
 
-    private void applySlideshowTransition(View view) {
-        if (view == null) return;
-        view.animate().cancel();
-        float width = Math.max(dp(240), viewerMediaContainer == null
-                ? getResources().getDisplayMetrics().widthPixels
-                : viewerMediaContainer.getWidth());
-        float height = Math.max(dp(160), viewerMediaContainer == null
-                ? getResources().getDisplayMetrics().heightPixels
-                : viewerMediaContainer.getHeight());
-        view.setPivotX(view.getWidth() / 2f);
-        view.setPivotY(view.getHeight() / 2f);
-        view.setAlpha(1f);
-        view.setTranslationX(0f);
-        view.setTranslationY(0f);
-        view.setScaleX(1f);
-        view.setScaleY(1f);
-        view.setRotationY(0f);
-
-        switch (transitionRandom.nextInt(6)) {
-            case 0:
-                view.setAlpha(0f);
-                break;
-            case 1:
-                view.setTranslationX(width);
-                view.setAlpha(0.65f);
-                break;
-            case 2:
-                view.setTranslationX(-width);
-                view.setAlpha(0.65f);
-                break;
-            case 3:
-                view.setTranslationY(height * 0.65f);
-                view.setAlpha(0.55f);
-                break;
-            case 4:
-                view.setScaleX(0.72f);
-                view.setScaleY(0.72f);
-                view.setAlpha(0.45f);
-                break;
-            default:
-                view.setRotationY(65f);
-                view.setAlpha(0.15f);
-                break;
-        }
-
-        view.animate()
-                .alpha(1f)
-                .translationX(0f)
-                .translationY(0f)
-                .scaleX(1f)
-                .scaleY(1f)
-                .rotationY(0f)
-                .setDuration(650L)
-                .setInterpolator(new AccelerateDecelerateInterpolator())
-                .start();
-    }
-
     private void checkForAppUpdate() {
         Toast.makeText(this, "Проверяю обновления на GitHub…", Toast.LENGTH_SHORT).show();
         worker.execute(() -> {
@@ -2364,7 +2460,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.0" : "MailCloud-TV/1.5.13";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.1" : "MailCloud-TV/1.5.14";
     }
 
     private LinearLayout newRoot() {
