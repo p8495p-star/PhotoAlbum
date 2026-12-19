@@ -63,3 +63,14 @@ viewer while the next image is downloaded or the video decoder produces its firs
 frame. The retained frame then fades away. Video frames are captured through
 Android PixelCopy; photos are captured from the active view. The old randomized
 transitions that could start from a fully transparent frame have been removed.
+
+
+## Faster first media after selecting a day (TV 1.5.15 / Mobile 1.0.2)
+
+The gallery now loads photo thumbnails only for cards around the visible area.
+Video preview extraction is delayed until the gallery is idle and processes one
+visible video at a time. Full-size photo loading has its own priority executor,
+so it no longer waits behind thumbnail downloads. A small in-memory thumbnail
+cache keeps recently viewed days responsive. The local media index adds
+composite ordering indexes for date-range queries and the initial day page is
+smaller to reduce UI work.

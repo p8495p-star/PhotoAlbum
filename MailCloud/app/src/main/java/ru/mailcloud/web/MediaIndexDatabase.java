@@ -12,7 +12,7 @@ import java.util.List;
 
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
-    private static final int DATABASE_VERSION = 3;
+    private static final int DATABASE_VERSION = 4;
     private static final String TABLE_MEDIA = "media";
     private static final String TABLE_META = "index_meta";
     private static final String TABLE_ROTATION = "media_rotation";
@@ -32,6 +32,10 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 "modified_at INTEGER NOT NULL," +
                 "scan_token TEXT NOT NULL DEFAULT '')");
         db.execSQL("CREATE INDEX idx_media_modified_at ON " + TABLE_MEDIA + "(modified_at)");
+        db.execSQL("CREATE INDEX idx_media_modified_order ON " + TABLE_MEDIA +
+                "(modified_at DESC, name COLLATE NOCASE ASC)");
+        db.execSQL("CREATE INDEX idx_media_type_modified_order ON " + TABLE_MEDIA +
+                "(is_video, modified_at DESC, name COLLATE NOCASE ASC)");
         db.execSQL("CREATE TABLE " + TABLE_META + " (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)");
         db.execSQL("CREATE TABLE " + TABLE_ROTATION + " (url TEXT PRIMARY KEY NOT NULL, rotation_degrees INTEGER NOT NULL)");
         setMeta(db, "index_complete", "0");
@@ -51,6 +55,12 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         if (oldVersion < 3) {
             db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_ROTATION +
                     " (url TEXT PRIMARY KEY NOT NULL, rotation_degrees INTEGER NOT NULL)");
+        }
+        if (oldVersion < 4) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_modified_order ON " + TABLE_MEDIA +
+                    "(modified_at DESC, name COLLATE NOCASE ASC)");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_type_modified_order ON " + TABLE_MEDIA +
+                    "(is_video, modified_at DESC, name COLLATE NOCASE ASC)");
         }
     }
 

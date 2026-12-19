@@ -26,6 +26,7 @@ import android.provider.MediaStore;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.text.InputType;
+import android.util.LruCache;
 import android.webkit.MimeTypeMap;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -85,6 +86,7 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
@@ -101,7 +103,10 @@ public class MainActivity extends Activity {
     private static final int TEXT = Color.WHITE;
     private static final int MUTED = Color.rgb(177, 190, 210);
     private static final String KEY_ALIAS = "mailcloud_tv_key";
-    private static final int MEDIA_PAGE_SIZE = 120;
+    private static final int MEDIA_PAGE_SIZE = 60;
+    private static final int THUMBNAIL_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
+    private static final int THUMBNAIL_CACHE_BYTES = 12 * 1024 * 1024;
+    private static final long VIDEO_THUMBNAIL_IDLE_DELAY_MS = 1800L;
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
 
     private static final int DEFAULT_SLIDESHOW_INTERVAL_SECONDS = 3;
@@ -110,16 +115,30 @@ public class MainActivity extends Activity {
     private static final long RADIO_LONG_PRESS_MS = 550L;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final ExecutorService thumbnails = Executors.newFixedThreadPool(3);
+    // Full-size viewer loads never wait behind gallery thumbnail requests.
+    private final ExecutorService viewerLoader = Executors.newSingleThreadExecutor();
+    private final ExecutorService thumbnails = Executors.newFixedThreadPool(2);
     private final ExecutorService radioWorker = Executors.newSingleThreadExecutor();
     private final ArrayList<WebDavClient.MediaFile> media = new ArrayList<>();
     private final Set<String> selected = new HashSet<>();
     private final Map<String, View> mediaCardViews = new HashMap<>();
+    private final Map<String, ImageView> mediaThumbnailViews = new HashMap<>();
+    private final Map<String, WebDavClient.MediaFile> mediaItemsByUrl = new HashMap<>();
+    private final Set<String> thumbnailLoadsRequested = new HashSet<>();
+    private final Map<String, Future<?>> thumbnailTasks = new HashMap<>();
+    private final LruCache<String, Bitmap> thumbnailCache =
+            new LruCache<String, Bitmap>(THUMBNAIL_CACHE_BYTES) {
+                @Override
+                protected int sizeOf(String key, Bitmap bitmap) {
+                    return bitmap == null ? 1 : Math.max(1, bitmap.getByteCount());
+                }
+            };
     private final ArrayList<RadioStation> radioStations = new ArrayList<>();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable slideshowAdvanceRunnable = this::advanceSlideshow;
     private final Runnable radioLongPressRunnable = this::handleRadioLongPress;
     private final Runnable slideshowLongPressRunnable = this::handleSlideshowLongPress;
+    private final Runnable delayedVideoThumbnailRunnable = this::loadNextVisibleVideoThumbnail;
     private final OkHttpClient radioHttpClient = new OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
@@ -183,6 +202,10 @@ public class MainActivity extends Activity {
     private TextView pageTitle;
     private int mediaPage;
     private boolean hasMoreMedia;
+    private long thumbnailGeneration;
+    private boolean videoThumbnailInFlight;
+    private String activeVideoThumbnailUrl;
+    private Future<?> viewerImageLoad;
     private ExoPlayer videoPlayer;
     private PlayerView videoPlayerView;
 
@@ -393,9 +416,19 @@ public class MainActivity extends Activity {
         viewerOpenRequestToken++;
         clearViewerTransitionOverlay();
         releaseVideoPlayer();
+        cancelViewerImageLoad();
+        uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
+        thumbnailGeneration++;
+        for (Future<?> task : thumbnailTasks.values()) task.cancel(true);
+        thumbnailTasks.clear();
+        thumbnailLoadsRequested.clear();
+        videoThumbnailInFlight = false;
+        activeVideoThumbnailUrl = null;
         showingViewer = false;
         clearViewerReferences();
         mediaCardViews.clear();
+        mediaThumbnailViews.clear();
+        mediaItemsByUrl.clear();
         galleryScrollView = null;
         if (level == 3) loadMediaPage();
         else media.clear();
@@ -410,12 +443,16 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         galleryScrollView = scroll;
         scroll.setFillViewport(false);
+        scroll.setOnScrollChangeListener((View view, int scrollX, int scrollY,
+                                          int oldScrollX, int oldScrollY) ->
+                scheduleVisibleThumbnailLoads());
         scroll.addView(content);
         page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         root.addView(page, new LinearLayout.LayoutParams(-1, -1));
         renderCalendarLevel();
         restoreGalleryPosition();
         persistGalleryPosition();
+        scheduleVisibleThumbnailLoads();
     }
 
     private boolean restoreSavedGalleryPosition() {
@@ -725,6 +762,12 @@ public class MainActivity extends Activity {
         image.setBackgroundColor(Color.rgb(38, 48, 65));
         String key = item.url;
         image.setTag(key);
+        mediaThumbnailViews.put(key, image);
+        mediaItemsByUrl.put(key, item);
+        Bitmap cachedThumbnail = thumbnailCache.get(key);
+        if (cachedThumbnail != null && !cachedThumbnail.isRecycled()) {
+            image.setImageBitmap(cachedThumbnail);
+        }
         inner.addView(image, new LinearLayout.LayoutParams(-1, dp(112)));
         TextView name = text(item.video ? "▶ " + item.name : item.name, 12, TEXT, false);
         name.setMaxLines(2);
@@ -761,26 +804,150 @@ public class MainActivity extends Activity {
             showCalendar();
             return true;
         });
-        thumbnails.execute(() -> {
-            try {
-                Bitmap bitmap;
-                if (item.video) {
-                    bitmap = loadVideoThumbnail(key);
-                } else {
-                    byte[] bytes = client.download(key, 12 * 1024 * 1024);
-                    bitmap = decodeThumbnail(bytes);
-                }
-                if (bitmap != null) runOnUiThread(() -> {
-                    if (key.equals(image.getTag())) image.setImageBitmap(bitmap);
-                });
-            } catch (Exception ignored) { }
-        });
         return card;
+    }
+
+    private void scheduleVisibleThumbnailLoads() {
+        if (level != 3 || galleryScrollView == null || showingViewer) {
+            uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
+            return;
+        }
+
+        galleryScrollView.post(this::loadVisiblePhotoThumbnails);
+        uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
+        uiHandler.postDelayed(delayedVideoThumbnailRunnable, VIDEO_THUMBNAIL_IDLE_DELAY_MS);
+    }
+
+    private boolean isCardNearViewport(View card, boolean prefetch) {
+        if (galleryScrollView == null || card == null || card.getHeight() <= 0) return false;
+
+        int[] viewportLocation = new int[2];
+        int[] cardLocation = new int[2];
+        galleryScrollView.getLocationOnScreen(viewportLocation);
+        card.getLocationOnScreen(cardLocation);
+
+        int viewportTop = viewportLocation[1];
+        int viewportBottom = viewportTop + galleryScrollView.getHeight();
+        int cardTop = cardLocation[1];
+        int cardBottom = cardTop + card.getHeight();
+        int margin = prefetch ? dp(180) : 0;
+
+        return cardBottom >= viewportTop - margin
+                && cardTop <= viewportBottom + margin;
+    }
+
+    private void loadVisiblePhotoThumbnails() {
+        if (level != 3 || galleryScrollView == null || showingViewer) return;
+
+        // Photos in the visible area and the next row are loaded first.
+        for (WebDavClient.MediaFile item : media) {
+            if (item.video) continue;
+            View card = mediaCardViews.get(item.url);
+            if (!isCardNearViewport(card, true)) continue;
+            requestGalleryThumbnail(item);
+        }
+    }
+
+    private void loadNextVisibleVideoThumbnail() {
+        if (level != 3 || galleryScrollView == null || showingViewer
+                || videoThumbnailInFlight) return;
+
+        // Remote video metadata extraction can be expensive. Do one visible
+        // video at a time, only after the gallery has been idle.
+        for (WebDavClient.MediaFile item : media) {
+            if (!item.video) continue;
+            View card = mediaCardViews.get(item.url);
+            if (!isCardNearViewport(card, false)) continue;
+            if (thumbnailCache.get(item.url) != null
+                    || thumbnailLoadsRequested.contains(item.url)) continue;
+            requestGalleryThumbnail(item);
+            return;
+        }
+    }
+
+    private void requestGalleryThumbnail(WebDavClient.MediaFile item) {
+        if (item == null || thumbnailLoadsRequested.contains(item.url)) return;
+
+        Bitmap cached = thumbnailCache.get(item.url);
+        if (cached != null && !cached.isRecycled()) {
+            ImageView image = mediaThumbnailViews.get(item.url);
+            if (image != null && item.url.equals(image.getTag())) {
+                image.setImageBitmap(cached);
+            }
+            return;
+        }
+
+        thumbnailLoadsRequested.add(item.url);
+        final long requestGeneration = thumbnailGeneration;
+        final boolean video = item.video;
+        if (video) {
+            videoThumbnailInFlight = true;
+            activeVideoThumbnailUrl = item.url;
+        }
+
+        Future<?> task = thumbnails.submit(() -> {
+            Bitmap bitmap = null;
+            try {
+                if (video) {
+                    bitmap = loadVideoThumbnail(item.url);
+                } else {
+                    byte[] bytes = client.download(item.url, THUMBNAIL_DOWNLOAD_LIMIT);
+                    bitmap = decodeThumbnail(bytes);
+                    // A few formats need more header/container data to decode.
+                    if (bitmap == null && bytes.length >= THUMBNAIL_DOWNLOAD_LIMIT) {
+                        bytes = client.download(item.url, 12 * 1024 * 1024);
+                        bitmap = decodeThumbnail(bytes);
+                    }
+                }
+            } catch (Exception ignored) { }
+
+            final Bitmap loadedBitmap = bitmap;
+            runOnUiThread(() -> {
+                if (loadedBitmap != null && !loadedBitmap.isRecycled()) {
+                    thumbnailCache.put(item.url, loadedBitmap);
+                }
+
+                if (requestGeneration != thumbnailGeneration) return;
+
+                thumbnailLoadsRequested.remove(item.url);
+                thumbnailTasks.remove(item.url);
+
+                if (loadedBitmap != null && !loadedBitmap.isRecycled()) {
+                    ImageView target = mediaThumbnailViews.get(item.url);
+                    if (target != null && item.url.equals(target.getTag())) {
+                        target.setImageBitmap(loadedBitmap);
+                    }
+                }
+
+                if (video && item.url.equals(activeVideoThumbnailUrl)) {
+                    videoThumbnailInFlight = false;
+                    activeVideoThumbnailUrl = null;
+                    if (!showingViewer && level == 3) {
+                        uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
+                        uiHandler.postDelayed(delayedVideoThumbnailRunnable, 500L);
+                    }
+                }
+            });
+        });
+        thumbnailTasks.put(item.url, task);
+    }
+
+    private void cancelViewerImageLoad() {
+        if (viewerImageLoad != null) {
+            viewerImageLoad.cancel(true);
+            viewerImageLoad = null;
+        }
     }
 
     private void openViewer(WebDavClient.MediaFile item) {
         if (item == null) return;
 
+        uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
+        if (activeVideoThumbnailUrl != null) {
+            Future<?> videoTask = thumbnailTasks.get(activeVideoThumbnailUrl);
+            if (videoTask != null) videoTask.cancel(true);
+        }
+        cancelViewerImageLoad();
         uiHandler.removeCallbacks(slideshowAdvanceRunnable);
         slideshowScheduledMediaUrl = null;
         long requestToken = ++viewerOpenRequestToken;
@@ -976,12 +1143,13 @@ public class MainActivity extends Activity {
             image.setOnClickListener(v -> setViewerToolbarVisible(true));
             viewerContent = image;
             viewerMediaContainer.addView(image, new FrameLayout.LayoutParams(-1, -1));
-            thumbnails.execute(() -> {
+            viewerImageLoad = viewerLoader.submit(() -> {
                 try {
                     byte[] bytes = client.download(item.url, 32 * 1024 * 1024);
                     Bitmap bitmap = decodeViewerImage(bytes);
                     runOnUiThread(() -> {
                         if (!showingViewer || currentViewer != item || viewerContent != image) return;
+                        viewerImageLoad = null;
                         if (bitmap != null) {
                             image.setImageBitmap(bitmap);
                             applyViewerRotation();
@@ -994,6 +1162,7 @@ public class MainActivity extends Activity {
                 } catch (Exception exception) {
                     runOnUiThread(() -> {
                         if (showingViewer && currentViewer == item) {
+                            viewerImageLoad = null;
                             Toast.makeText(this, "Ошибка загрузки фото: " + exception.getMessage(), Toast.LENGTH_LONG).show();
                             onViewerMediaFailed();
                         }
@@ -2460,7 +2629,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.1" : "MailCloud-TV/1.5.14";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.2" : "MailCloud-TV/1.5.15";
     }
 
     private LinearLayout newRoot() {
@@ -2705,8 +2874,12 @@ public class MainActivity extends Activity {
             radioPlayer = null;
         }
         uiHandler.removeCallbacksAndMessages(null);
+        cancelViewerImageLoad();
+        for (Future<?> task : thumbnailTasks.values()) task.cancel(true);
+        thumbnailTasks.clear();
         radioWorker.shutdownNow();
         worker.shutdownNow();
+        viewerLoader.shutdownNow();
         thumbnails.shutdownNow();
         if (indexDatabase != null) indexDatabase.close();
         super.onDestroy();
