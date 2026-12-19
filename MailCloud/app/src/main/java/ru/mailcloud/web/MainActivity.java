@@ -38,7 +38,6 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -48,6 +47,10 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.exifinterface.media.ExifInterface;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
@@ -213,7 +216,9 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (!BuildConfig.IS_MOBILE) {
+        if (BuildConfig.IS_MOBILE) {
+            WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        } else {
             getWindow().getDecorView().setSystemUiVisibility(
                     View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
                     View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
@@ -1054,31 +1059,50 @@ public class MainActivity extends Activity {
         page.setOrientation(LinearLayout.VERTICAL);
 
         LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(BuildConfig.IS_MOBILE
+                ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(10), dp(6), dp(10), dp(6));
+        int toolbarHorizontalPadding = BuildConfig.IS_MOBILE ? 4 : 10;
+        int toolbarVerticalPadding = BuildConfig.IS_MOBILE ? 4 : 6;
+        bar.setPadding(
+                dp(toolbarHorizontalPadding), dp(toolbarVerticalPadding),
+                dp(toolbarHorizontalPadding), dp(toolbarVerticalPadding));
         bar.setBackgroundColor(PANEL);
         bar.setVisibility(View.GONE);
         viewerToolbar = bar;
 
+        LinearLayout headerRow = bar;
+        LinearLayout actionsRow = bar;
+        if (BuildConfig.IS_MOBILE) {
+            headerRow = new LinearLayout(this);
+            headerRow.setGravity(Gravity.CENTER_VERTICAL);
+            bar.addView(headerRow, new LinearLayout.LayoutParams(-1, dp(40)));
+
+            actionsRow = new LinearLayout(this);
+            actionsRow.setGravity(Gravity.CENTER_VERTICAL);
+            bar.addView(actionsRow, new LinearLayout.LayoutParams(-1, dp(40)));
+        }
+
         viewerBackAction = compactToolbarAction("‹ Назад");
-        bar.addView(viewerBackAction);
+        headerRow.addView(viewerBackAction);
         viewerBackAction.setOnClickListener(v -> returnToGallery());
 
-        TextView title = text(item.name, 13, TEXT, true);
+        TextView title = text(item.name, BuildConfig.IS_MOBILE ? 12 : 13, TEXT, true);
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+                0, dp(BuildConfig.IS_MOBILE ? 36 : 44), 1f);
         titleParams.leftMargin = dp(8);
         titleParams.rightMargin = dp(6);
-        bar.addView(title, titleParams);
+        headerRow.addView(title, titleParams);
 
         viewerRotateAction = compactToolbarAction("↻ 90°");
-        bar.addView(viewerRotateAction);
+        headerRow.addView(viewerRotateAction);
         viewerRotateAction.setOnClickListener(v -> rotateViewerItem());
 
         viewerSlideshowAction = compactToolbarAction("▶ Слайд");
-        bar.addView(viewerSlideshowAction);
+        addViewerToolbarAction(actionsRow, viewerSlideshowAction);
         viewerSlideshowAction.setOnClickListener(v -> toggleSlideshow());
         viewerSlideshowAction.setOnLongClickListener(v -> {
             showSlideshowSpeedDialog();
@@ -1086,11 +1110,11 @@ public class MainActivity extends Activity {
         });
 
         viewerRadioPreviousAction = compactToolbarAction("◀ Радио");
-        bar.addView(viewerRadioPreviousAction);
+        addViewerToolbarAction(actionsRow, viewerRadioPreviousAction);
         viewerRadioPreviousAction.setOnClickListener(v -> changeRadioStation(-1));
 
         viewerRadioToggleAction = compactToolbarAction("▶ Радио");
-        bar.addView(viewerRadioToggleAction);
+        addViewerToolbarAction(actionsRow, viewerRadioToggleAction);
         viewerRadioToggleAction.setOnClickListener(v -> toggleRadioPlayback());
         viewerRadioToggleAction.setOnLongClickListener(v -> {
             showRadioStationDialog();
@@ -1098,24 +1122,20 @@ public class MainActivity extends Activity {
         });
 
         viewerRadioNextAction = compactToolbarAction("Радио ▶");
-        bar.addView(viewerRadioNextAction);
+        addViewerToolbarAction(actionsRow, viewerRadioNextAction);
         viewerRadioNextAction.setOnClickListener(v -> changeRadioStation(1));
 
         viewerDownloadAction = compactToolbarAction("↓ Скачать");
         viewerDownloadAction.setContentDescription("Скачать файл в Загрузки");
-        bar.addView(viewerDownloadAction);
+        addViewerToolbarAction(actionsRow, viewerDownloadAction);
         viewerDownloadAction.setOnClickListener(v -> downloadCurrentViewerMedia());
 
         viewerDeleteAction = compactToolbarAction("Удалить");
-        bar.addView(viewerDeleteAction);
+        addViewerToolbarAction(actionsRow, viewerDeleteAction);
         viewerDeleteAction.setOnClickListener(v -> confirmDeleteViewerItem());
+
         if (BuildConfig.IS_MOBILE) {
-            HorizontalScrollView toolbarScroll = new HorizontalScrollView(this);
-            toolbarScroll.setHorizontalScrollBarEnabled(false);
-            toolbarScroll.addView(bar, new HorizontalScrollView.LayoutParams(
-                    HorizontalScrollView.LayoutParams.WRAP_CONTENT,
-                    HorizontalScrollView.LayoutParams.WRAP_CONTENT));
-            page.addView(toolbarScroll, matchWrap());
+            page.addView(bar, matchWrap());
         } else {
             page.addView(bar);
         }
@@ -2602,13 +2622,14 @@ public class MainActivity extends Activity {
                         int axis = gestureAxis;
                         resetGesture();
                         if (axis == AXIS_HORIZONTAL) {
-                            handleViewerRemoteAction(dx < 0
-                                    ? KeyEvent.KEYCODE_DPAD_LEFT
-                                    : KeyEvent.KEYCODE_DPAD_RIGHT);
+                            // Right-to-left: next item. Left-to-right: previous item.
+                            navigateViewer(dx < 0 ? 1 : -1);
+                        } else if (dy > 0) {
+                            // Top-to-bottom: reveal the viewer menu.
+                            setViewerToolbarVisible(true);
                         } else {
-                            handleViewerRemoteAction(dy < 0
-                                    ? KeyEvent.KEYCODE_DPAD_UP
-                                    : KeyEvent.KEYCODE_DPAD_DOWN);
+                            // Bottom-to-top: open the cloud-delete confirmation.
+                            confirmDeleteViewerItem();
                         }
                         return true;
                     }
@@ -2629,14 +2650,28 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.2" : "MailCloud-TV/1.5.15";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.3" : "MailCloud-TV/1.5.15";
     }
 
     private LinearLayout newRoot() {
         LinearLayout view = new LinearLayout(this);
         view.setOrientation(LinearLayout.VERTICAL);
         view.setBackgroundColor(BG);
+        if (BuildConfig.IS_MOBILE) {
+            ViewCompat.setOnApplyWindowInsetsListener(view, (target, windowInsets) -> {
+                Insets safeInsets = windowInsets.getInsets(
+                        WindowInsetsCompat.Type.systemBars()
+                                | WindowInsetsCompat.Type.displayCutout());
+                target.setPadding(
+                        safeInsets.left, safeInsets.top,
+                        safeInsets.right, safeInsets.bottom);
+                return windowInsets;
+            });
+        }
         setContentView(view);
+        if (BuildConfig.IS_MOBILE) {
+            ViewCompat.requestApplyInsets(view);
+        }
         return view;
     }
 
@@ -2682,10 +2717,25 @@ public class MainActivity extends Activity {
         return button;
     }
 
+    private void addViewerToolbarAction(LinearLayout row, TextView action) {
+        if (BuildConfig.IS_MOBILE) {
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(36), 1f);
+            params.leftMargin = dp(1);
+            params.rightMargin = dp(1);
+            row.addView(action, params);
+        } else {
+            row.addView(action);
+        }
+    }
+
     private TextView compactToolbarAction(String value) {
         TextView view = toolbarAction(value);
-        view.setTextSize(11);
-        view.setPadding(dp(7), dp(7), dp(7), dp(7));
+        view.setTextSize(BuildConfig.IS_MOBILE ? 10 : 11);
+        int horizontalPadding = BuildConfig.IS_MOBILE ? 2 : 7;
+        view.setPadding(dp(horizontalPadding), dp(7), dp(horizontalPadding), dp(7));
+        view.setSingleLine(true);
+        view.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        view.setMinWidth(0);
         return view;
     }
 

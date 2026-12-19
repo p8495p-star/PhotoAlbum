@@ -52,8 +52,9 @@ Publish it with a tag such as `mailcloud-mobile-v1.0.0`; the workflow creates th
 `MailCloud-Mobile.apk` release asset. Phone builds use their own release channel in
 the in-app updater and do not install TV APK updates.
 
-In the media viewer, swipe up to reveal the toolbar, swipe down to open the cloud-delete
-confirmation, swipe left for the previous item, and swipe right for the next item.
+In the media viewer, swipe right-to-left for the next photo/video and left-to-right
+for the previous item. Swipe top-to-bottom to reveal the toolbar; swipe bottom-to-top
+to open the cloud-delete confirmation.
 
 
 ## No-black-frame media transitions (TV 1.5.14 / Mobile 1.0.1)
@@ -74,3 +75,14 @@ so it no longer waits behind thumbnail downloads. A small in-memory thumbnail
 cache keeps recently viewed days responsive. The local media index adds
 composite ordering indexes for date-range queries and the initial day page is
 smaller to reduce UI work.
+
+
+## Mobile viewer safe-area and gestures (Mobile 1.0.3)
+
+The viewer applies Android status-bar, navigation-bar and display-cutout insets so
+the toolbar no longer sits beneath the status icons or camera cutout. The mobile
+toolbar is arranged in two rows: filename/navigation and rotation on the first row,
+all media actions on the second row. Actions are sized to fit the phone width
+instead of requiring a clipped horizontal toolbar. Swipe directions follow the
+on-screen navigation: right-to-left = next, left-to-right = previous,
+top-to-bottom = menu, bottom-to-top = delete confirmation.
