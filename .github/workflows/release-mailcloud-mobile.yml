@@ -2,6 +2,8 @@ name: Publish MailCloud Mobile release
 
 on:
   push:
+    branches:
+      - "feature/mailcloud-touchscreen-mobile"
     tags:
       - "mailcloud-mobile-v*"
 
@@ -49,11 +51,36 @@ jobs:
           gradle -p MailCloud assembleTvRelease assembleMobileRelease
           cp MailCloud/app/build/outputs/apk/mobile/release/app-mobile-release.apk "$GITHUB_WORKSPACE/MailCloud-Mobile.apk"
 
+      - name: Create the mobile release tag for a branch build
+        if: github.ref_type == 'branch'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const tagName = "mailcloud-mobile-v1.0.0";
+            try {
+              await github.rest.git.createRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: `refs/tags/${tagName}`,
+                sha: context.sha
+              });
+            } catch (error) {
+              if (error.status !== 422) throw error;
+              const existing = await github.rest.git.getRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: `tags/${tagName}`
+              });
+              if (existing.data.object.sha !== context.sha) {
+                throw new Error(`Tag ${tagName} already points to a different commit.`);
+              }
+            }
+
       - name: Publish phone APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: MailCloud Mobile ${{ github.ref_name }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.0' }}
+          name: MailCloud Mobile v1.0.0
           files: MailCloud-Mobile.apk
           generate_release_notes: true
           draft: false
