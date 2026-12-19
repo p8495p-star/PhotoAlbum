@@ -42,3 +42,15 @@ The `Publish MailCloud release` workflow builds a signed APK and attaches it to 
 ## Important migration note
 
 The previously distributed GitHub Actions debug APKs were signed with temporary runner-generated debug keys. A stable release-signed APK cannot update those installations in place. The first move from a debug APK to the release channel requires uninstalling the old app and installing the first signed release APK once. This removes the app's local data and saved login; subsequent releases signed with the same keystore install as normal updates.
+
+
+## Separate phone build
+
+The touchscreen edition is built as the `mobile` product flavor with application ID
+`ru.mailcloud.mobile`, so it installs alongside the TV edition without replacing it.
+Publish it with a tag such as `mailcloud-mobile-v1.0.0`; the workflow creates the
+`MailCloud-Mobile.apk` release asset. Phone builds use their own release channel in
+the in-app updater and do not install TV APK updates.
+
+In the media viewer, swipe up to reveal the toolbar, swipe down to open the cloud-delete
+confirmation, swipe left for the previous item, and swipe right for the next item.

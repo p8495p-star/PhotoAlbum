@@ -20,6 +20,26 @@ android {
         versionName "1.5.13"
     }
 
+    buildFeatures {
+        buildConfig true
+    }
+
+    flavorDimensions += "device"
+
+    productFlavors {
+        tv {
+            dimension "device"
+            buildConfigField "boolean", "IS_MOBILE", "false"
+        }
+        mobile {
+            dimension "device"
+            applicationId "ru.mailcloud.mobile"
+            versionCode 1
+            versionName "1.0.0"
+            buildConfigField "boolean", "IS_MOBILE", "true"
+        }
+    }
+
     signingConfigs {
         release {
             if (releaseSigningConfigured) {

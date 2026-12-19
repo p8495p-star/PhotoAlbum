@@ -46,8 +46,8 @@ jobs:
           MAILCLOUD_KEY_ALIAS: ${{ secrets.MAILCLOUD_KEY_ALIAS }}
           MAILCLOUD_KEY_PASSWORD: ${{ secrets.MAILCLOUD_KEY_PASSWORD }}
         run: |
-          gradle -p MailCloud assembleRelease
-          cp MailCloud/app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/MailCloud-TV.apk"
+          gradle -p MailCloud assembleTvRelease
+          cp MailCloud/app/build/outputs/apk/tv/release/app-tv-release.apk "$GITHUB_WORKSPACE/MailCloud-TV.apk"
 
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2

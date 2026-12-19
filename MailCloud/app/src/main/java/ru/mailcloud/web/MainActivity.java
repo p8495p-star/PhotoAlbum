@@ -26,12 +26,15 @@ import android.text.InputType;
 import android.webkit.MimeTypeMap;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.ViewConfiguration;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.animation.AccelerateDecelerateInterpolator;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -184,12 +187,14 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        getWindow().getDecorView().setSystemUiVisibility(
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
-                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
-                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
-                View.SYSTEM_UI_FLAG_FULLSCREEN |
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        if (!BuildConfig.IS_MOBILE) {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+                    View.SYSTEM_UI_FLAG_FULLSCREEN |
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        }
         indexDatabase = new MediaIndexDatabase(this);
         radioStationIndex = getPreferences(Context.MODE_PRIVATE).getInt("radio_index", 0);
         loadRadioStations();
@@ -210,7 +215,10 @@ public class MainActivity extends Activity {
         TextView title = text("Облако Mail.ru", 28, TEXT, true);
         title.setGravity(Gravity.CENTER);
         form.addView(title, matchWrap());
-        TextView sub = text("Фото и видео • календарь • управление с пульта", 15, MUTED, false);
+        String subtitle = BuildConfig.IS_MOBILE
+                ? "Фото и видео • календарь • сенсорное управление"
+                : "Фото и видео • календарь • управление с пульта";
+        TextView sub = text(subtitle, 15, MUTED, false);
         sub.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams subLp = matchWrap();
         subLp.topMargin = dp(8);
@@ -840,9 +848,20 @@ public class MainActivity extends Activity {
         viewerDeleteAction = compactToolbarAction("Удалить");
         bar.addView(viewerDeleteAction);
         viewerDeleteAction.setOnClickListener(v -> confirmDeleteViewerItem());
-        page.addView(bar);
+        if (BuildConfig.IS_MOBILE) {
+            HorizontalScrollView toolbarScroll = new HorizontalScrollView(this);
+            toolbarScroll.setHorizontalScrollBarEnabled(false);
+            toolbarScroll.addView(bar, new HorizontalScrollView.LayoutParams(
+                    HorizontalScrollView.LayoutParams.WRAP_CONTENT,
+                    HorizontalScrollView.LayoutParams.WRAP_CONTENT));
+            page.addView(toolbarScroll, matchWrap());
+        } else {
+            page.addView(bar);
+        }
 
-        viewerMediaContainer = new FrameLayout(this);
+        viewerMediaContainer = BuildConfig.IS_MOBILE
+                ? new ViewerGestureFrameLayout(this)
+                : new FrameLayout(this);
         viewerMediaContainer.setBackgroundColor(Color.BLACK);
         page.addView(viewerMediaContainer, new LinearLayout.LayoutParams(-1, 0, 1));
 
@@ -917,7 +936,7 @@ public class MainActivity extends Activity {
 
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", client.authorizationHeader());
-        headers.put("User-Agent", "MailCloud-TV/1.5.13");
+        headers.put("User-Agent", getMailCloudUserAgent());
 
         OkHttpClient playbackHttp = new OkHttpClient.Builder()
                 .connectTimeout(30, TimeUnit.SECONDS)
@@ -929,7 +948,7 @@ public class MainActivity extends Activity {
                 .build();
 
         DataSource.Factory dataSourceFactory = new OkHttpDataSource.Factory(playbackHttp)
-                .setUserAgent("MailCloud-TV/1.5.13")
+                .setUserAgent(getMailCloudUserAgent())
                 .setDefaultRequestProperties(headers);
         DefaultMediaSourceFactory mediaSourceFactory =
                 new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory);
@@ -1184,23 +1203,29 @@ public class MainActivity extends Activity {
             switch (event.getKeyCode()) {
                 case KeyEvent.KEYCODE_DPAD_UP:
                     if (event.getRepeatCount() == 0) {
-                        setViewerToolbarVisible(!viewerToolbarVisible);
+                        handleViewerRemoteAction(KeyEvent.KEYCODE_DPAD_UP);
                     }
                     return true;
                 case KeyEvent.KEYCODE_DPAD_LEFT:
                     if (!toolbarHasFocus) {
-                        if (event.getRepeatCount() == 0) navigateViewer(-1);
+                        if (event.getRepeatCount() == 0) {
+                            handleViewerRemoteAction(KeyEvent.KEYCODE_DPAD_LEFT);
+                        }
                         return true;
                     }
                     break;
                 case KeyEvent.KEYCODE_DPAD_RIGHT:
                     if (!toolbarHasFocus) {
-                        if (event.getRepeatCount() == 0) navigateViewer(1);
+                        if (event.getRepeatCount() == 0) {
+                            handleViewerRemoteAction(KeyEvent.KEYCODE_DPAD_RIGHT);
+                        }
                         return true;
                     }
                     break;
                 case KeyEvent.KEYCODE_DPAD_DOWN:
-                    if (event.getRepeatCount() == 0) confirmDeleteViewerItem();
+                    if (event.getRepeatCount() == 0) {
+                        handleViewerRemoteAction(KeyEvent.KEYCODE_DPAD_DOWN);
+                    }
                     return true;
                 case KeyEvent.KEYCODE_DPAD_CENTER:
                 case KeyEvent.KEYCODE_ENTER:
@@ -1329,7 +1354,7 @@ public class MainActivity extends Activity {
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", client.authorizationHeader());
-        headers.put("User-Agent", "MailCloud-TV/1.5.12");
+        headers.put("User-Agent", getMailCloudUserAgent());
         try {
             // MediaMetadataRetriever requests the video with the same WebDAV credentials
             // and extracts a real sync frame. Do not feed an MP4/MKV container to BitmapFactory.
@@ -1683,7 +1708,7 @@ public class MainActivity extends Activity {
 
         Request request = new Request.Builder()
                 .url(sourceUrl)
-                .header("User-Agent", "MailCloud-TV/1.5.12")
+                .header("User-Agent", getMailCloudUserAgent())
                 .get()
                 .build();
         String body;
@@ -2218,6 +2243,128 @@ public class MainActivity extends Activity {
                 row.addView(cards.get(index), cellLp);
             }
         }
+    }
+
+
+    private void handleViewerRemoteAction(int keyCode) {
+        if (!showingViewer || currentViewer == null) return;
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+                // On phones, swiping up always reveals the toolbar.
+                // The TV remote keeps its original toggle behavior.
+                setViewerToolbarVisible(BuildConfig.IS_MOBILE || !viewerToolbarVisible);
+                break;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                confirmDeleteViewerItem();
+                break;
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                navigateViewer(-1);
+                break;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                navigateViewer(1);
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * Intercepts only deliberate one-finger swipes in the media viewer.
+     * Taps, video controls and all TV/remote input continue through the
+     * original view hierarchy.
+     */
+    private final class ViewerGestureFrameLayout extends FrameLayout {
+        private static final int AXIS_NONE = 0;
+        private static final int AXIS_HORIZONTAL = 1;
+        private static final int AXIS_VERTICAL = 2;
+
+        private final float minimumSwipeDistance;
+        private float startX;
+        private float startY;
+        private int gestureAxis = AXIS_NONE;
+
+        ViewerGestureFrameLayout(Context context) {
+            super(context);
+            float touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+            minimumSwipeDistance = Math.max(dp(64), touchSlop * 4f);
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent event) {
+            if (!BuildConfig.IS_MOBILE || !showingViewer) return false;
+
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    startX = event.getX();
+                    startY = event.getY();
+                    gestureAxis = AXIS_NONE;
+                    return false;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    gestureAxis = AXIS_NONE;
+                    return false;
+                case MotionEvent.ACTION_MOVE:
+                    if (event.getPointerCount() != 1) return false;
+                    if (gestureAxis == AXIS_NONE) {
+                        float dx = event.getX() - startX;
+                        float dy = event.getY() - startY;
+                        float absX = Math.abs(dx);
+                        float absY = Math.abs(dy);
+                        if (absX >= minimumSwipeDistance && absX > absY * 1.2f) {
+                            gestureAxis = AXIS_HORIZONTAL;
+                        } else if (absY >= minimumSwipeDistance && absY > absX * 1.2f) {
+                            gestureAxis = AXIS_VERTICAL;
+                        }
+                    }
+                    return gestureAxis != AXIS_NONE;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    return gestureAxis != AXIS_NONE;
+                default:
+                    return gestureAxis != AXIS_NONE;
+            }
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            if (!BuildConfig.IS_MOBILE) return super.onTouchEvent(event);
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_MOVE:
+                    return gestureAxis != AXIS_NONE;
+                case MotionEvent.ACTION_UP:
+                    if (gestureAxis != AXIS_NONE) {
+                        float dx = event.getX() - startX;
+                        float dy = event.getY() - startY;
+                        int axis = gestureAxis;
+                        resetGesture();
+                        if (axis == AXIS_HORIZONTAL) {
+                            handleViewerRemoteAction(dx < 0
+                                    ? KeyEvent.KEYCODE_DPAD_LEFT
+                                    : KeyEvent.KEYCODE_DPAD_RIGHT);
+                        } else {
+                            handleViewerRemoteAction(dy < 0
+                                    ? KeyEvent.KEYCODE_DPAD_UP
+                                    : KeyEvent.KEYCODE_DPAD_DOWN);
+                        }
+                        return true;
+                    }
+                    return false;
+                case MotionEvent.ACTION_CANCEL:
+                    resetGesture();
+                    return true;
+                default:
+                    return gestureAxis != AXIS_NONE;
+            }
+        }
+
+        private void resetGesture() {
+            gestureAxis = AXIS_NONE;
+            startX = 0f;
+            startY = 0f;
+        }
+    }
+
+    private String getMailCloudUserAgent() {
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.0" : "MailCloud-TV/1.5.13";
     }
 
     private LinearLayout newRoot() {
