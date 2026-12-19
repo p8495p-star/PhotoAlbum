@@ -54,3 +54,12 @@ the in-app updater and do not install TV APK updates.
 
 In the media viewer, swipe up to reveal the toolbar, swipe down to open the cloud-delete
 confirmation, swipe left for the previous item, and swipe right for the next item.
+
+
+## No-black-frame media transitions (TV 1.5.14 / Mobile 1.0.1)
+
+When changing media, the app retains the currently displayed frame over the new
+viewer while the next image is downloaded or the video decoder produces its first
+frame. The retained frame then fades away. Video frames are captured through
+Android PixelCopy; photos are captured from the active view. The old randomized
+transitions that could start from a fully transparent frame have been removed.
