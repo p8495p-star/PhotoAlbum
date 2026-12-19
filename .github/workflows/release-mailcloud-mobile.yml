@@ -48,9 +48,10 @@ jobs:
           MAILCLOUD_KEY_ALIAS: ${{ secrets.MAILCLOUD_KEY_ALIAS }}
           MAILCLOUD_KEY_PASSWORD: ${{ secrets.MAILCLOUD_KEY_PASSWORD }}
         run: |
-          gradle -p MailCloud assembleTvRelease assembleMobileRelease
-          cp MailCloud/app/build/outputs/apk/mobile/release/app-mobile-release.apk "$GITHUB_WORKSPACE/MailCloud-Mobile.apk"
+          gradle -p MailCloud --no-daemon --max-workers=2 assembleTvRelease
           cp MailCloud/app/build/outputs/apk/tv/release/app-tv-release.apk "$GITHUB_WORKSPACE/MailCloud-TV.apk"
+          gradle -p MailCloud --no-daemon --max-workers=2 assembleMobileRelease
+          cp MailCloud/app/build/outputs/apk/mobile/release/app-mobile-release.apk "$GITHUB_WORKSPACE/MailCloud-Mobile.apk"
 
       - name: Create mobile and TV release tags for a branch build
         if: github.ref_type == 'branch'
