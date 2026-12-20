@@ -530,9 +530,8 @@ public class MainActivity extends Activity {
             selectedYear = latest.get(Calendar.YEAR);
             selectedMonth = latest.get(Calendar.MONTH) + 1;
             selectedDay = latest.get(Calendar.DAY_OF_MONTH);
-            long[] latestDayBounds = selectedDayBounds();
-            if (indexDatabase.countFiles(
-                    latestDayBounds[0], latestDayBounds[1], filter) > 0L) {
+            if (indexDatabase.countFilesForDay(
+                    selectedYear, selectedMonth, selectedDay, filter) > 0L) {
                 level = 3;
             } else if (indexDatabase.countUndatedFiles(filter) > 0L) {
                 level = 4;
@@ -633,8 +632,8 @@ public class MainActivity extends Activity {
         galleryScrollY = Math.max(0, preferences.getInt("last_gallery_scroll_y", 0));
         galleryFocusUrl = preferences.getString("last_gallery_focus_url", null);
 
-        long[] bounds = selectedDayBounds();
-        if (indexDatabase.countFiles(bounds[0], bounds[1], filter) <= 0L) {
+        if (indexDatabase.countFilesForDay(
+                selectedYear, selectedMonth, selectedDay, filter) <= 0L) {
             galleryFocusUrl = null;
             mediaPage = 0;
             galleryScrollY = 0;
@@ -1055,10 +1054,8 @@ public class MainActivity extends Activity {
         if (level == 4) {
             total = indexDatabase.countUndatedFiles(filter);
         } else {
-            long[] bounds = selectedDayBounds();
-            from = bounds[0];
-            to = bounds[1];
-            total = indexDatabase.countFiles(from, to, filter);
+            total = indexDatabase.countFilesForDay(
+                    selectedYear, selectedMonth, selectedDay, filter);
         }
         if (total <= 0L) {
             mediaPage = 0;
@@ -1075,7 +1072,8 @@ public class MainActivity extends Activity {
         if (level == 4) {
             media.addAll(indexDatabase.loadUndatedFiles(filter, MEDIA_PAGE_SIZE, offset));
         } else {
-            media.addAll(indexDatabase.loadFiles(from, to, filter, MEDIA_PAGE_SIZE, offset));
+            media.addAll(indexDatabase.loadFilesForDay(
+                    selectedYear, selectedMonth, selectedDay, filter, MEDIA_PAGE_SIZE, offset));
         }
         hasMoreMedia = offset + media.size() < total;
     }

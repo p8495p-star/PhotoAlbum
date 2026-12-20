@@ -196,3 +196,10 @@ Existing known timestamps are preserved when a later WebDAV response omits dates
 When the latest dated day contains no entries but undated media exist, startup and
 refresh now open the undated gallery directly. An explicitly selected empty day
 explains how many files are available in the undated gallery.
+
+
+## Unified local-date selection (TV 1.5.25 / Mobile 1.0.14)
+
+Calendar grouping and day media queries now share the same SQLite local-date key.
+This removes dependence on a separately calculated Java midnight range when opening
+a day, restoring the last viewed day, and choosing the latest day.

@@ -18,6 +18,9 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String TABLE_ROTATION = "media_rotation";
     private static final String DATE_EXPRESSION =
             "COALESCE(NULLIF(date_taken, 0), modified_at)";
+    private static final String DATE_KEY_EXPRESSION =
+            "strftime('%Y-%m-%d', (" + DATE_EXPRESSION +
+                    ") / 1000, 'unixepoch', 'localtime')";
 
     MediaIndexDatabase(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
@@ -314,6 +317,34 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                         " WHERE " + filterWhere(filter) + " AND " + DATE_EXPRESSION +
                         " > 0 AND " + DATE_EXPRESSION + " " + comparison + " ?",
                 new String[]{String.valueOf(boundary)});
+    }
+
+    private static String dateKey(int year, int month, int day) {
+        return String.format(java.util.Locale.US, "%04d-%02d-%02d", year, month, day);
+    }
+
+    synchronized long countFilesForDay(int year, int month, int day, String filter) {
+        String where = filterWhere(filter) + " AND " + DATE_EXPRESSION +
+                " > 0 AND " + DATE_KEY_EXPRESSION + " = ?";
+        return queryLong(getReadableDatabase(),
+                "SELECT COUNT(*) FROM " + TABLE_MEDIA + " WHERE " + where,
+                new String[]{dateKey(year, month, day)});
+    }
+
+    synchronized ArrayList<WebDavClient.MediaFile> loadFilesForDay(
+            int year, int month, int day, String filter, int limit, long offset) {
+        ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
+        String where = filterWhere(filter) + " AND " + DATE_EXPRESSION +
+                " > 0 AND " + DATE_KEY_EXPRESSION + " = ?";
+        String[] args = new String[]{dateKey(year, month, day),
+                String.valueOf(limit), String.valueOf(offset)};
+        String sql = "SELECT url, name, is_video, size, modified_at, date_taken, created_at FROM " +
+                TABLE_MEDIA + " WHERE " + where + " ORDER BY " + DATE_EXPRESSION +
+                " ASC, name COLLATE NOCASE ASC, url ASC LIMIT ? OFFSET ?";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, args)) {
+            while (cursor.moveToNext()) items.add(mediaFileFromCursor(cursor));
+        }
+        return items;
     }
 
     synchronized long countFiles(long from, long to, String filter) {
