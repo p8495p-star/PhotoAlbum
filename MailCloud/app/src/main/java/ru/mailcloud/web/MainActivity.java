@@ -1579,9 +1579,23 @@ public class MainActivity extends Activity {
                         onViewerMediaReady(image);
                     });
                 } catch (Exception exception) {
+                    boolean confirmedMissing = false;
+                    String errorMessage = exception.getMessage();
+                    if (errorMessage != null && errorMessage.contains("(404)")) {
+                        try {
+                            confirmedMissing = !client.resourceExists(item.url);
+                        } catch (IOException ignored) {
+                            // Keep the original error when the verification request itself fails.
+                        }
+                    }
+                    final boolean resourceMissing = confirmedMissing;
                     runOnUiThread(() -> {
                         if (showingViewer && currentViewer == item) {
                             viewerImageLoad = null;
+                            if (resourceMissing) {
+                                handleMissingViewerItem(item);
+                                return;
+                            }
                             Toast.makeText(this, "Ошибка загрузки фото: " + exception.getMessage(), Toast.LENGTH_LONG).show();
                             onViewerMediaFailed();
                         }
@@ -1737,6 +1751,46 @@ public class MainActivity extends Activity {
         if (contentFrame != null) {
             contentFrame.setAspectRatio(aspectRatio);
         }
+    }
+
+
+    /**
+     * Removes a confirmed stale WebDAV entry from the local index and continues
+     * at the same position in the refreshed page. The cloud file itself is never
+     * modified; a 404 is verified with HEAD/PROPFIND before this method is called.
+     */
+    private void handleMissingViewerItem(WebDavClient.MediaFile missingItem) {
+        if (!showingViewer || currentViewer != missingItem) return;
+
+        int missingIndex = media.indexOf(missingItem);
+        indexDatabase.removeUrls(Collections.singletonList(missingItem.url));
+        selected.remove(missingItem.url);
+
+        if (missingIndex >= 0) {
+            loadMediaPage();
+            if (!media.isEmpty()) {
+                int nextIndex = Math.min(missingIndex, media.size() - 1);
+                openViewer(media.get(nextIndex));
+                Toast.makeText(this,
+                        "Файл больше не найден в облаке. Перешёл к следующему.",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+        }
+
+        if (navigateAdjacentDay(1) || navigateAdjacentDay(-1)) {
+            Toast.makeText(this,
+                    "Файл больше не найден в облаке. Перешёл к следующему доступному дню.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        Toast.makeText(this,
+                "Файл больше не найден в облаке. Устаревшая запись удалена из индекса.",
+                Toast.LENGTH_LONG).show();
+        galleryFocusUrl = null;
+        stopSlideshow();
+        showCalendar();
     }
 
     private void onViewerMediaReady(View view) {
@@ -2016,7 +2070,7 @@ public class MainActivity extends Activity {
         if (navigateAdjacentDay(direction)) return;
 
         Toast.makeText(this,
-                direction < 0
+                direction > 0
                         ? "Нет более новых дней с медиа."
                         : "Нет более ранних дней с медиа.",
                 Toast.LENGTH_SHORT).show();
@@ -2031,12 +2085,11 @@ public class MainActivity extends Activity {
             return false;
         }
 
-        long[] bounds = selectedDayBounds();
-        // Media is ordered oldest-first: forward moves to the next (newer) day,
-        // while backward moves to the nearest earlier day.
+        // Use the same local calendar-day key as the calendar and gallery SQL.
+        // Forward opens the nearest newer day; backward opens the nearest older day.
         boolean older = direction < 0;
         long adjacentTimestamp = indexDatabase.getAdjacentDayTimestamp(
-                bounds[0], bounds[1], filter, older);
+                selectedYear, selectedMonth, selectedDay, filter, older);
         if (adjacentTimestamp <= 0L) return false;
 
         Calendar adjacent = Calendar.getInstance();
@@ -3694,7 +3747,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.19" : "MailCloud-TV/1.5.30";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.20" : "MailCloud-TV/1.5.31";
     }
 
     private LinearLayout newRoot() {

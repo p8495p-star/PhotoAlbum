@@ -254,3 +254,16 @@ generic DSC names without milliseconds.
 Filename parsing now checks the optional millisecond capture group using Java
 Matcher.groupCount(). The screenshot and generic camera filename unit tests run
 before the signed release builds.
+
+
+## Calendar navigation and stale WebDAV index recovery (TV 1.5.31 / Mobile 1.0.20)
+
+Moving forward from the last media item of a day now selects the nearest newer
+local calendar day using the same SQLite YYYY-MM-DD key as the calendar and
+day gallery. Moving backward selects the nearest older day. Boundary messages
+now describe the actual direction.
+
+When a photo request returns 404, MailCloud verifies the resource with HEAD or
+PROPFIND. Only a confirmed missing resource is removed from the local media
+index; the cloud is not changed. The current day is reloaded and playback
+continues from the next available item or adjacent day.

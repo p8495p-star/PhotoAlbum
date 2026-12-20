@@ -354,16 +354,22 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 new String[]{String.valueOf(year), String.format(java.util.Locale.US, "%02d", month)}, "ASC");
     }
 
-    synchronized long getAdjacentDayTimestamp(long currentDayStart, long currentDayEnd,
-                                                     String filter, boolean older) {
-        String aggregate = older ? "MAX" : "MIN";
-        String comparison = older ? "<" : ">=";
-        long boundary = older ? currentDayStart : currentDayEnd;
-        return queryLong(getReadableDatabase(),
-                "SELECT COALESCE(" + aggregate + "(" + DATE_EXPRESSION + "), 0) FROM " + TABLE_MEDIA +
-                        " WHERE " + filterWhere(filter) + " AND " + DATE_EXPRESSION +
-                        " > 0 AND " + DATE_EXPRESSION + " " + comparison + " ?",
-                new String[]{String.valueOf(boundary)});
+    synchronized long getAdjacentDayTimestamp(int year, int month, int day,
+                                               String filter, boolean older) {
+        String dayAggregate = older ? "MAX" : "MIN";
+        String timestampAggregate = older ? "MAX" : "MIN";
+        String comparison = older ? "<" : ">";
+        String currentDate = dateKey(year, month, day);
+
+        // Compare local YYYY-MM-DD keys, exactly as the year/month/day calendar
+        // does. This avoids mixing Java midnight bounds with SQLite localtime.
+        String sql = "SELECT COALESCE(" + timestampAggregate + "(" + DATE_EXPRESSION + "), 0) " +
+                "FROM " + TABLE_MEDIA + " WHERE " + filterWhere(filter) + " AND " +
+                DATE_EXPRESSION + " > 0 AND " + DATE_KEY_EXPRESSION + " = (" +
+                "SELECT " + dayAggregate + "(" + DATE_KEY_EXPRESSION + ") FROM " + TABLE_MEDIA +
+                " WHERE " + filterWhere(filter) + " AND " + DATE_EXPRESSION + " > 0 AND " +
+                DATE_KEY_EXPRESSION + " " + comparison + " ?)";
+        return queryLong(getReadableDatabase(), sql, new String[]{currentDate});
     }
 
     private static String dateKey(int year, int month, int day) {

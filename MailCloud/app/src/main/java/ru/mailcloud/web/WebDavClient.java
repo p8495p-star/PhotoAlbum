@@ -267,7 +267,7 @@ final class WebDavClient {
         throw new IOException("Mail.ru подтвердил запрос DELETE, но файл всё ещё находится в облаке.");
     }
 
-    private boolean resourceExists(String fileUrl) throws IOException {
+    boolean resourceExists(String fileUrl) throws IOException {
         Request head = request(fileUrl).head().build();
         try (Response response = http.newCall(head).execute()) {
             int code = response.code();
@@ -428,7 +428,7 @@ final class WebDavClient {
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", authorization);
         headers.put("User-Agent", BuildConfig.IS_MOBILE
-                ? "MailCloud-Mobile/1.0.19" : "MailCloud-TV/1.5.30");
+                ? "MailCloud-Mobile/1.0.20" : "MailCloud-TV/1.5.31");
         try {
             retriever.setDataSource(fileUrl, headers);
             return retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE);
@@ -579,7 +579,7 @@ final class WebDavClient {
         return new Request.Builder().url(target)
                 .header("Authorization", authorization)
                 .header("User-Agent", BuildConfig.IS_MOBILE
-                        ? "MailCloud-Mobile/1.0.19" : "MailCloud-TV/1.5.30");
+                        ? "MailCloud-Mobile/1.0.20" : "MailCloud-TV/1.5.31");
     }
 
     private String resolveHref(String href) {
