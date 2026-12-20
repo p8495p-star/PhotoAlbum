@@ -392,11 +392,29 @@ final class WebDavClient {
     }
 
     byte[] download(String fileUrl, int maxBytes) throws IOException {
+        return downloadRange(fileUrl, maxBytes, 0L);
+    }
+
+    /**
+     * Fetches only a bounded image prefix and gives the request a total deadline.
+     * This is used by background metadata enrichment, never by the viewer.
+     */
+    byte[] downloadMetadataPrefix(String fileUrl, int maxBytes) throws IOException {
+        return downloadRange(fileUrl, maxBytes, 20L);
+    }
+
+    private byte[] downloadRange(String fileUrl, int maxBytes, long timeoutSeconds)
+            throws IOException {
+        if (maxBytes <= 0) throw new IOException("Некорректный размер диапазона WebDAV.");
         Request request = request(fileUrl)
                 .header("Range", "bytes=0-" + (maxBytes - 1))
                 .get()
                 .build();
-        try (Response response = http.newCall(request).execute()) {
+        Call call = http.newCall(request);
+        if (timeoutSeconds > 0L) {
+            call.timeout().timeout(timeoutSeconds, TimeUnit.SECONDS);
+        }
+        try (Response response = call.execute()) {
             int code = response.code();
             if (code != 200 && code != 206) throw new IOException(httpError(code));
             if (response.body() == null) return new byte[0];
@@ -422,18 +440,20 @@ final class WebDavClient {
         return authorization;
     }
 
-    String readVideoCreationDate(String fileUrl) {
-        if (!isInsideRoot(fileUrl)) return null;
+    String readVideoCreationDate(String fileUrl) throws IOException {
+        if (!isInsideRoot(fileUrl)) {
+            throw new IOException("Видео находится вне корня WebDAV.");
+        }
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", authorization);
         headers.put("User-Agent", BuildConfig.IS_MOBILE
-                ? "MailCloud-Mobile/1.0.20" : "MailCloud-TV/1.5.31");
+                ? "MailCloud-Mobile/1.0.21" : "MailCloud-TV/1.5.32");
         try {
             retriever.setDataSource(fileUrl, headers);
             return retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE);
-        } catch (Exception ignored) {
-            return null;
+        } catch (Exception exception) {
+            throw new IOException("Не удалось получить метаданные видео из Mail.ru.", exception);
         } finally {
             try {
                 retriever.release();
@@ -579,7 +599,7 @@ final class WebDavClient {
         return new Request.Builder().url(target)
                 .header("Authorization", authorization)
                 .header("User-Agent", BuildConfig.IS_MOBILE
-                        ? "MailCloud-Mobile/1.0.20" : "MailCloud-TV/1.5.31");
+                        ? "MailCloud-Mobile/1.0.21" : "MailCloud-TV/1.5.32");
     }
 
     private String resolveHref(String href) {

@@ -267,3 +267,17 @@ When a photo request returns 404, MailCloud verifies the resource with HEAD or
 PROPFIND. Only a confirmed missing resource is removed from the local media
 index; the cloud is not changed. The current day is reloaded and playback
 continues from the next available item or adjacent day.
+
+
+## Non-blocking cloud indexing and metadata enrichment (TV 1.5.32 / Mobile 1.0.21)
+
+The WebDAV directory scan now stores each batch immediately using the best
+available provisional date from the filename and DAV creation/modification data.
+EXIF, XMP, IPTC and video-container metadata are enriched afterwards by a
+separate low-priority worker pool. A slow metadata request can no longer hold
+the visible scan counter or prevent the media index from completing.
+
+Image metadata range requests have a 20-second total deadline. Failed metadata
+reads remain marked for retry; successful reads replace only the matching
+unchanged index row and never overwrite a manual capture-date edit. The visible
+scan counter is updated before batch persistence begins.

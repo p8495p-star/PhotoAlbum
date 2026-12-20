@@ -179,6 +179,17 @@ public class MainActivity extends Activity {
         thread.setDaemon(true);
         return thread;
     });
+    private final ExecutorService mediaMetadataIndexer = Executors.newFixedThreadPool(2, task -> {
+        Thread thread = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            task.run();
+        }, "mailcloud-media-metadata");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final Set<String> metadataEnrichmentQueued = ConcurrentHashMap.newKeySet();
+    private volatile boolean foregroundIndexScanInProgress;
+    private final AtomicBoolean metadataRefreshPending = new AtomicBoolean(false);
     private final AtomicBoolean automaticIndexSyncScheduled = new AtomicBoolean(false);
     private final Set<String> deletedUrlsDuringBackgroundSync = ConcurrentHashMap.newKeySet();
     private static final long FULL_BACKGROUND_SCAN_INTERVAL_MS = TimeUnit.DAYS.toMillis(7);
@@ -411,10 +422,13 @@ public class MainActivity extends Activity {
                 }
 
                 final String syncToken = java.util.UUID.randomUUID().toString();
+                final long metadataInteractionVersion = userInteractionVersion;
                 indexDatabase.beginSync(syncToken);
-                runOnUiThread(() -> showProgress("Индексация метаданных облака…"));
+                foregroundIndexScanInProgress = true;
+                metadataRefreshPending.set(false);
+                runOnUiThread(() -> showProgress("Сканирование файлов облака…"));
                 long scannedCount = client.scanIndex(
-                        batch -> indexDatabase.upsertBatch(resolveDateBatch(batch), syncToken),
+                        batch -> indexAndEnqueueMetadata(batch, syncToken, metadataInteractionVersion),
                         (folders, files, folder) ->
                                 runOnUiThread(() -> {
                                     if (!isFinishing() && !showingViewer) {
@@ -422,6 +436,7 @@ public class MainActivity extends Activity {
                                     }
                                 }));
                 indexDatabase.finishSync(syncToken, scannedCount);
+                foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> {
                     if (!isFinishing()) {
                         selected.clear();
@@ -429,9 +444,13 @@ public class MainActivity extends Activity {
                         mediaPage = 0;
                         media.clear();
                         showLatestDay();
+                        if (metadataRefreshPending.getAndSet(false)) {
+                            refreshCalendarAfterAutomaticSync(metadataInteractionVersion);
+                        }
                     }
                 });
             } catch (Exception exception) {
+                foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> {
                     if (!isFinishing()) showLogin(exception.getMessage());
                 });
@@ -451,7 +470,8 @@ public class MainActivity extends Activity {
                 if (lastSync <= 0L) lastSync = System.currentTimeMillis();
 
                 long scanFrom = startOfLocalDay(lastSync);
-                client.scanIndexSince(scanFrom, batch -> upsertAutomaticScanBatch(batch), null);
+                client.scanIndexSince(scanFrom,
+                        batch -> upsertAutomaticScanBatch(batch, interactionVersionAtStart), null);
                 indexDatabase.finishIncrementalSync(System.currentTimeMillis());
                 incrementalCompleted = true;
 
@@ -461,7 +481,8 @@ public class MainActivity extends Activity {
                 long now = System.currentTimeMillis();
                 if (lastFullScan <= 0L || now - lastFullScan >= FULL_BACKGROUND_SCAN_INTERVAL_MS) {
                     long historicalCount =
-                            client.scanIndexInBackground(this::upsertBackgroundScanBatch);
+                            client.scanIndexInBackground(
+                                    batch -> upsertBackgroundScanBatch(batch, interactionVersionAtStart));
                     if (historicalCount <= 0L && indexDatabase.getFileCount() > 0L) {
                         throw new IOException("Историческое сканирование не вернуло медиафайлы. "
                                 + "Прежний индекс сохранён; повторю проверку при следующем запуске.");
@@ -488,20 +509,37 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void upsertAutomaticScanBatch(List<WebDavClient.MediaFile> batch) throws IOException {
-        upsertBackgroundBatchSafely(resolveDateBatch(batch));
+    private void indexAndEnqueueMetadata(
+            List<WebDavClient.MediaFile> batch,
+            String syncToken,
+            long interactionVersionAtStart) throws IOException {
+        indexDatabase.upsertBatch(resolveDateBatch(batch), syncToken);
+        enqueueMediaDateEnrichment(batch, interactionVersionAtStart);
     }
 
-    private void upsertBackgroundScanBatch(List<WebDavClient.MediaFile> batch) throws IOException {
+    private void upsertAutomaticScanBatch(
+            List<WebDavClient.MediaFile> batch, long interactionVersionAtStart) throws IOException {
         upsertBackgroundBatchSafely(resolveDateBatch(batch));
+        enqueueMediaDateEnrichment(batch, interactionVersionAtStart);
     }
 
+    private void upsertBackgroundScanBatch(
+            List<WebDavClient.MediaFile> batch, long interactionVersionAtStart) throws IOException {
+        upsertBackgroundBatchSafely(resolveDateBatch(batch));
+        enqueueMediaDateEnrichment(batch, interactionVersionAtStart);
+    }
+
+    /**
+     * Fast indexing path: cached dates and filename/DAV dates are written now.
+     * Embedded EXIF/video metadata is resolved later by mediaMetadataIndexer so
+     * remote requests cannot hold the WebDAV directory scan open.
+     */
     private ArrayList<WebDavClient.MediaFile> resolveDateBatch(
             List<WebDavClient.MediaFile> batch) throws IOException {
         ArrayList<WebDavClient.MediaFile> resolved = new ArrayList<>(batch.size());
         for (WebDavClient.MediaFile item : batch) {
             if (Thread.currentThread().isInterrupted()) {
-                throw new IOException("Индексация дат прервана.");
+                throw new IOException("Индексация облака прервана.");
             }
             WebDavClient.MediaFile cached = indexDatabase.getCachedDateFor(item);
             if (cached != null) {
@@ -509,22 +547,60 @@ public class MainActivity extends Activity {
                 continue;
             }
 
-            MediaDateResolver.DateInfo info = null;
-            boolean metadataReadFailed = false;
+            MediaDateResolver.DateInfo info = MediaDateResolver.fromFilename(item.name);
+            if (info == null && item.createdAt > 0L) {
+                info = new MediaDateResolver.DateInfo(item.createdAt, "WEBDAV_CREATED");
+            }
+            if (info == null && item.modifiedAt > 0L) {
+                info = new MediaDateResolver.DateInfo(0L, "WEBDAV_MODIFIED");
+            }
+            if (info == null) info = new MediaDateResolver.DateInfo(0L, "NONE");
+
+            // The marker makes the provisional value retryable until EXIF or
+            // video-container metadata has been checked in the background.
+            resolved.add(item.withDate(info.timestamp, "RETRY_METADATA_" + info.source));
+        }
+        return resolved;
+    }
+
+    private void enqueueMediaDateEnrichment(
+            List<WebDavClient.MediaFile> batch, long interactionVersionAtStart) {
+        if (batch == null || batch.isEmpty() || mediaMetadataIndexer.isShutdown()) return;
+
+        ArrayList<WebDavClient.MediaFile> pending = new ArrayList<>();
+        for (WebDavClient.MediaFile item : batch) {
+            if (item == null || item.url == null || item.url.isEmpty()) continue;
+            if (!indexDatabase.isMetadataEnrichmentPending(item)) continue;
+            if (metadataEnrichmentQueued.add(item.url)) pending.add(item);
+        }
+        if (pending.isEmpty()) return;
+
+        try {
+            mediaMetadataIndexer.execute(() -> {
+                boolean anyDateUpdated = false;
+                for (WebDavClient.MediaFile item : pending) {
+                    try {
+                        if (Thread.currentThread().isInterrupted()) break;
+                        anyDateUpdated |= enrichMediaDate(item);
+                    } finally {
+                        metadataEnrichmentQueued.remove(item.url);
+                    }
+                }
+                if (anyDateUpdated) requestMetadataCalendarRefresh(interactionVersionAtStart);
+            });
+        } catch (RuntimeException rejected) {
+            for (WebDavClient.MediaFile item : pending) metadataEnrichmentQueued.remove(item.url);
+        }
+    }
+
+    private boolean enrichMediaDate(WebDavClient.MediaFile item) {
+        try {
+            MediaDateResolver.DateInfo info;
             if (item.video) {
-                try {
-                    info = MediaDateResolver.fromVideoMetadata(
-                            client.readVideoCreationDate(item.url));
-                } catch (Exception ignored) {
-                    metadataReadFailed = true;
-                }
+                info = MediaDateResolver.fromVideoMetadata(client.readVideoCreationDate(item.url));
             } else {
-                try {
-                    info = MediaDateResolver.fromImage(
-                            client.download(item.url, METADATA_PREFIX_BYTES));
-                } catch (Exception ignored) {
-                    metadataReadFailed = true;
-                }
+                info = MediaDateResolver.fromImage(
+                        client.downloadMetadataPrefix(item.url, METADATA_PREFIX_BYTES));
             }
 
             if (info == null) info = MediaDateResolver.fromFilename(item.name);
@@ -535,13 +611,24 @@ public class MainActivity extends Activity {
                 info = new MediaDateResolver.DateInfo(0L, "WEBDAV_MODIFIED");
             }
             if (info == null) info = new MediaDateResolver.DateInfo(0L, "NONE");
-            if (metadataReadFailed && !info.source.startsWith("FILENAME")) {
-                info = new MediaDateResolver.DateInfo(
-                        info.timestamp, "RETRY_METADATA_" + info.source);
-            }
-            resolved.add(item.withDate(info.timestamp, info.source));
+
+            return indexDatabase.updateResolvedMetadataDate(
+                    item, info.timestamp, info.source);
+        } catch (Exception ignored) {
+            // Keep the RETRY_METADATA marker; a later refresh can retry this file.
+            return false;
         }
-        return resolved;
+    }
+
+    private void requestMetadataCalendarRefresh(long interactionVersionAtStart) {
+        runOnUiThread(() -> {
+            if (isFinishing() || userInteractionVersion != interactionVersionAtStart) return;
+            if (foregroundIndexScanInProgress) {
+                metadataRefreshPending.set(true);
+            } else {
+                refreshCalendarAfterAutomaticSync(interactionVersionAtStart);
+            }
+        });
     }
 
     private void upsertBackgroundBatchSafely(List<WebDavClient.MediaFile> batch) {
@@ -3543,11 +3630,15 @@ public class MainActivity extends Activity {
     private void startRefresh() {
         showProgress("Обновляю индекс облака…");
         worker.execute(() -> {
+            final long metadataInteractionVersion = userInteractionVersion;
             try {
                 final String syncToken = java.util.UUID.randomUUID().toString();
                 indexDatabase.beginSync(syncToken);
+                foregroundIndexScanInProgress = true;
+                metadataRefreshPending.set(false);
                 long scannedCount = client.scanIndex(
-                        batch -> indexDatabase.upsertBatch(resolveDateBatch(batch), syncToken),
+                        batch -> indexAndEnqueueMetadata(
+                                batch, syncToken, metadataInteractionVersion),
                         (folders, files, folder) ->
                                 runOnUiThread(() -> {
                                     if (!isFinishing()) {
@@ -3555,12 +3646,18 @@ public class MainActivity extends Activity {
                                     }
                                 }));
                 indexDatabase.finishSync(syncToken, scannedCount);
+                foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> {
+                    if (isFinishing()) return;
                     selected.clear();
                     mediaPage = 0;
                     showLatestDay();
+                    if (metadataRefreshPending.getAndSet(false)) {
+                        refreshCalendarAfterAutomaticSync(metadataInteractionVersion);
+                    }
                 });
             } catch (Exception exception) {
+                foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> showLogin("Не удалось обновить облако: " + exception.getMessage()));
             }
         });
@@ -3747,7 +3844,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.20" : "MailCloud-TV/1.5.31";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.21" : "MailCloud-TV/1.5.32";
     }
 
     private LinearLayout newRoot() {
