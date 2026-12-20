@@ -29,15 +29,15 @@ android {
     productFlavors {
         tv {
             dimension "device"
-            versionCode 26
-            versionName "1.5.20"
+            versionCode 27
+            versionName "1.5.21"
             buildConfigField "boolean", "IS_MOBILE", "false"
         }
         mobile {
             dimension "device"
             applicationId "ru.mailcloud.mobile"
-            versionCode 10
-            versionName "1.0.9"
+            versionCode 11
+            versionName "1.0.10"
             buildConfigField "boolean", "IS_MOBILE", "true"
         }
     }

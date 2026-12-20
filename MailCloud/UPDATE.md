@@ -166,3 +166,9 @@ locally before upload, and WebDAV ETag/If-Unmodified-Since guards prevent replac
 a file that changed concurrently. Only JPEG, PNG and WebP photos are edited; videos
 and other formats are reported as skipped. Calendar ordering uses the stored
 capture-date override and otherwise keeps the existing last-modified date.
+
+
+## Duplicate-search cancellation fix (TV 1.5.21 / Mobile 1.0.10)
+
+Closing the duplicate-search estimate dialog with Back or outside-tap now releases
+the maintenance lock, so the next search or date operation is not blocked.

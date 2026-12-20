@@ -2563,13 +2563,15 @@ public class MainActivity extends Activity {
                             "\n\nРазмер используется только для предварительной фильтрации. "
                             + "Затем будет проверено полное содержимое каждого кандидата по SHA-256. "
                             + "Никакие файлы автоматически не удаляются.";
-                    new AlertDialog.Builder(this)
+                    AlertDialog candidateDialog = new AlertDialog.Builder(this)
                             .setTitle("Проверить дубли")
                             .setMessage(message)
                             .setNegativeButton("Отмена", (dialog, which) -> finishMaintenanceOperation())
                             .setPositiveButton("Начать поиск",
                                     (dialog, which) -> hashDuplicateCandidates(candidates, count))
-                            .show();
+                            .create();
+                    candidateDialog.setOnCancelListener(dialog -> finishMaintenanceOperation());
+                    candidateDialog.show();
                 });
             } catch (Exception exception) {
                 runOnUiThread(() -> {
@@ -3589,7 +3591,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.9" : "MailCloud-TV/1.5.20";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.10" : "MailCloud-TV/1.5.21";
     }
 
     private LinearLayout newRoot() {
