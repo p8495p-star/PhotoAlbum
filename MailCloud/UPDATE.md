@@ -233,3 +233,10 @@ A date_source field is stored beside date_taken. Cached metadata is reused while
 the WebDAV modification timestamp and size remain unchanged. Failed metadata
 requests are marked for retry; manually assigned dates and legacy user dates are
 preserved.
+
+
+## Date parser tests and range validation (TV 1.5.28 / Mobile 1.0.17)
+
+Filename date parsing is covered by unit tests for IMG/VID camera names, Pixel UTC
+names, Android screenshots, WhatsApp media, and implausible future years. The
+earliest accepted date is 1900-01-01; future dates beyond one year are rejected.

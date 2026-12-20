@@ -23,7 +23,7 @@ import java.util.regex.Pattern;
 
 /** Finds the most useful media date without modifying the original cloud file. */
 final class MediaDateResolver {
-    private static final long EARLIEST = 1900L * 365L * 24L * 60L * 60L * 1000L;
+    private static final long EARLIEST = -2208988800000L;
     private static final long LATEST = System.currentTimeMillis() + 366L * 86400000L;
 
     private static final Pattern XMP_ATTRIBUTE = Pattern.compile(

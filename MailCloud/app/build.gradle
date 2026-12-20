@@ -16,8 +16,8 @@ android {
         applicationId "ru.mailcloud.web"
         minSdk 29
         targetSdk 35
-        versionCode 33
-        versionName "1.5.27"
+        versionCode 34
+        versionName "1.5.28"
     }
 
     buildFeatures {
@@ -29,15 +29,15 @@ android {
     productFlavors {
         tv {
             dimension "device"
-            versionCode 33
-            versionName "1.5.27"
+            versionCode 34
+            versionName "1.5.28"
             buildConfigField "boolean", "IS_MOBILE", "false"
         }
         mobile {
             dimension "device"
             applicationId "ru.mailcloud.mobile"
-            versionCode 17
-            versionName "1.0.16"
+            versionCode 18
+            versionName "1.0.17"
             buildConfigField "boolean", "IS_MOBILE", "true"
         }
     }
@@ -73,6 +73,7 @@ dependencies {
     implementation 'androidx.core:core:1.15.0'
     implementation 'androidx.exifinterface:exifinterface:1.4.2'
     implementation 'com.drewnoakes:metadata-extractor:2.22.0'
+    testImplementation 'junit:junit:4.13.2'
     implementation 'androidx.media3:media3-exoplayer:1.9.4'
     implementation 'androidx.media3:media3-exoplayer-hls:1.9.4'
     implementation 'androidx.media3:media3-ui:1.9.4'

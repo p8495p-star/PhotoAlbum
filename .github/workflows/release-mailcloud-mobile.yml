@@ -65,6 +65,7 @@ jobs:
             done
           }
 
+          run_gradle_with_retries testTvDebugUnitTest testMobileDebugUnitTest
           run_gradle_with_retries assembleTvRelease
           cp MailCloud/app/build/outputs/apk/tv/release/app-tv-release.apk "$GITHUB_WORKSPACE/MailCloud-TV.apk"
           run_gradle_with_retries assembleMobileRelease
@@ -75,7 +76,7 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const tags = ["mailcloud-mobile-v1.0.16", "mailcloud-v1.5.27"];
+            const tags = ["mailcloud-mobile-v1.0.17", "mailcloud-v1.5.28"];
             for (const tagName of tags) {
               try {
                 await github.rest.git.createRef({
@@ -100,8 +101,8 @@ jobs:
       - name: Publish phone APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.16' }}
-          name: MailCloud Mobile v1.0.16
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.17' }}
+          name: MailCloud Mobile v1.0.17
           files: MailCloud-Mobile.apk
           generate_release_notes: true
           draft: false
@@ -110,8 +111,8 @@ jobs:
       - name: Publish TV APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: mailcloud-v1.5.27
-          name: MailCloud TV v1.5.27
+          tag_name: mailcloud-v1.5.28
+          name: MailCloud TV v1.5.28
           files: MailCloud-TV.apk
           generate_release_notes: true
           draft: false
