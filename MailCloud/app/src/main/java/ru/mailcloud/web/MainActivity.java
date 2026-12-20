@@ -124,6 +124,9 @@ public class MainActivity extends Activity {
     private final ExecutorService viewerLoader = Executors.newSingleThreadExecutor();
     private final ExecutorService thumbnails = Executors.newFixedThreadPool(2);
     private final ExecutorService radioWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService updateChecker = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean automaticAppUpdateCheckStarted = new AtomicBoolean(false);
+    private AlertDialog availableUpdateDialog;
     private final ExecutorService backgroundIndexer = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
@@ -246,6 +249,7 @@ public class MainActivity extends Activity {
         email = getPreferences(Context.MODE_PRIVATE).getString("email", "");
         password = decrypt(getPreferences(Context.MODE_PRIVATE).getString("password", ""));
         showLogin(null);
+        scheduleAutomaticAppUpdateCheck();
         if (!email.isEmpty() && !password.isEmpty()) connectAndScan();
     }
 
@@ -2359,7 +2363,16 @@ public class MainActivity extends Activity {
         slideshowActive = true;
         startRadioPlayback();
         updateViewerToolbarActions();
-        // Photos use the three-second interval. Videos advance only after
+        // If the user starts the slideshow after the current video has already
+        // reached STATE_ENDED, that callback has already been delivered. Advance
+        // immediately instead of waiting for an event that will never repeat.
+        if (currentViewer.video && videoPlayer != null
+                && videoPlayer.getPlaybackState() == Player.STATE_ENDED) {
+            advanceSlideshowAfterVideo();
+            return;
+        }
+
+        // Photos use the configured interval. Videos advance only after
         // ExoPlayer reports STATE_ENDED.
         scheduleSlideshowAdvance();
     }
@@ -2447,13 +2460,27 @@ public class MainActivity extends Activity {
         Toast.makeText(this, "В библиотеке больше нет медиа для слайдшоу.", Toast.LENGTH_SHORT).show();
     }
 
+    private void scheduleAutomaticAppUpdateCheck() {
+        if (!automaticAppUpdateCheckStarted.compareAndSet(false, true)) return;
+        updateChecker.execute(() -> {
+            try {
+                GithubAppUpdater.UpdateInfo update = GithubAppUpdater.findUpdate(this);
+                if (update == null) return;
+                runOnUiThread(() -> showAvailableUpdateDialog(update));
+            } catch (Exception ignored) {
+                // Startup checks are deliberately silent when offline or GitHub is unavailable.
+                // The user can still run the manual check from the login screen.
+            }
+        });
+    }
+
     private void checkForAppUpdate() {
         Toast.makeText(this, "Проверяю обновления на GitHub…", Toast.LENGTH_SHORT).show();
-        worker.execute(() -> {
+        updateChecker.execute(() -> {
             try {
                 GithubAppUpdater.UpdateInfo update = GithubAppUpdater.findUpdate(this);
                 runOnUiThread(() -> {
-                    if (isFinishing()) return;
+                    if (isFinishing() || isDestroyed()) return;
                     if (update == null) {
                         new AlertDialog.Builder(this)
                                 .setTitle("Обновления")
@@ -2462,24 +2489,11 @@ public class MainActivity extends Activity {
                                 .show();
                         return;
                     }
-
-                    StringBuilder message = new StringBuilder();
-                    message.append("Установлена версия: ").append(GithubAppUpdater.currentVersion(this));
-                    message.append("\nДоступна версия: ").append(update.versionName);
-                    message.append("\nРазмер: ").append(readableSize(update.size));
-                    if (update.releaseNotes != null && !update.releaseNotes.isEmpty()) {
-                        message.append("\n\n").append(update.releaseNotes);
-                    }
-                    new AlertDialog.Builder(this)
-                            .setTitle("Доступно обновление")
-                            .setMessage(message.toString())
-                            .setNegativeButton("Позже", null)
-                            .setPositiveButton("Скачать и установить", (dialog, which) -> downloadAndInstallUpdate(update))
-                            .show();
+                    showAvailableUpdateDialog(update);
                 });
             } catch (Exception exception) {
                 runOnUiThread(() -> {
-                    if (!isFinishing()) {
+                    if (!isFinishing() && !isDestroyed()) {
                         new AlertDialog.Builder(this)
                                 .setTitle("Не удалось проверить обновления")
                                 .setMessage(exception.getMessage() == null ? "Ошибка соединения с GitHub." : exception.getMessage())
@@ -2489,6 +2503,32 @@ public class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private void showAvailableUpdateDialog(GithubAppUpdater.UpdateInfo update) {
+        if (update == null || isFinishing() || isDestroyed()) return;
+        if (availableUpdateDialog != null && availableUpdateDialog.isShowing()) return;
+
+        StringBuilder message = new StringBuilder();
+        message.append("Установлена версия: ").append(GithubAppUpdater.currentVersion(this));
+        message.append("\nДоступна версия: ").append(update.versionName);
+        message.append("\nРазмер: ").append(readableSize(update.size));
+        if (update.releaseNotes != null && !update.releaseNotes.trim().isEmpty()) {
+            message.append("\n\n").append(update.releaseNotes.trim());
+        }
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Доступно обновление")
+                .setMessage(message.toString())
+                .setNegativeButton("Позже", null)
+                .setPositiveButton("Скачать и установить",
+                        (opened, which) -> downloadAndInstallUpdate(update))
+                .create();
+        availableUpdateDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            if (availableUpdateDialog == dialog) availableUpdateDialog = null;
+        });
+        dialog.show();
     }
 
     private void downloadAndInstallUpdate(GithubAppUpdater.UpdateInfo update) {
@@ -3028,6 +3068,9 @@ public class MainActivity extends Activity {
         if (radioStationDialog != null && radioStationDialog.isShowing()) {
             radioStationDialog.dismiss();
         }
+        if (availableUpdateDialog != null && availableUpdateDialog.isShowing()) {
+            availableUpdateDialog.dismiss();
+        }
         stopSlideshow();
         stopRadioPlayback();
         releaseVideoPlayer();
@@ -3040,6 +3083,7 @@ public class MainActivity extends Activity {
         for (Future<?> task : thumbnailTasks.values()) task.cancel(true);
         thumbnailTasks.clear();
         radioWorker.shutdownNow();
+        updateChecker.shutdownNow();
         backgroundIndexer.shutdownNow();
         worker.shutdownNow();
         viewerLoader.shutdownNow();

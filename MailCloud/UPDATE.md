@@ -102,3 +102,16 @@ full initial/manual scan also updates both sync markers.
 The adaptive launcher cloud is scaled down to fit Android's safe icon mask. The
 cloud-delete dialog now gives the default OK action a persistent highlighted border
 and requests focus after the dialog is shown.
+
+
+## Video slideshow restart and automatic version check (TV 1.5.17 / Mobile 1.0.5)
+
+Starting the slideshow while the currently viewed video is already in ExoPlayer's
+STATE_ENDED state now advances immediately to the next media item. This covers the
+case where the player's one-time completion callback fired before slideshow mode
+was enabled.
+
+On each app launch, a background GitHub Releases check runs once for the matching
+TV or Mobile channel. It stays silent when the app is up to date or the network is
+unavailable and shows an install prompt only when a newer signed APK is published.
+The existing manual update check remains available.
