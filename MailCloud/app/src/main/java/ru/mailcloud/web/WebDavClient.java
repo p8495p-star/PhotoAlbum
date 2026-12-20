@@ -168,7 +168,6 @@ final class WebDavClient {
         Set<String> visited = new HashSet<>();
         ArrayList<MediaFile> batch = new ArrayList<>(DATABASE_BATCH_SIZE);
         final long[] mediaCount = new long[]{0L};
-        final long[] undatedMediaCount = new long[]{0L};
         folders.add(baseUrl);
         int folderCount = 0;
 
@@ -205,10 +204,8 @@ final class WebDavClient {
                 // Last-Modified value so older creation dates are not skipped.
                 long effectiveModifiedAt = entry.modifiedAt > 0L
                         ? entry.modifiedAt : entry.createdAt;
-                if (effectiveModifiedAt <= 0L) {
-                    undatedMediaCount[0]++;
-                    return;
-                }
+                // Retain zero as an explicit "undated" value. Never fabricate
+                // a capture date from the current time.
                 if (modifiedAtInclusive > 0L && entry.modifiedAt > 0L
                         && entry.modifiedAt < modifiedAtInclusive) return;
 
@@ -226,11 +223,6 @@ final class WebDavClient {
         }
 
         if (!batch.isEmpty()) sink.onBatch(new ArrayList<>(batch));
-        if (undatedMediaCount[0] > 0L) {
-            throw new IOException("WebDAV обнаружил " + undatedMediaCount[0]
-                    + " фото/видео без распознаваемой даты. Локальный индекс не завершён "
-                    + "и прежние записи сохранены.");
-        }
         return mediaCount[0];
     }
 

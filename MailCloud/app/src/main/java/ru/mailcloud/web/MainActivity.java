@@ -532,6 +532,9 @@ public class MainActivity extends Activity {
             selectedDay = latest.get(Calendar.DAY_OF_MONTH);
             level = 3;
             mediaPage = 0;
+        } else if (indexDatabase.countUndatedFiles(filter) > 0L) {
+            level = 4;
+            mediaPage = 0;
         } else {
             level = 0;
             media.clear();
@@ -577,7 +580,7 @@ public class MainActivity extends Activity {
         mediaThumbnailViews.clear();
         mediaItemsByUrl.clear();
         galleryScrollView = null;
-        if (level == 3) loadMediaPage();
+        if (level == 3 || level == 4) loadMediaPage();
         else media.clear();
         root = newRoot();
         LinearLayout page = new LinearLayout(this);
@@ -693,11 +696,7 @@ public class MainActivity extends Activity {
             back.setFocusable(true);
             applyFocusStyle(back, PANEL, 0xFF315783, 10);
             bar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
-            back.setOnClickListener(v -> {
-                selected.clear();
-                level--;
-                showCalendar();
-            });
+            back.setOnClickListener(v -> navigateCalendarBack());
         }
         TextView title = text(levelTitle(), 21, TEXT, true);
         title.setSingleLine(true);
@@ -705,7 +704,7 @@ public class MainActivity extends Activity {
         bar.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
 
         if (!selected.isEmpty()) {
-            if (level == 3) {
+            if (level == 3 || level == 4) {
                 TextView download = toolbarAction("↓ Скачать");
                 download.setTextSize(12);
                 bar.addView(download);
@@ -759,11 +758,7 @@ public class MainActivity extends Activity {
             back.setPadding(0, 0, 0, dp(2));
             back.setContentDescription("Назад");
             header.addView(back, new LinearLayout.LayoutParams(dp(40), dp(40)));
-            back.setOnClickListener(v -> {
-                selected.clear();
-                level--;
-                showCalendar();
-            });
+            back.setOnClickListener(v -> navigateCalendarBack());
         }
 
         TextView title = text(level == 0 ? "Облако Mail.ru" : levelTitle(),
@@ -791,7 +786,7 @@ public class MainActivity extends Activity {
                 startRefresh();
             });
         } else {
-            if (level == 3) {
+            if (level == 3 || level == 4) {
                 TextView download = mobileToolbarAction("↓ Скачать");
                 addMobileToolbarAction(actions, download, 0.9f);
                 download.setOnClickListener(v -> downloadSelectedMedia());
@@ -912,15 +907,35 @@ public class MainActivity extends Activity {
 
     private void renderCalendarLevel() {
         content.removeAllViews();
+        if (level == 0 || level == 3) renderUndatedEntry();
         if (level == 0) renderYears(indexDatabase.getYearCounts(filter));
         else if (level == 1) renderMonths(indexDatabase.getMonthCounts(selectedYear, filter));
         else if (level == 2) renderDays(indexDatabase.getDayCounts(selectedYear, selectedMonth, filter));
         else renderMedia();
     }
 
+    private void renderUndatedEntry() {
+        long count = indexDatabase.countUndatedFiles(filter);
+        if (count <= 0L) return;
+        TextView card = calendarCard("Без даты", count + " файлов");
+        card.setOnClickListener(v -> {
+            selected.clear();
+            level = 4;
+            mediaPage = 0;
+            galleryFocusUrl = null;
+            galleryScrollY = 0;
+            showCalendar();
+        });
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.bottomMargin = dp(8);
+        content.addView(card, lp);
+    }
+
     private void renderYears(Map<Integer, Long> counts) {
         if (counts.isEmpty()) {
-            content.addView(text("В облаке пока нет медиафайлов.", 18, MUTED, false));
+            if (indexDatabase.countUndatedFiles(filter) <= 0L) {
+                content.addView(text("В облаке пока нет медиафайлов.", 18, MUTED, false));
+            }
             return;
         }
         ArrayList<View> cards = new ArrayList<>();
@@ -983,7 +998,9 @@ public class MainActivity extends Activity {
         ArrayList<View> cards = new ArrayList<>();
         for (WebDavClient.MediaFile item : media) cards.add(mediaCard(item));
         if (cards.isEmpty() && mediaPage == 0) {
-            content.addView(text("В этот день файлов нет.", 17, MUTED, false));
+            content.addView(text(level == 4
+                    ? "Файлов без даты не найдено."
+                    : "В этот день файлов нет.", 17, MUTED, false));
         } else if (!cards.isEmpty()) {
             addGrid(cards, BuildConfig.IS_MOBILE ? 3 : 4);
         }
@@ -1016,11 +1033,17 @@ public class MainActivity extends Activity {
     }
 
     private void loadMediaPage() {
-        long[] bounds = selectedDayBounds();
-        long from = bounds[0];
-        long to = bounds[1];
-
-        long total = indexDatabase.countFiles(from, to, filter);
+        long from = 0L;
+        long to = 0L;
+        long total;
+        if (level == 4) {
+            total = indexDatabase.countUndatedFiles(filter);
+        } else {
+            long[] bounds = selectedDayBounds();
+            from = bounds[0];
+            to = bounds[1];
+            total = indexDatabase.countFiles(from, to, filter);
+        }
         if (total <= 0L) {
             mediaPage = 0;
             media.clear();
@@ -1033,7 +1056,11 @@ public class MainActivity extends Activity {
             offset = (long) mediaPage * MEDIA_PAGE_SIZE;
         }
         media.clear();
-        media.addAll(indexDatabase.loadFiles(from, to, filter, MEDIA_PAGE_SIZE, offset));
+        if (level == 4) {
+            media.addAll(indexDatabase.loadUndatedFiles(filter, MEDIA_PAGE_SIZE, offset));
+        } else {
+            media.addAll(indexDatabase.loadFiles(from, to, filter, MEDIA_PAGE_SIZE, offset));
+        }
         hasMoreMedia = offset + media.size() < total;
     }
 
@@ -1117,7 +1144,7 @@ public class MainActivity extends Activity {
     }
 
     private void scheduleVisibleThumbnailLoads() {
-        if (level != 3 || galleryScrollView == null || showingViewer) {
+        if ((level != 3 && level != 4) || galleryScrollView == null || showingViewer) {
             uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
             return;
         }
@@ -1146,7 +1173,7 @@ public class MainActivity extends Activity {
     }
 
     private void loadVisiblePhotoThumbnails() {
-        if (level != 3 || galleryScrollView == null || showingViewer) return;
+        if ((level != 3 && level != 4) || galleryScrollView == null || showingViewer) return;
 
         // Photos in the visible area and the next row are loaded first.
         for (WebDavClient.MediaFile item : media) {
@@ -1158,7 +1185,7 @@ public class MainActivity extends Activity {
     }
 
     private void loadNextVisibleVideoThumbnail() {
-        if (level != 3 || galleryScrollView == null || showingViewer
+        if ((level != 3 && level != 4) || galleryScrollView == null || showingViewer
                 || videoThumbnailInFlight) return;
 
         // Remote video metadata extraction can be expensive. Do one visible
@@ -1231,7 +1258,7 @@ public class MainActivity extends Activity {
                 if (video && item.url.equals(activeVideoThumbnailUrl)) {
                     videoThumbnailInFlight = false;
                     activeVideoThumbnailUrl = null;
-                    if (!showingViewer && level == 3) {
+                    if (!showingViewer && (level == 3 || level == 4)) {
                         uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
                         uiHandler.postDelayed(delayedVideoThumbnailRunnable, 500L);
                     }
@@ -3418,8 +3445,16 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void navigateCalendarBack() {
+        selected.clear();
+        if (level == 4) level = 0;
+        else level = Math.max(0, level - 1);
+        showCalendar();
+    }
+
     private String levelTitle() {
         if (level == 0) return "Облако Mail.ru";
+        if (level == 4) return "Без даты";
         if (level == 1) return String.valueOf(selectedYear);
         if (level == 2) return selectedYear + " • " + monthName(selectedMonth);
         return selectedDay + " " + monthName(selectedMonth) + " " + selectedYear;
@@ -3848,9 +3883,7 @@ public class MainActivity extends Activity {
         if (showingViewer) {
             returnToGallery();
         } else if (level > 0) {
-            selected.clear();
-            level--;
-            showCalendar();
+            navigateCalendarBack();
         } else {
             super.onBackPressed();
         }

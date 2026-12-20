@@ -181,3 +181,11 @@ or cannot be parsed. Incremental scans do not discard files when the server omit
 Last-Modified value. A scan that encounters media without any usable date is reported
 as incomplete, and an empty scan no longer deletes an already populated local index.
 If the local index is empty, the app performs a full scan again at startup.
+
+
+## Undated media is still browsable (TV 1.5.23 / Mobile 1.0.12)
+
+WebDAV media without a parseable creation or modification date is now retained in
+the index rather than aborting the entire scan. These files are available from the
+"Без даты" entry in the calendar and are never assigned a fabricated capture date.
+Existing known timestamps are preserved when a later WebDAV response omits dates.
