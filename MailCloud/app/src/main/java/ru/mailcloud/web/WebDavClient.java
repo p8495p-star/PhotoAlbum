@@ -227,12 +227,13 @@ final class WebDavClient {
                 batch.add(new MediaFile(entry.url, entry.name, video, entry.size,
                         entry.modifiedAt, 0L, entry.createdAt, ""));
                 mediaCount[0]++;
+                // Report discovery before any batch write or downstream processing.
+                if (progress != null && mediaCount[0] % 100L == 0L) {
+                    progress.onProgress(currentFolderCount, mediaCount[0], folder);
+                }
                 if (batch.size() >= DATABASE_BATCH_SIZE) {
                     sink.onBatch(new ArrayList<>(batch));
                     batch.clear();
-                }
-                if (progress != null && mediaCount[0] % 100L == 0L) {
-                    progress.onProgress(currentFolderCount, mediaCount[0], folder);
                 }
             });
         }

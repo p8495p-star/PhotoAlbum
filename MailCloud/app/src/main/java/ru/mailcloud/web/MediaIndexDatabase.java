@@ -462,10 +462,10 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     synchronized boolean isMetadataEnrichmentPending(WebDavClient.MediaFile item) {
         return queryLong(getReadableDatabase(),
                 "SELECT COUNT(*) FROM " + TABLE_MEDIA +
-                        " WHERE url = ? AND size = ? AND modified_at = ?" +
+                        " WHERE url = ? AND size = ? AND (modified_at = ? OR ? = 0)" +
                         " AND date_source LIKE 'RETRY_METADATA%'",
                 new String[]{item.url, String.valueOf(item.size),
-                        String.valueOf(item.modifiedAt)}) > 0L;
+                        String.valueOf(item.modifiedAt), String.valueOf(item.modifiedAt)}) > 0L;
     }
 
     synchronized boolean updateResolvedMetadataDate(WebDavClient.MediaFile item,
@@ -476,9 +476,10 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         int updated = getWritableDatabase().update(
                 TABLE_MEDIA,
                 values,
-                "url = ? AND size = ? AND modified_at = ? AND date_source LIKE 'RETRY_METADATA%'",
+                "url = ? AND size = ? AND (modified_at = ? OR ? = 0)" +
+                        " AND date_source LIKE 'RETRY_METADATA%'",
                 new String[]{item.url, String.valueOf(item.size),
-                        String.valueOf(item.modifiedAt)});
+                        String.valueOf(item.modifiedAt), String.valueOf(item.modifiedAt)});
         return updated > 0;
     }
 

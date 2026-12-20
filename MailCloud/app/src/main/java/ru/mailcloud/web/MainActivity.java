@@ -578,13 +578,20 @@ public class MainActivity extends Activity {
         try {
             mediaMetadataIndexer.execute(() -> {
                 boolean anyDateUpdated = false;
-                for (WebDavClient.MediaFile item : pending) {
+                for (int i = 0; i < pending.size(); i++) {
+                    WebDavClient.MediaFile item = pending.get(i);
                     try {
-                        if (Thread.currentThread().isInterrupted()) break;
+                        if (Thread.currentThread().isInterrupted()) {
+                            break;
+                        }
                         anyDateUpdated |= enrichMediaDate(item);
                     } finally {
                         metadataEnrichmentQueued.remove(item.url);
                     }
+                }
+                // Release deduplication markers for work left in the queue if shutdown interrupted this batch.
+                for (WebDavClient.MediaFile item : pending) {
+                    metadataEnrichmentQueued.remove(item.url);
                 }
                 if (anyDateUpdated) requestMetadataCalendarRefresh(interactionVersionAtStart);
             });
@@ -4135,6 +4142,7 @@ public class MainActivity extends Activity {
         mediaMaintenanceWorker.shutdownNow();
         updateChecker.shutdownNow();
         backgroundIndexer.shutdownNow();
+        mediaMetadataIndexer.shutdownNow();
         worker.shutdownNow();
         viewerLoader.shutdownNow();
         thumbnails.shutdownNow();
