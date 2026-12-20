@@ -240,3 +240,10 @@ preserved.
 Filename date parsing is covered by unit tests for IMG/VID camera names, Pixel UTC
 names, Android screenshots, WhatsApp media, and implausible future years. The
 earliest accepted date is 1900-01-01; future dates beyond one year are rejected.
+
+
+## Filename parser group-count fix (TV 1.5.29 / Mobile 1.0.18)
+
+The date parser now handles patterns with six groups as well as camera patterns
+with an optional seventh millisecond group. Unit coverage verifies screenshot and
+generic DSC names without milliseconds.

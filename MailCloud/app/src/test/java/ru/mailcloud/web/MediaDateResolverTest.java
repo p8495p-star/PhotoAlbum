@@ -46,6 +46,22 @@ public class MediaDateResolverTest {
                 MediaDateResolver.fromFilename("Screenshot_2025-04-18-17-08-58.png");
         assertNotNull(info);
         assertEquals("FILENAME_TIMESTAMP", info.source);
+        Calendar value = Calendar.getInstance();
+        value.setTimeInMillis(info.timestamp);
+        assertEquals(2025, value.get(Calendar.YEAR));
+        assertEquals(Calendar.APRIL, value.get(Calendar.MONTH));
+        assertEquals(18, value.get(Calendar.DAY_OF_MONTH));
+        assertEquals(17, value.get(Calendar.HOUR_OF_DAY));
+        assertEquals(8, value.get(Calendar.MINUTE));
+        assertEquals(58, value.get(Calendar.SECOND));
+    }
+
+    @Test
+    public void parsesGenericCameraNameWithoutMilliseconds() {
+        MediaDateResolver.DateInfo info =
+                MediaDateResolver.fromFilename("DSC_20250418_170858.jpg");
+        assertNotNull(info);
+        assertEquals("FILENAME_TIMESTAMP", info.source);
     }
 
     @Test
