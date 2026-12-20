@@ -93,7 +93,18 @@ jobs:
                   ref: `tags/${tagName}`
                 });
                 if (existing.data.object.sha !== context.sha) {
-                  throw new Error(`Tag ${tagName} already points to a different commit.`);
+                  core.warning(`Moving ${tagName} to the latest branch build ${context.sha.slice(0, 7)}.`);
+                  await github.rest.git.deleteRef({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    ref: `tags/${tagName}`
+                  });
+                  await github.rest.git.createRef({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    ref: `refs/tags/${tagName}`,
+                    sha: context.sha
+                  });
                 }
               }
             }
