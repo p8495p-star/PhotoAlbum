@@ -545,7 +545,7 @@ final class WebDavClient {
         return new Request.Builder().url(target)
                 .header("Authorization", authorization)
                 .header("User-Agent", BuildConfig.IS_MOBILE
-                        ? "MailCloud-Mobile/1.0.10" : "MailCloud-TV/1.5.21");
+                        ? "MailCloud-Mobile/1.0.15" : "MailCloud-TV/1.5.26");
     }
 
     private String resolveHref(String href) {

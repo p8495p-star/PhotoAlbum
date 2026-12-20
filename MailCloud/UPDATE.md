@@ -203,3 +203,15 @@ explains how many files are available in the undated gallery.
 Calendar grouping and day media queries now share the same SQLite local-date key.
 This removes dependence on a separately calculated Java midnight range when opening
 a day, restoring the last viewed day, and choosing the latest day.
+
+
+## One-time historical index rebuild and date-query consistency (TV 1.5.26 / Mobile 1.0.15)
+
+Database version 8 forces one additive historical WebDAV rescan after upgrade. The
+existing index is preserved while missing historical media is added. If a background
+scan returns zero media while the local index already contains items, its completion
+marker is not advanced and the scan is retried on a later launch.
+
+Calendar day counts, restore-position checks, latest-day selection, and day gallery
+queries now use the same SQLite local-date key, avoiding mismatches between calendar
+buckets and the contents of a selected day.

@@ -12,7 +12,7 @@ import java.util.List;
 
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
-    private static final int DATABASE_VERSION = 7;
+    private static final int DATABASE_VERSION = 8;
     private static final String TABLE_MEDIA = "media";
     private static final String TABLE_META = "index_meta";
     private static final String TABLE_ROTATION = "media_rotation";
@@ -98,6 +98,11 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                     " ADD COLUMN date_taken INTEGER NOT NULL DEFAULT 0");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_date_sort ON " + TABLE_MEDIA +
                     "(COALESCE(NULLIF(date_taken, 0), modified_at) ASC, name COLLATE NOCASE ASC, url ASC)");
+            setMeta(db, "last_full_scan_at", "0");
+        }
+        if (oldVersion < 8) {
+            // Previous full scans may have completed with incomplete historical coverage.
+            // Trigger a safe, additive pass after upgrading to rebuild history.
             setMeta(db, "last_full_scan_at", "0");
         }
     }

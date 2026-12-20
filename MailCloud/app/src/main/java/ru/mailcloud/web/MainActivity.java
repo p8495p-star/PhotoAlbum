@@ -459,7 +459,12 @@ public class MainActivity extends Activity {
                 long lastFullScan = indexDatabase.getLastFullScanTimestamp();
                 long now = System.currentTimeMillis();
                 if (lastFullScan <= 0L || now - lastFullScan >= FULL_BACKGROUND_SCAN_INTERVAL_MS) {
-                    client.scanIndexInBackground(this::upsertBackgroundScanBatch);
+                    long historicalCount =
+                            client.scanIndexInBackground(this::upsertBackgroundScanBatch);
+                    if (historicalCount <= 0L && indexDatabase.getFileCount() > 0L) {
+                        throw new IOException("Историческое сканирование не вернуло медиафайлы. "
+                                + "Прежний индекс сохранён; повторю проверку при следующем запуске.");
+                    }
                     indexDatabase.finishBackgroundScan(System.currentTimeMillis());
                     runOnUiThread(() -> refreshCalendarAfterAutomaticSync(interactionVersionAtStart));
                 }
@@ -3640,7 +3645,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.11" : "MailCloud-TV/1.5.22";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.15" : "MailCloud-TV/1.5.26";
     }
 
     private LinearLayout newRoot() {
