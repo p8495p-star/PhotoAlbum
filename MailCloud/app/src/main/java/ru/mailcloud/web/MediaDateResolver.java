@@ -228,7 +228,7 @@ final class MediaDateResolver {
         try {
             int y = num(m, 1), mo = num(m, 2), d = num(m, 3);
             int h = num(m, 4), min = num(m, 5), sec = num(m, 6);
-            String sub = m.getGroupCount() >= 7 ? m.group(7) : null;
+            String sub = m.groupCount() >= 7 ? m.group(7) : null;
             int millis = sub == null || sub.isEmpty() ? 0
                     : Integer.parseInt((sub + "00").substring(0, 3));
             return local(y, mo, d, h, min, sec, millis, utc, source);

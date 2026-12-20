@@ -247,3 +247,10 @@ earliest accepted date is 1900-01-01; future dates beyond one year are rejected.
 The date parser now handles patterns with six groups as well as camera patterns
 with an optional seventh millisecond group. Unit coverage verifies screenshot and
 generic DSC names without milliseconds.
+
+
+## Java Matcher API correction (TV 1.5.30 / Mobile 1.0.19)
+
+Filename parsing now checks the optional millisecond capture group using Java
+Matcher.groupCount(). The screenshot and generic camera filename unit tests run
+before the signed release builds.
