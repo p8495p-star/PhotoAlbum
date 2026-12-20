@@ -449,7 +449,7 @@ final class WebDavClient {
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", authorization);
         headers.put("User-Agent", BuildConfig.IS_MOBILE
-                ? "MailCloud-Mobile/1.0.21" : "MailCloud-TV/1.5.32");
+                ? "MailCloud-Mobile/1.0.22" : "MailCloud-TV/1.5.33");
         try {
             retriever.setDataSource(fileUrl, headers);
             return retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE);
@@ -600,7 +600,7 @@ final class WebDavClient {
         return new Request.Builder().url(target)
                 .header("Authorization", authorization)
                 .header("User-Agent", BuildConfig.IS_MOBILE
-                        ? "MailCloud-Mobile/1.0.21" : "MailCloud-TV/1.5.32");
+                        ? "MailCloud-Mobile/1.0.22" : "MailCloud-TV/1.5.33");
     }
 
     private String resolveHref(String href) {

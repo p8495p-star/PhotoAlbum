@@ -281,3 +281,16 @@ Image metadata range requests have a 20-second total deadline. Failed metadata
 reads remain marked for retry; successful reads replace only the matching
 unchanged index row and never overwrite a manual capture-date edit. The visible
 scan counter is updated before batch persistence begins.
+
+
+## Fast first-pass indexing (TV 1.5.33 / Mobile 1.0.22)
+
+Cloud refresh no longer waits for EXIF, XMP, IPTC or video-container metadata
+requests. The media list is indexed from cached dates, filenames and DAV dates;
+embedded metadata is enriched separately in a low-priority worker pool after
+each batch is saved. The visible counter advances before the batch write.
+
+Image metadata prefix requests have a 20-second total timeout. Failed reads
+remain retryable. Enrichment updates only unchanged pending rows and cannot
+overwrite manually assigned capture dates. The scan worker and metadata workers
+are independent, so a slow remote metadata response cannot freeze the refresh UI.
