@@ -1699,6 +1699,7 @@ public class MainActivity extends Activity {
             mediaPage++;
             loadMediaPage();
             if (!media.isEmpty()) {
+                // Pages are oldest-first, so the first item is the next one.
                 openViewer(media.get(0));
                 return;
             }
@@ -1706,6 +1707,7 @@ public class MainActivity extends Activity {
             mediaPage--;
             loadMediaPage();
             if (!media.isEmpty()) {
+                // Going backwards enters the previous page at its latest item.
                 openViewer(media.get(media.size() - 1));
                 return;
             }
@@ -1730,9 +1732,9 @@ public class MainActivity extends Activity {
         }
 
         long[] bounds = selectedDayBounds();
-        // The day list is ordered newest-first. Right means older media,
-        // so it moves to the nearest earlier calendar date with media.
-        boolean older = direction > 0;
+        // Media is ordered oldest-first: forward moves to the next (newer) day,
+        // while backward moves to the nearest earlier day.
+        boolean older = direction < 0;
         long adjacentTimestamp = indexDatabase.getAdjacentDayTimestamp(
                 bounds[0], bounds[1], filter, older);
         if (adjacentTimestamp <= 0L) return false;
@@ -1747,9 +1749,12 @@ public class MainActivity extends Activity {
         loadMediaPage();
 
         if (media.isEmpty()) return false;
-        // loadFiles() sorts DESC, so index 0 is the first item in the next day segment.
+        // Forward opens the first (oldest) item of the next day. Backward opens
+        // the last (newest) item of the previous day to preserve time direction.
         slideshowTransitionPending = slideshowTransition && slideshowActive;
-        openViewer(media.get(0));
+        WebDavClient.MediaFile boundaryItem = direction > 0
+                ? media.get(0) : media.get(media.size() - 1);
+        openViewer(boundaryItem);
         return true;
     }
 
@@ -2439,10 +2444,10 @@ public class MainActivity extends Activity {
 
         if (navigateAdjacentDay(1, true)) return;
 
-        long latest = indexDatabase.getLatestTimestamp(filter);
-        if (latest > 0L) {
+        long earliest = indexDatabase.getEarliestTimestamp(filter);
+        if (earliest > 0L) {
             Calendar firstDay = Calendar.getInstance();
-            firstDay.setTimeInMillis(latest);
+            firstDay.setTimeInMillis(earliest);
             selectedYear = firstDay.get(Calendar.YEAR);
             selectedMonth = firstDay.get(Calendar.MONTH) + 1;
             selectedDay = firstDay.get(Calendar.DAY_OF_MONTH);
@@ -2796,7 +2801,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.4" : "MailCloud-TV/1.5.16";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.6" : "MailCloud-TV/1.5.18";
     }
 
     private LinearLayout newRoot() {

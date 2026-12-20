@@ -115,3 +115,14 @@ On each app launch, a background GitHub Releases check runs once for the matchin
 TV or Mobile channel. It stays silent when the app is up to date or the network is
 unavailable and shows an install prompt only when a newer signed APK is published.
 The existing manual update check remains available.
+
+
+## Chronological media order (TV 1.5.18 / Mobile 1.0.6)
+
+Files inside a selected calendar day are now ordered by modified timestamp
+ascending (oldest first), with filename and URL as deterministic tie-breakers.
+Moving forward past the last file of a day opens the nearest newer day and starts
+at its first file. Moving backward from the first file opens the previous older
+day at its last file. The slideshow follows the same chronological order and
+wraps from the newest indexed day back to the earliest indexed day. SQLite
+version 6 adds ascending composite indexes so date pages retain indexed ordering.
