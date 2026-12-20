@@ -1,5 +1,6 @@
 package ru.mailcloud.web;
 
+import okhttp3.Call;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -10,8 +11,15 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.File;
+import java.io.InterruptedIOException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.OffsetDateTime;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
@@ -52,6 +60,42 @@ final class WebDavClient {
         void onProgress(long downloadedBytes, long totalBytes);
     }
 
+    static final class CancellationToken {
+        private volatile boolean cancelled;
+        private volatile Call activeCall;
+
+        boolean isCancelled() { return cancelled; }
+
+        void cancel() {
+            cancelled = true;
+            Call call = activeCall;
+            if (call != null) call.cancel();
+        }
+
+        void attach(Call call) {
+            activeCall = call;
+            if (cancelled) call.cancel();
+        }
+
+        void detach(Call call) {
+            if (activeCall == call) activeCall = null;
+        }
+    }
+
+    static final class RemoteMetadata {
+        final long createdAt;
+        final long modifiedAt;
+        final long size;
+        final String etag;
+
+        RemoteMetadata(long createdAt, long modifiedAt, long size, String etag) {
+            this.createdAt = createdAt;
+            this.modifiedAt = modifiedAt;
+            this.size = size;
+            this.etag = etag;
+        }
+    }
+
     private interface EntryConsumer {
         void onEntry(Entry entry) throws IOException;
     }
@@ -63,14 +107,22 @@ final class WebDavClient {
         final long size;
         final long modifiedAt;
         final long dateTaken;
+        final long createdAt;
 
-        MediaFile(String url, String name, boolean video, long size, long modifiedAt, long dateTaken) {
+        MediaFile(String url, String name, boolean video, long size,
+                  long modifiedAt, long dateTaken) {
+            this(url, name, video, size, modifiedAt, dateTaken, 0L);
+        }
+
+        MediaFile(String url, String name, boolean video, long size,
+                  long modifiedAt, long dateTaken, long createdAt) {
             this.url = url;
             this.name = name;
             this.video = video;
             this.size = size;
             this.modifiedAt = modifiedAt;
             this.dateTaken = dateTaken;
+            this.createdAt = createdAt;
         }
     }
 
@@ -81,6 +133,8 @@ final class WebDavClient {
         boolean directory;
         long size;
         long modifiedAt;
+        long createdAt;
+        String etag;
     }
 
     WebDavClient(String email, String password) {
@@ -146,7 +200,7 @@ final class WebDavClient {
                 if (entry.modifiedAt <= 0L || entry.modifiedAt < modifiedAtInclusive) return;
 
                 batch.add(new MediaFile(entry.url, entry.name, video, entry.size,
-                        entry.modifiedAt, entry.modifiedAt));
+                        entry.modifiedAt, 0L, entry.createdAt));
                 mediaCount[0]++;
                 if (batch.size() >= DATABASE_BATCH_SIZE) {
                     sink.onBatch(new ArrayList<>(batch));
@@ -200,6 +254,93 @@ final class WebDavClient {
         final boolean[] found = {false};
         propfind(fileUrl, "0", entry -> found[0] = true);
         return found[0];
+    }
+
+    RemoteMetadata getRemoteMetadata(String fileUrl) throws IOException {
+        final RemoteMetadata[] metadata = new RemoteMetadata[1];
+        propfind(fileUrl, "0", entry -> {
+            if (entry.url != null) {
+                metadata[0] = new RemoteMetadata(
+                        entry.createdAt, entry.modifiedAt, entry.size, entry.etag);
+            }
+        });
+        if (metadata[0] == null) {
+            throw new IOException("Не удалось получить свойства файла из Mail.ru.");
+        }
+        return metadata[0];
+    }
+
+    String sha256(String fileUrl, CancellationToken cancellation) throws IOException {
+        if (cancellation != null && cancellation.isCancelled()) {
+            throw new InterruptedIOException("Поиск дублей отменён.");
+        }
+        final MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IOException("SHA-256 недоступен на устройстве.", impossible);
+        }
+
+        Call call = http.newCall(request(fileUrl).get().build());
+        if (cancellation != null) cancellation.attach(call);
+        try (Response response = call.execute()) {
+            int code = response.code();
+            if (code != 200 && code != 206) throw new IOException(httpError(code));
+            if (response.body() == null) throw new IOException("Пустой ответ при проверке дубля.");
+            try (InputStream input = response.body().byteStream()) {
+                byte[] buffer = new byte[64 * 1024];
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    if (cancellation != null && cancellation.isCancelled()) {
+                        throw new InterruptedIOException("Поиск дублей отменён.");
+                    }
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new InterruptedIOException("Поиск дублей прерван.");
+                    }
+                    digest.update(buffer, 0, count);
+                }
+            }
+        } finally {
+            if (cancellation != null) cancellation.detach(call);
+        }
+
+        StringBuilder hex = new StringBuilder(64);
+        for (byte value : digest.digest()) {
+            hex.append(String.format(Locale.US, "%02x", value & 0xFF));
+        }
+        return hex.toString();
+    }
+
+    void replaceFile(String fileUrl, File source, RemoteMetadata expected) throws IOException {
+        if (source == null || !source.isFile() || source.length() <= 0L) {
+            throw new IOException("Подготовленный файл пуст или недоступен.");
+        }
+        if (expected == null || ((expected.etag == null || expected.etag.trim().isEmpty())
+                && expected.modifiedAt <= 0L)) {
+            throw new IOException("Сервер не предоставил ETag или Last-Modified. "
+                    + "Без проверки версии файла перезапись небезопасна.");
+        }
+
+        RequestBody body = RequestBody.create(
+                MediaType.parse("application/octet-stream"), source);
+        Request.Builder builder = request(fileUrl).put(body);
+        if (expected.etag != null && !expected.etag.trim().isEmpty()
+                && !expected.etag.trim().startsWith("W/")) {
+            builder.header("If-Match", expected.etag.trim());
+        } else {
+            builder.header("If-Unmodified-Since", formatHttpDate(expected.modifiedAt));
+        }
+
+        try (Response response = http.newCall(builder.build()).execute()) {
+            int code = response.code();
+            if (code == 412) {
+                throw new IOException("Файл изменился в облаке во время обработки. "
+                        + "Изменение не применено — повтори операцию.");
+            }
+            if (code != 200 && code != 201 && code != 202 && code != 204) {
+                throw new IOException(httpError(code));
+            }
+        }
     }
 
     void downloadTo(String fileUrl, OutputStream output, TransferProgress progress) throws IOException {
@@ -259,6 +400,7 @@ final class WebDavClient {
         String body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
                 "<d:propfind xmlns:d=\"DAV:\"><d:prop>" +
                 "<d:displayname/><d:getcontentlength/><d:getlastmodified/>" +
+                "<d:creationdate/><d:getetag/>" +
                 "<d:getcontenttype/><d:resourcetype/>" +
                 "</d:prop></d:propfind>";
         Request request = request(target)
@@ -297,7 +439,8 @@ final class WebDavClient {
                         } else if (current != null) {
                             if ("collection".equals(tag)) current.directory = true;
                             if ("href".equals(tag) || "displayname".equals(tag) ||
-                                    "getcontentlength".equals(tag) || "getlastmodified".equals(tag)) {
+                                    "getcontentlength".equals(tag) || "getlastmodified".equals(tag)
+                                    || "creationdate".equals(tag) || "getetag".equals(tag)) {
                                 activeField = tag;
                                 fieldText.setLength(0);
                             }
@@ -326,6 +469,10 @@ final class WebDavClient {
                                 catch (NumberFormatException ignored) { current.size = 0L; }
                             } else if ("getlastmodified".equals(activeField)) {
                                 current.modifiedAt = parseHttpDate(value);
+                            } else if ("creationdate".equals(activeField)) {
+                                current.createdAt = parseIsoDate(value);
+                            } else if ("getetag".equals(activeField)) {
+                                current.etag = value;
                             }
                             activeField = null;
                             fieldText.setLength(0);
@@ -387,7 +534,7 @@ final class WebDavClient {
         return new Request.Builder().url(target)
                 .header("Authorization", authorization)
                 .header("User-Agent", BuildConfig.IS_MOBILE
-                        ? "MailCloud-Mobile/1.0.8" : "MailCloud-TV/1.5.19");
+                        ? "MailCloud-Mobile/1.0.9" : "MailCloud-TV/1.5.20");
     }
 
     private String resolveHref(String href) {
@@ -411,6 +558,25 @@ final class WebDavClient {
         } catch (Exception ignored) {
             return false;
         }
+    }
+
+    private static long parseIsoDate(String value) {
+        if (value == null || value.trim().isEmpty()) return 0L;
+        String normalized = value.trim();
+        try {
+            return OffsetDateTime.parse(normalized).toInstant().toEpochMilli();
+        } catch (Exception ignored) { }
+        try {
+            return LocalDateTime.parse(normalized).toInstant(ZoneOffset.UTC).toEpochMilli();
+        } catch (Exception ignored) { }
+        return 0L;
+    }
+
+    private static String formatHttpDate(long timestamp) {
+        SimpleDateFormat format = new SimpleDateFormat(
+                "EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US);
+        format.setTimeZone(TimeZone.getTimeZone("GMT"));
+        return format.format(new Date(timestamp));
     }
 
     private static long parseHttpDate(String value) {

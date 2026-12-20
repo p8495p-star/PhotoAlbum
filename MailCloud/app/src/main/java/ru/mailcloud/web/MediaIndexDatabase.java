@@ -12,10 +12,12 @@ import java.util.List;
 
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
-    private static final int DATABASE_VERSION = 6;
+    private static final int DATABASE_VERSION = 7;
     private static final String TABLE_MEDIA = "media";
     private static final String TABLE_META = "index_meta";
     private static final String TABLE_ROTATION = "media_rotation";
+    private static final String DATE_EXPRESSION =
+            "COALESCE(NULLIF(date_taken, 0), modified_at)";
 
     MediaIndexDatabase(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
@@ -30,6 +32,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 "is_video INTEGER NOT NULL," +
                 "size INTEGER NOT NULL," +
                 "modified_at INTEGER NOT NULL," +
+                "created_at INTEGER NOT NULL DEFAULT 0," +
+                "date_taken INTEGER NOT NULL DEFAULT 0," +
                 "scan_token TEXT NOT NULL DEFAULT '')");
         db.execSQL("CREATE INDEX idx_media_modified_at ON " + TABLE_MEDIA + "(modified_at)");
         db.execSQL("CREATE INDEX idx_media_modified_order ON " + TABLE_MEDIA +
@@ -40,6 +44,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 "(modified_at ASC, name COLLATE NOCASE ASC, url ASC)");
         db.execSQL("CREATE INDEX idx_media_type_modified_order_asc ON " + TABLE_MEDIA +
                 "(is_video, modified_at ASC, name COLLATE NOCASE ASC, url ASC)");
+        db.execSQL("CREATE INDEX idx_media_date_sort ON " + TABLE_MEDIA +
+                "(COALESCE(NULLIF(date_taken, 0), modified_at) ASC, name COLLATE NOCASE ASC, url ASC)");
         db.execSQL("CREATE TABLE " + TABLE_META + " (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)");
         db.execSQL("CREATE TABLE " + TABLE_ROTATION + " (url TEXT PRIMARY KEY NOT NULL, rotation_degrees INTEGER NOT NULL)");
         setMeta(db, "index_complete", "0");
@@ -81,6 +87,15 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                     "(modified_at ASC, name COLLATE NOCASE ASC, url ASC)");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_type_modified_order_asc ON " + TABLE_MEDIA +
                     "(is_video, modified_at ASC, name COLLATE NOCASE ASC, url ASC)");
+        }
+        if (oldVersion < 7) {
+            db.execSQL("ALTER TABLE " + TABLE_MEDIA +
+                    " ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0");
+            db.execSQL("ALTER TABLE " + TABLE_MEDIA +
+                    " ADD COLUMN date_taken INTEGER NOT NULL DEFAULT 0");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_date_sort ON " + TABLE_MEDIA +
+                    "(COALESCE(NULLIF(date_taken, 0), modified_at) ASC, name COLLATE NOCASE ASC, url ASC)");
+            setMeta(db, "last_full_scan_at", "0");
         }
     }
 
@@ -131,13 +146,20 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         try {
             for (WebDavClient.MediaFile item : items) {
                 ContentValues values = new ContentValues();
-                values.put("url", item.url);
                 values.put("name", item.name);
                 values.put("is_video", item.video ? 1 : 0);
                 values.put("size", item.size);
                 values.put("modified_at", item.modifiedAt);
                 values.put("scan_token", token);
-                db.insertWithOnConflict(TABLE_MEDIA, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+                if (item.createdAt > 0L) values.put("created_at", item.createdAt);
+
+                int updated = db.update(TABLE_MEDIA, values, "url = ?", new String[]{item.url});
+                if (updated == 0) {
+                    values.put("url", item.url);
+                    values.put("created_at", Math.max(0L, item.createdAt));
+                    values.put("date_taken", 0L);
+                    db.insertWithOnConflict(TABLE_MEDIA, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+                }
             }
             db.setTransactionSuccessful();
         } finally {
@@ -156,10 +178,13 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 values.put("is_video", item.video ? 1 : 0);
                 values.put("size", item.size);
                 values.put("modified_at", item.modifiedAt);
+                if (item.createdAt > 0L) values.put("created_at", item.createdAt);
 
                 int updated = db.update(TABLE_MEDIA, values, "url = ?", new String[]{item.url});
                 if (updated == 0) {
                     values.put("url", item.url);
+                    values.put("created_at", Math.max(0L, item.createdAt));
+                    values.put("date_taken", 0L);
                     values.put("scan_token", "");
                     db.insertWithOnConflict(
                             TABLE_MEDIA, null, values, SQLiteDatabase.CONFLICT_IGNORE);
@@ -210,33 +235,39 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
 
     synchronized long getLatestTimestamp(String filter) {
         return queryLong(getReadableDatabase(),
+                "SELECT COALESCE(MAX(" + DATE_EXPRESSION + "), 0) FROM " + TABLE_MEDIA +
+                        " WHERE " + filterWhere(filter), null);
+    }
+
+    synchronized long getLatestModifiedTimestamp(String filter) {
+        return queryLong(getReadableDatabase(),
                 "SELECT COALESCE(MAX(modified_at), 0) FROM " + TABLE_MEDIA +
                         " WHERE " + filterWhere(filter), null);
     }
 
     synchronized long getEarliestTimestamp(String filter) {
         return queryLong(getReadableDatabase(),
-                "SELECT COALESCE(MIN(modified_at), 0) FROM " + TABLE_MEDIA +
+                "SELECT COALESCE(MIN(" + DATE_EXPRESSION + "), 0) FROM " + TABLE_MEDIA +
                         " WHERE " + filterWhere(filter), null);
     }
 
     synchronized LinkedHashMap<Integer, Long> getYearCounts(String filter) {
-        String expression = "CAST(strftime('%Y', modified_at / 1000, 'unixepoch', 'localtime') AS INTEGER)";
+        String expression = "CAST(strftime('%Y', (" + DATE_EXPRESSION + ") / 1000, 'unixepoch', 'localtime') AS INTEGER)";
         return groupedCounts(expression, filterWhere(filter), null, "DESC");
     }
 
     synchronized LinkedHashMap<Integer, Long> getMonthCounts(int year, String filter) {
-        String expression = "CAST(strftime('%m', modified_at / 1000, 'unixepoch', 'localtime') AS INTEGER)";
+        String expression = "CAST(strftime('%m', (" + DATE_EXPRESSION + ") / 1000, 'unixepoch', 'localtime') AS INTEGER)";
         String where = filterWhere(filter) + " AND " +
-                "CAST(strftime('%Y', modified_at / 1000, 'unixepoch', 'localtime') AS INTEGER) = ?";
+                "CAST(strftime('%Y', (" + DATE_EXPRESSION + ") / 1000, 'unixepoch', 'localtime') AS INTEGER) = ?";
         return groupedCounts(expression, where, new String[]{String.valueOf(year)}, "ASC");
     }
 
     synchronized LinkedHashMap<Integer, Long> getDayCounts(int year, int month, String filter) {
-        String expression = "CAST(strftime('%d', modified_at / 1000, 'unixepoch', 'localtime') AS INTEGER)";
+        String expression = "CAST(strftime('%d', (" + DATE_EXPRESSION + ") / 1000, 'unixepoch', 'localtime') AS INTEGER)";
         String where = filterWhere(filter) + " AND " +
-                "CAST(strftime('%Y', modified_at / 1000, 'unixepoch', 'localtime') AS INTEGER) = ? AND " +
-                "CAST(strftime('%m', modified_at / 1000, 'unixepoch', 'localtime') AS INTEGER) = ?";
+                "CAST(strftime('%Y', (" + DATE_EXPRESSION + ") / 1000, 'unixepoch', 'localtime') AS INTEGER) = ? AND " +
+                "CAST(strftime('%m', (" + DATE_EXPRESSION + ") / 1000, 'unixepoch', 'localtime') AS INTEGER) = ?";
         return groupedCounts(expression, where,
                 new String[]{String.valueOf(year), String.format(java.util.Locale.US, "%02d", month)}, "ASC");
     }
@@ -247,13 +278,14 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         String comparison = older ? "<" : ">=";
         long boundary = older ? currentDayStart : currentDayEnd;
         return queryLong(getReadableDatabase(),
-                "SELECT COALESCE(" + aggregate + "(modified_at), 0) FROM " + TABLE_MEDIA +
-                        " WHERE " + filterWhere(filter) + " AND modified_at " + comparison + " ?",
+                "SELECT COALESCE(" + aggregate + "(" + DATE_EXPRESSION + "), 0) FROM " + TABLE_MEDIA +
+                        " WHERE " + filterWhere(filter) + " AND " + DATE_EXPRESSION + " " + comparison + " ?",
                 new String[]{String.valueOf(boundary)});
     }
 
     synchronized long countFiles(long from, long to, String filter) {
-        String where = filterWhere(filter) + " AND modified_at >= ? AND modified_at < ?";
+        String where = filterWhere(filter) + " AND " + DATE_EXPRESSION + " >= ? AND " +
+                DATE_EXPRESSION + " < ?";
         return queryLong(getReadableDatabase(),
                 "SELECT COUNT(*) FROM " + TABLE_MEDIA + " WHERE " + where,
                 new String[]{String.valueOf(from), String.valueOf(to)});
@@ -262,18 +294,15 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     synchronized ArrayList<WebDavClient.MediaFile> loadFiles(long from, long to, String filter,
                                                               int limit, long offset) {
         ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
-        String where = filterWhere(filter) + " AND modified_at >= ? AND modified_at < ?";
+        String where = filterWhere(filter) + " AND " + DATE_EXPRESSION + " >= ? AND " +
+                DATE_EXPRESSION + " < ?";
         String[] args = new String[]{String.valueOf(from), String.valueOf(to),
                 String.valueOf(limit), String.valueOf(offset)};
-        String sql = "SELECT url, name, is_video, size, modified_at FROM " + TABLE_MEDIA +
-                " WHERE " + where + " ORDER BY modified_at ASC, name COLLATE NOCASE ASC, url ASC LIMIT ? OFFSET ?";
+        String sql = "SELECT url, name, is_video, size, modified_at, date_taken, created_at FROM " + TABLE_MEDIA +
+                " WHERE " + where + " ORDER BY " + DATE_EXPRESSION +
+                " ASC, name COLLATE NOCASE ASC, url ASC LIMIT ? OFFSET ?";
         try (Cursor cursor = getReadableDatabase().rawQuery(sql, args)) {
-            while (cursor.moveToNext()) {
-                long modifiedAt = cursor.getLong(4);
-                items.add(new WebDavClient.MediaFile(
-                        cursor.getString(0), cursor.getString(1), cursor.getInt(2) != 0,
-                        cursor.getLong(3), modifiedAt, modifiedAt));
-            }
+            while (cursor.moveToNext()) items.add(mediaFileFromCursor(cursor));
         }
         return items;
     }
@@ -284,17 +313,41 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         SQLiteDatabase db = getReadableDatabase();
         for (String url : urls) {
             try (Cursor cursor = db.rawQuery(
-                    "SELECT url, name, is_video, size, modified_at FROM " + TABLE_MEDIA + " WHERE url = ?",
+                    "SELECT url, name, is_video, size, modified_at, date_taken, created_at FROM " +
+                            TABLE_MEDIA + " WHERE url = ?",
                     new String[]{url})) {
-                if (cursor.moveToFirst()) {
-                    long modifiedAt = cursor.getLong(4);
-                    items.add(new WebDavClient.MediaFile(
-                            cursor.getString(0), cursor.getString(1), cursor.getInt(2) != 0,
-                            cursor.getLong(3), modifiedAt, modifiedAt));
-                }
+                if (cursor.moveToFirst()) items.add(mediaFileFromCursor(cursor));
             }
         }
         return items;
+    }
+
+    synchronized ArrayList<WebDavClient.MediaFile> loadAllFiles() {
+        ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
+        String sql = "SELECT url, name, is_video, size, modified_at, date_taken, created_at FROM " +
+                TABLE_MEDIA + " ORDER BY size ASC, url ASC";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, null)) {
+            while (cursor.moveToNext()) items.add(mediaFileFromCursor(cursor));
+        }
+        return items;
+    }
+
+    synchronized void updateCaptureMetadata(String url, long dateTaken,
+                                            long size, long modifiedAt) {
+        ContentValues values = new ContentValues();
+        values.put("date_taken", dateTaken);
+        values.put("size", size);
+        if (modifiedAt > 0L) values.put("modified_at", modifiedAt);
+        getWritableDatabase().update(TABLE_MEDIA, values, "url = ?", new String[]{url});
+    }
+
+    private static WebDavClient.MediaFile mediaFileFromCursor(Cursor cursor) {
+        long modifiedAt = cursor.getLong(4);
+        long dateTaken = cursor.getLong(5);
+        long createdAt = cursor.getLong(6);
+        return new WebDavClient.MediaFile(
+                cursor.getString(0), cursor.getString(1), cursor.getInt(2) != 0,
+                cursor.getLong(3), modifiedAt, dateTaken, createdAt);
     }
 
     synchronized void removeUrls(List<String> urls) {

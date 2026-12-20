@@ -2,8 +2,11 @@ package ru.mailcloud.web;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.DatePickerDialog;
+import android.app.ProgressDialog;
 import android.content.Context;
 import android.content.ContentValues;
+import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -70,12 +73,15 @@ import okhttp3.Response;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.text.DateFormatSymbols;
+import java.text.SimpleDateFormat;
+import java.text.ParseException;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
@@ -86,6 +92,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.concurrent.ExecutorService;
@@ -114,6 +121,30 @@ public class MainActivity extends Activity {
     private static final long VIDEO_THUMBNAIL_IDLE_DELAY_MS = 1800L;
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
 
+    private static final class DuplicateGroup {
+        final long size;
+        final String hash;
+        final ArrayList<WebDavClient.MediaFile> files;
+
+        DuplicateGroup(long size, String hash, ArrayList<WebDavClient.MediaFile> files) {
+            this.size = size;
+            this.hash = hash;
+            this.files = files;
+        }
+    }
+
+    private static final class DateUpdateOutcome {
+        final boolean changed;
+        final boolean skipped;
+        final String error;
+
+        DateUpdateOutcome(boolean changed, boolean skipped, String error) {
+            this.changed = changed;
+            this.skipped = skipped;
+            this.error = error;
+        }
+    }
+
     private static final int DEFAULT_SLIDESHOW_INTERVAL_SECONDS = 3;
     private static final int[] SLIDESHOW_INTERVAL_OPTIONS_SECONDS = {3, 5, 7, 10, 15};
     private static final String PREF_SLIDESHOW_INTERVAL_SECONDS = "slideshow_interval_seconds";
@@ -125,6 +156,18 @@ public class MainActivity extends Activity {
     private final ExecutorService thumbnails = Executors.newFixedThreadPool(2);
     private final ExecutorService radioWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService updateChecker = Executors.newSingleThreadExecutor();
+    private final ExecutorService mediaMaintenanceWorker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            task.run();
+        }, "mailcloud-maintenance");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final AtomicBoolean maintenanceActive = new AtomicBoolean(false);
+    private volatile boolean maintenanceCancelRequested;
+    private volatile WebDavClient.CancellationToken maintenanceCancellation;
+    private ProgressDialog maintenanceProgressDialog;
     private final AtomicBoolean automaticAppUpdateCheckStarted = new AtomicBoolean(false);
     private AlertDialog availableUpdateDialog;
     private final ExecutorService backgroundIndexer = Executors.newSingleThreadExecutor(task -> {
@@ -353,7 +396,7 @@ public class MainActivity extends Activity {
             try {
                 client.testConnection();
                 if (indexDatabase.isIndexComplete()) {
-                    long previousLatestTimestamp = indexDatabase.getLatestTimestamp("all");
+                    long previousLatestTimestamp = indexDatabase.getLatestModifiedTimestamp("all");
                     runOnUiThread(() -> {
                         if (!isFinishing()) {
                             selected.clear();
@@ -660,6 +703,7 @@ public class MainActivity extends Activity {
         title.setSingleLine(true);
         title.setGravity(Gravity.CENTER_VERTICAL);
         bar.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
+
         if (!selected.isEmpty()) {
             if (level == 3) {
                 TextView download = toolbarAction("↓ Скачать");
@@ -671,6 +715,11 @@ public class MainActivity extends Activity {
             bar.addView(delete);
             delete.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
         } else {
+            TextView duplicates = toolbarAction("Поиск дублей");
+            duplicates.setTextSize(12);
+            bar.addView(duplicates);
+            duplicates.setOnClickListener(v -> startDuplicateSearch());
+
             TextView refresh = toolbarAction("Обновить список");
             refresh.setTextSize(12);
             LinearLayout.LayoutParams refreshLp = new LinearLayout.LayoutParams(-2, dp(40));
@@ -682,9 +731,14 @@ public class MainActivity extends Activity {
             });
         }
 
-        TextView updateApp = toolbarAction("Обновить приложение");
-        updateApp.setTextSize(12);
-        LinearLayout.LayoutParams updateLp = new LinearLayout.LayoutParams(-2, dp(40));
+        TextView settings = toolbarIconAction("⚙", "Настройки", 18, false);
+        LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(dp(42), dp(40));
+        settingsLp.leftMargin = dp(6);
+        bar.addView(settings, settingsLp);
+        settings.setOnClickListener(v -> showSettingsDialog());
+
+        TextView updateApp = toolbarIconAction("↻", "Проверить обновления приложения", 22, true);
+        LinearLayout.LayoutParams updateLp = new LinearLayout.LayoutParams(dp(42), dp(40));
         updateLp.leftMargin = dp(6);
         bar.addView(updateApp, updateLp);
         updateApp.setOnClickListener(v -> checkForAppUpdate());
@@ -726,17 +780,16 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(-1, dp(38));
         actionsLp.topMargin = dp(5);
         if (selected.isEmpty()) {
-            TextView refresh = mobileToolbarAction("↻ Обновить список");
-            addMobileToolbarAction(actions, refresh, 1.05f);
+            TextView duplicates = mobileToolbarAction("Дубли");
+            addMobileToolbarAction(actions, duplicates, 0.8f);
+            duplicates.setOnClickListener(v -> startDuplicateSearch());
+
+            TextView refresh = mobileToolbarAction("↻ Список");
+            addMobileToolbarAction(actions, refresh, 1.1f);
             refresh.setOnClickListener(v -> {
                 selected.clear();
                 startRefresh();
             });
-
-            TextView updateApp = mobileToolbarAction("Обновить приложение");
-            updateApp.setContentDescription("Проверить обновления приложения");
-            addMobileToolbarAction(actions, updateApp, 1.35f);
-            updateApp.setOnClickListener(v -> checkForAppUpdate());
         } else {
             if (level == 3) {
                 TextView download = mobileToolbarAction("↓ Скачать");
@@ -746,14 +799,39 @@ public class MainActivity extends Activity {
             TextView delete = mobileToolbarAction("Удалить (" + selected.size() + ")");
             addMobileToolbarAction(actions, delete, 1.1f);
             delete.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
-
-            TextView updateApp = mobileToolbarAction("Обновить");
-            updateApp.setContentDescription("Проверить обновления приложения");
-            addMobileToolbarAction(actions, updateApp, 0.9f);
-            updateApp.setOnClickListener(v -> checkForAppUpdate());
         }
+
+        TextView settings = mobileToolbarIcon("⚙", "Настройки", false);
+        addMobileToolbarIcon(actions, settings, false);
+        settings.setOnClickListener(v -> showSettingsDialog());
+
+        TextView updateApp = mobileToolbarIcon("↻", "Проверить обновления приложения", true);
+        addMobileToolbarIcon(actions, updateApp, true);
+        updateApp.setOnClickListener(v -> checkForAppUpdate());
+
         bar.addView(actions, actionsLp);
         return bar;
+    }
+
+    private TextView mobileToolbarIcon(String glyph, String description, boolean circular) {
+        TextView view = toolbarAction(glyph);
+        view.setTextSize(circular ? 21 : 18);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(0, 0, 0, 0);
+        view.setContentDescription(description);
+        if (circular) {
+            GradientDrawable circle = round(0xFF35465F, 99);
+            circle.setStroke(dp(1), 0xFF60728B);
+            view.setBackground(circle);
+        }
+        return view;
+    }
+
+    private void addMobileToolbarIcon(LinearLayout row, TextView action, boolean circular) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(38), dp(38));
+        params.leftMargin = dp(2);
+        params.rightMargin = dp(2);
+        row.addView(action, params);
     }
 
     private TextView mobileToolbarAction(String value) {
@@ -771,6 +849,21 @@ public class MainActivity extends Activity {
         params.leftMargin = dp(2);
         params.rightMargin = dp(2);
         row.addView(action, params);
+    }
+
+    private TextView toolbarIconAction(String glyph, String description,
+                                       int textSize, boolean circular) {
+        TextView view = toolbarAction(glyph);
+        view.setTextSize(textSize);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(0, 0, 0, 0);
+        view.setContentDescription(description);
+        if (circular) {
+            GradientDrawable circle = round(0xFF35465F, 99);
+            circle.setStroke(dp(1), 0xFF60728B);
+            view.setBackground(circle);
+        }
+        return view;
     }
 
     private LinearLayout makeFilters() {
@@ -2068,14 +2161,587 @@ public class MainActivity extends Activity {
         return video ? "video/mp4" : "image/jpeg";
     }
 
+    private void showSettingsDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle("Настройки")
+                .setItems(new String[]{
+                        "Установить дату съёмки из даты создания файла",
+                        "Изменить год, месяц и день вручную"
+                }, (dialog, which) -> {
+                    ArrayList<WebDavClient.MediaFile> targets = getDateEditTargets();
+                    if (targets.isEmpty()) {
+                        Toast.makeText(this,
+                                "Выдели одну или несколько фотографий в галерее.",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    if (which == 0) confirmDateUpdate(targets, true, 0L);
+                    else showManualCaptureDatePicker(targets);
+                })
+                .setNegativeButton("Закрыть", null)
+                .show();
+    }
+
+    private ArrayList<WebDavClient.MediaFile> getDateEditTargets() {
+        if (!selected.isEmpty()) {
+            return indexDatabase.loadFilesByUrls(new ArrayList<>(selected));
+        }
+        if (showingViewer && currentViewer != null) {
+            return new ArrayList<>(Collections.singletonList(currentViewer));
+        }
+        return new ArrayList<>();
+    }
+
+    private void showManualCaptureDatePicker(List<WebDavClient.MediaFile> targets) {
+        Calendar initial = Calendar.getInstance();
+        // Missing capture date is epoch zero. Default to 01.10.2026, not 01.01.1970.
+        long savedCaptureDate = targets.get(0).dateTaken;
+        if (savedCaptureDate > 86400000L) {
+            initial.setTimeInMillis(savedCaptureDate);
+        } else {
+            initial.set(2026, Calendar.OCTOBER, 1, 12, 0, 0);
+            initial.set(Calendar.MILLISECOND, 0);
+        }
+
+        DatePickerDialog picker = new DatePickerDialog(this,
+                (view, year, month, dayOfMonth) -> {
+                    Calendar chosen = Calendar.getInstance();
+                    chosen.set(year, month, dayOfMonth, 12, 0, 0);
+                    chosen.set(Calendar.MILLISECOND, 0);
+                    confirmDateUpdate(targets, false, chosen.getTimeInMillis());
+                },
+                initial.get(Calendar.YEAR),
+                initial.get(Calendar.MONTH),
+                initial.get(Calendar.DAY_OF_MONTH));
+        picker.setTitle("Дата съёмки");
+        picker.show();
+    }
+
+    private void confirmDateUpdate(List<WebDavClient.MediaFile> targets,
+                                   boolean useCreationDate, long manualDate) {
+        int writable = 0;
+        int skipped = 0;
+        WebDavClient.MediaFile onlyPhoto = null;
+        for (WebDavClient.MediaFile item : targets) {
+            if (supportsExifWrite(item)) {
+                writable++;
+                onlyPhoto = item;
+            } else {
+                skipped++;
+            }
+        }
+        if (writable == 0) {
+            Toast.makeText(this,
+                    "Поддерживаются JPEG, PNG и WebP. Видео и другие форматы пропускаются.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        String message;
+        if (useCreationDate) {
+            message = "Установить дату создания файла как дату съёмки в EXIF для " +
+                    writable + " фотографий?";
+        } else {
+            String newDate = formatDisplayDate(manualDate);
+            if (writable == 1) {
+                String oldDate = onlyPhoto == null ? "01.01.1970" :
+                        formatDisplayDate(onlyPhoto.dateTaken);
+                message = "Меняем дату съёмки с " + oldDate + " на " + newDate + "?";
+            } else {
+                message = "Меняем дату съёмки у " + writable + " фотографий на " +
+                        newDate + "?\nВремя каждой фотографии будет сохранено.";
+            }
+        }
+        if (skipped > 0) message += "\nПропускаемые файлы: " + skipped +
+                " (видео и неподдерживаемые форматы).";
+
+        new AlertDialog.Builder(this)
+                .setTitle(useCreationDate ? "Дата создания файла" : "Изменение даты")
+                .setMessage(message)
+                .setNegativeButton("Нет", null)
+                .setPositiveButton("Да", (dialog, which) ->
+                        runCaptureDateUpdate(new ArrayList<>(targets), useCreationDate, manualDate))
+                .show();
+    }
+
+    private boolean supportsExifWrite(WebDavClient.MediaFile item) {
+        if (item == null || item.video || item.name == null) return false;
+        String lower = item.name.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                || lower.endsWith(".png") || lower.endsWith(".webp");
+    }
+
+    private void runCaptureDateUpdate(List<WebDavClient.MediaFile> targets,
+                                      boolean useCreationDate, long manualDate) {
+        if (!maintenanceActive.compareAndSet(false, true)) {
+            Toast.makeText(this, "Другая операция с файлами уже выполняется.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        maintenanceCancelRequested = false;
+        maintenanceCancellation = new WebDavClient.CancellationToken();
+        showMaintenanceProgress("Изменение даты съёмки", targets.size());
+
+        mediaMaintenanceWorker.execute(() -> {
+            int changed = 0;
+            int skipped = 0;
+            int failed = 0;
+            String firstError = null;
+            String firstSkip = null;
+            int processed = 0;
+            for (WebDavClient.MediaFile item : targets) {
+                if (maintenanceCancelRequested || Thread.currentThread().isInterrupted()) break;
+                processed++;
+                if (!supportsExifWrite(item)) {
+                    skipped++;
+                    continue;
+                }
+                try {
+                    DateUpdateOutcome outcome = updateExifDate(item, useCreationDate, manualDate);
+                    if (outcome.changed) changed++;
+                    else if (outcome.skipped) {
+                        skipped++;
+                        if (firstSkip == null) firstSkip = outcome.error;
+                    } else {
+                        failed++;
+                        if (firstError == null) firstError = outcome.error;
+                    }
+                } catch (Exception exception) {
+                    failed++;
+                    if (firstError == null) firstError = exception.getMessage();
+                }
+                updateMaintenanceProgress(processed, targets.size(),
+                        "Изменено: " + changed + " • пропущено: " + skipped + " • ошибок: " + failed);
+            }
+
+            final int changedCount = changed;
+            final int skippedCount = skipped;
+            final int failedCount = failed;
+            final String error = firstError;
+            final String skip = firstSkip;
+            final boolean cancelled = maintenanceCancelRequested;
+            runOnUiThread(() -> {
+                finishMaintenanceOperation();
+                selected.clear();
+                if (!isFinishing()) showCalendar();
+                String result = "Изменено: " + changedCount +
+                        "\nПропущено: " + skippedCount +
+                        "\nОшибок: " + failedCount;
+                if (cancelled) result += "\nОперация остановлена пользователем.";
+                if (skip != null && !skip.trim().isEmpty()) result += "\n\nПричина пропуска: " + skip;
+                if (error != null && !error.trim().isEmpty()) result += "\n\nПервая ошибка: " + error;
+                if (!isFinishing()) {
+                    new AlertDialog.Builder(this)
+                            .setTitle("Обработка даты съёмки")
+                            .setMessage(result)
+                            .setPositiveButton("ОК", null)
+                            .show();
+                }
+            });
+        });
+    }
+
+    private DateUpdateOutcome updateExifDate(WebDavClient.MediaFile item,
+                                              boolean useCreationDate, long manualDate)
+            throws IOException {
+        WebDavClient.RemoteMetadata remote = client.getRemoteMetadata(item.url);
+        if (useCreationDate && remote.createdAt <= 0L) {
+            return new DateUpdateOutcome(false, true,
+                    "Mail.ru не сообщил DAV:creationdate для " + item.name);
+        }
+
+        String lower = item.name.toLowerCase(Locale.ROOT);
+        int dot = lower.lastIndexOf('.');
+        String extension = dot >= 0 ? lower.substring(dot) : ".jpg";
+        File temp = File.createTempFile("mailcloud-exif-", extension, getCacheDir());
+        try {
+            try (FileOutputStream output = new FileOutputStream(temp)) {
+                client.downloadTo(item.url, output, null);
+            }
+
+            ExifInterface exif = new ExifInterface(temp.getAbsolutePath());
+            String oldDate = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL);
+            long fallbackTime = item.dateTaken > 0L ? item.dateTaken :
+                    (remote.createdAt > 0L ? remote.createdAt : remote.modifiedAt);
+            long targetTimestamp = useCreationDate
+                    ? remote.createdAt
+                    : mergeManualDate(manualDate, oldDate, fallbackTime);
+            if (targetTimestamp <= 0L) {
+                return new DateUpdateOutcome(false, true,
+                        "Не удалось определить целевую дату: " + item.name);
+            }
+
+            String newExifDate = formatExifDate(targetTimestamp);
+            if (newExifDate.equals(oldDate)) {
+                indexDatabase.updateCaptureMetadata(item.url, targetTimestamp, item.size,
+                        remote.modifiedAt);
+                return new DateUpdateOutcome(false, true, null);
+            }
+
+            exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, newExifDate);
+            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, newExifDate);
+            exif.setAttribute(ExifInterface.TAG_DATETIME, newExifDate);
+            String offset = new SimpleDateFormat("XXX", Locale.US)
+                    .format(new java.util.Date(targetTimestamp));
+            exif.setAttribute("OffsetTimeOriginal", offset);
+            exif.setAttribute("OffsetTimeDigitized", offset);
+            exif.setAttribute("OffsetTime", offset);
+            exif.saveAttributes();
+
+            ExifInterface verification = new ExifInterface(temp.getAbsolutePath());
+            String verified = verification.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL);
+            if (!newExifDate.equals(verified)) {
+                throw new IOException("Не удалось проверить сохранённую дату EXIF: " + item.name);
+            }
+
+            client.replaceFile(item.url, temp, remote);
+            indexDatabase.updateCaptureMetadata(item.url, targetTimestamp, temp.length(),
+                    System.currentTimeMillis());
+            return new DateUpdateOutcome(true, false, null);
+        } finally {
+            // Upload only after the new EXIF has been saved and verified.
+            //noinspection ResultOfMethodCallIgnored
+            temp.delete();
+        }
+    }
+
+    private long mergeManualDate(long selectedDay, String originalExifDate, long fallbackTimestamp) {
+        Calendar target = Calendar.getInstance();
+        target.setTimeInMillis(selectedDay);
+        Calendar timeSource = Calendar.getInstance();
+        long sourceTimestamp = parseExifDate(originalExifDate);
+        if (sourceTimestamp <= 0L) sourceTimestamp = fallbackTimestamp;
+        if (sourceTimestamp > 0L) timeSource.setTimeInMillis(sourceTimestamp);
+        else timeSource.set(1970, Calendar.JANUARY, 1, 0, 0, 0);
+
+        target.set(Calendar.HOUR_OF_DAY, timeSource.get(Calendar.HOUR_OF_DAY));
+        target.set(Calendar.MINUTE, timeSource.get(Calendar.MINUTE));
+        target.set(Calendar.SECOND, timeSource.get(Calendar.SECOND));
+        target.set(Calendar.MILLISECOND, 0);
+        return target.getTimeInMillis();
+    }
+
+    private long parseExifDate(String value) {
+        if (value == null || value.trim().isEmpty()) return 0L;
+        SimpleDateFormat format = new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US);
+        format.setLenient(false);
+        try {
+            java.util.Date parsed = format.parse(value.trim());
+            return parsed == null ? 0L : parsed.getTime();
+        } catch (ParseException ignored) {
+            return 0L;
+        }
+    }
+
+    private String formatExifDate(long timestamp) {
+        return new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US)
+                .format(new java.util.Date(timestamp));
+    }
+
+    private String formatDisplayDate(long timestamp) {
+        if (timestamp <= 0L) return "01.01.1970";
+        return new SimpleDateFormat("dd.MM.yyyy", Locale.getDefault())
+                .format(new java.util.Date(timestamp));
+    }
+
+    private void showMaintenanceProgress(String title, int max) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            dismissMaintenanceProgress();
+            ProgressDialog dialog = new ProgressDialog(this);
+            dialog.setTitle(title);
+            dialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+            dialog.setIndeterminate(max <= 0);
+            if (max > 0) dialog.setMax(max);
+            dialog.setProgress(0);
+            dialog.setCancelable(false);
+            dialog.setButton(DialogInterface.BUTTON_NEGATIVE, "Отмена",
+                    (opened, which) -> {
+                        maintenanceCancelRequested = true;
+                        WebDavClient.CancellationToken token = maintenanceCancellation;
+                        if (token != null) token.cancel();
+                    });
+            maintenanceProgressDialog = dialog;
+            dialog.show();
+        });
+    }
+
+    private void updateMaintenanceProgress(int current, int max, String message) {
+        runOnUiThread(() -> {
+            if (maintenanceProgressDialog == null || !maintenanceProgressDialog.isShowing()) return;
+            maintenanceProgressDialog.setIndeterminate(false);
+            maintenanceProgressDialog.setMax(Math.max(1, max));
+            maintenanceProgressDialog.setProgress(Math.min(current, Math.max(1, max)));
+            maintenanceProgressDialog.setMessage(message);
+        });
+    }
+
+    private void dismissMaintenanceProgress() {
+        if (maintenanceProgressDialog != null) {
+            if (maintenanceProgressDialog.isShowing()) maintenanceProgressDialog.dismiss();
+            maintenanceProgressDialog = null;
+        }
+    }
+
+    private void finishMaintenanceOperation() {
+        maintenanceActive.set(false);
+        maintenanceCancellation = null;
+        dismissMaintenanceProgress();
+    }
+
     private void confirmDelete(List<String> urls) {
-        if (urls.isEmpty()) return;
+        if (urls == null || urls.isEmpty()) return;
         new AlertDialog.Builder(this)
                 .setTitle("Удалить файлы?")
                 .setMessage("Будет удалено: " + urls.size() + ". Файлы будут удалены из облака Mail.ru.")
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Удалить", (dialog, which) -> deleteFiles(urls))
                 .show();
+    }
+
+    private void startDuplicateSearch() {
+        if (client == null || indexDatabase == null) {
+            Toast.makeText(this, "Сначала подключись к облаку Mail.ru.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!maintenanceActive.compareAndSet(false, true)) {
+            Toast.makeText(this, "Другая операция с файлами уже выполняется.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        maintenanceCancelRequested = false;
+        maintenanceCancellation = new WebDavClient.CancellationToken();
+        showMaintenanceProgress("Поиск возможных дублей", 0);
+
+        mediaMaintenanceWorker.execute(() -> {
+            try {
+                List<WebDavClient.MediaFile> allFiles = indexDatabase.loadAllFiles();
+                Map<Long, ArrayList<WebDavClient.MediaFile>> bySize = new TreeMap<>();
+                for (WebDavClient.MediaFile item : allFiles) {
+                    if (maintenanceCancelRequested) break;
+                    if (item.size <= 0L) continue;
+                    bySize.computeIfAbsent(item.size, ignored -> new ArrayList<>()).add(item);
+                }
+
+                ArrayList<ArrayList<WebDavClient.MediaFile>> candidates = new ArrayList<>();
+                long candidateBytes = 0L;
+                int candidateCount = 0;
+                for (ArrayList<WebDavClient.MediaFile> group : bySize.values()) {
+                    if (group.size() < 2) continue;
+                    candidates.add(group);
+                    candidateCount += group.size();
+                    for (WebDavClient.MediaFile item : group) {
+                        if (Long.MAX_VALUE - candidateBytes < item.size) candidateBytes = Long.MAX_VALUE;
+                        else candidateBytes += item.size;
+                    }
+                }
+
+                final int count = candidateCount;
+                final long bytes = candidateBytes;
+                runOnUiThread(() -> {
+                    dismissMaintenanceProgress();
+                    if (isFinishing() || isDestroyed()) {
+                        finishMaintenanceOperation();
+                        return;
+                    }
+                    if (maintenanceCancelRequested) {
+                        finishMaintenanceOperation();
+                        Toast.makeText(this, "Поиск дублей отменён.", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (count == 0) {
+                        finishMaintenanceOperation();
+                        new AlertDialog.Builder(this)
+                                .setTitle("Поиск дублей")
+                                .setMessage("Файлов одинакового размера не найдено. Дубли отсутствуют.")
+                                .setPositiveButton("ОК", null)
+                                .show();
+                        return;
+                    }
+
+                    String message = "Файлов-кандидатов: " + count +
+                            "\nОбщий объём для точной проверки: до " + readableSize(bytes) +
+                            "\n\nРазмер используется только для предварительной фильтрации. "
+                            + "Затем будет проверено полное содержимое каждого кандидата по SHA-256. "
+                            + "Никакие файлы автоматически не удаляются.";
+                    new AlertDialog.Builder(this)
+                            .setTitle("Проверить дубли")
+                            .setMessage(message)
+                            .setNegativeButton("Отмена", (dialog, which) -> finishMaintenanceOperation())
+                            .setPositiveButton("Начать поиск",
+                                    (dialog, which) -> hashDuplicateCandidates(candidates, count))
+                            .show();
+                });
+            } catch (Exception exception) {
+                runOnUiThread(() -> {
+                    finishMaintenanceOperation();
+                    if (!isFinishing()) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Ошибка поиска дублей")
+                                .setMessage(exception.getMessage() == null
+                                        ? "Не удалось прочитать локальный индекс." : exception.getMessage())
+                                .setPositiveButton("ОК", null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void hashDuplicateCandidates(List<ArrayList<WebDavClient.MediaFile>> candidates,
+                                         int candidateCount) {
+        if (maintenanceCancelRequested) {
+            finishMaintenanceOperation();
+            return;
+        }
+        showMaintenanceProgress("Сравнение полного содержимого", candidateCount);
+        mediaMaintenanceWorker.execute(() -> {
+            Map<String, ArrayList<WebDavClient.MediaFile>> byHash = new HashMap<>();
+            int processed = 0;
+            int errors = 0;
+
+            for (ArrayList<WebDavClient.MediaFile> sameSize : candidates) {
+                for (WebDavClient.MediaFile item : sameSize) {
+                    if (maintenanceCancelRequested ||
+                            (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) break;
+                    try {
+                        String hash = client.sha256(item.url, maintenanceCancellation);
+                        String key = item.size + ":" + hash;
+                        byHash.computeIfAbsent(key, ignored -> new ArrayList<>()).add(item);
+                    } catch (IOException exception) {
+                        if (maintenanceCancelRequested) break;
+                        errors++;
+                    } catch (Exception exception) {
+                        errors++;
+                    }
+                    processed++;
+                    if (processed % 2 == 0 || processed == candidateCount) {
+                        updateMaintenanceProgress(processed, candidateCount,
+                                "Проверено: " + processed + " из " + candidateCount +
+                                        " • ошибок чтения: " + errors);
+                    }
+                }
+                if (maintenanceCancelRequested ||
+                        (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) break;
+            }
+
+            ArrayList<DuplicateGroup> duplicates = new ArrayList<>();
+            for (Map.Entry<String, ArrayList<WebDavClient.MediaFile>> entry : byHash.entrySet()) {
+                if (entry.getValue().size() > 1) {
+                    String key = entry.getKey();
+                    duplicates.add(new DuplicateGroup(entry.getValue().get(0).size,
+                            key.substring(key.indexOf(':') + 1), entry.getValue()));
+                }
+            }
+            duplicates.sort((left, right) -> {
+                int countCompare = Integer.compare(right.files.size(), left.files.size());
+                return countCompare != 0 ? countCompare : Long.compare(right.size, left.size);
+            });
+
+            final int checked = processed;
+            final int failed = errors;
+            final boolean cancelled = maintenanceCancelRequested ||
+                    (maintenanceCancellation != null && maintenanceCancellation.isCancelled());
+            runOnUiThread(() -> {
+                dismissMaintenanceProgress();
+                maintenanceCancellation = null;
+                maintenanceActive.set(false);
+                if (isFinishing() || isDestroyed()) return;
+                if (cancelled) {
+                    Toast.makeText(this, "Поиск дублей остановлен. Удалений не выполнялось.",
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    showDuplicateResults(duplicates, checked, failed);
+                }
+            });
+        });
+    }
+
+    private void showDuplicateResults(List<DuplicateGroup> groups, int checkedFiles, int errors) {
+        if (groups == null || groups.isEmpty()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Дубли не найдены")
+                    .setMessage("Проверено файлов: " + checkedFiles +
+                            "\nОшибок чтения: " + errors +
+                            "\nПолное содержимое кандидатов сравнивалось по SHA-256.")
+                    .setPositiveButton("ОК", null)
+                    .show();
+            return;
+        }
+
+        LinearLayout report = new LinearLayout(this);
+        report.setOrientation(LinearLayout.VERTICAL);
+        report.setPadding(dp(12), dp(8), dp(12), dp(8));
+        TextView summary = text("Групп точных дублей: " + groups.size() +
+                "\nЛишних копий: " + duplicateCopyCount(groups) +
+                "\nОшибок чтения: " + errors +
+                "\nВ каждой группе первая копия оставляется.",
+                14, TEXT, false);
+        report.addView(summary, matchWrap());
+
+        int shownGroups = Math.min(groups.size(), 100);
+        for (int groupIndex = 0; groupIndex < shownGroups; groupIndex++) {
+            DuplicateGroup group = groups.get(groupIndex);
+            ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group.files);
+            TextView title = text("\nГруппа " + (groupIndex + 1) + " • " +
+                    sorted.size() + " файлов • " + readableSize(group.size),
+                    14, 0xFF8FBCFF, true);
+            report.addView(title, matchWrap());
+            int shownFiles = Math.min(sorted.size(), 12);
+            for (int fileIndex = 0; fileIndex < shownFiles; fileIndex++) {
+                WebDavClient.MediaFile item = sorted.get(fileIndex);
+                String role = fileIndex == 0 ? "ОСТАВИТЬ" : "КОПИЯ";
+                TextView row = text(role + "  " + item.name, 12,
+                        fileIndex == 0 ? MUTED : TEXT, fileIndex == 0);
+                row.setMaxLines(2);
+                row.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                row.setPadding(dp(8), dp(5), dp(8), dp(5));
+                report.addView(row, matchWrap());
+            }
+            if (sorted.size() > shownFiles) {
+                report.addView(text("… ещё " + (sorted.size() - shownFiles) + " файлов",
+                        11, MUTED, false), matchWrap());
+            }
+        }
+        if (groups.size() > shownGroups) {
+            report.addView(text("Показаны первые " + shownGroups + " групп.",
+                    12, MUTED, false), matchWrap());
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        scroll.addView(report);
+        new AlertDialog.Builder(this)
+                .setTitle("Найдены одинаковые файлы")
+                .setView(scroll)
+                .setNegativeButton("Закрыть", null)
+                .setPositiveButton("Выбрать копии", (dialog, which) -> {
+                    selected.clear();
+                    for (DuplicateGroup group : groups) {
+                        ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group.files);
+                        for (int i = 1; i < sorted.size(); i++) selected.add(sorted.get(i).url);
+                    }
+                    ArrayList<String> duplicateUrls = new ArrayList<>(selected);
+                    showCalendar();
+                    confirmDelete(duplicateUrls);
+                })
+                .show();
+    }
+
+    private int duplicateCopyCount(List<DuplicateGroup> groups) {
+        int count = 0;
+        for (DuplicateGroup group : groups) count += Math.max(0, group.files.size() - 1);
+        return count;
+    }
+
+    private ArrayList<WebDavClient.MediaFile> sortedDuplicateFiles(List<WebDavClient.MediaFile> files) {
+        ArrayList<WebDavClient.MediaFile> sorted = new ArrayList<>(files);
+        sorted.sort((left, right) -> {
+            long leftTime = left.createdAt > 0L ? left.createdAt : left.modifiedAt;
+            long rightTime = right.createdAt > 0L ? right.createdAt : right.modifiedAt;
+            int compare = Long.compare(leftTime, rightTime);
+            return compare != 0 ? compare : left.url.compareToIgnoreCase(right.url);
+        });
+        return sorted;
     }
 
     private void deleteFiles(List<String> urls) {
@@ -2923,7 +3589,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.7" : "MailCloud-TV/1.5.19";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.9" : "MailCloud-TV/1.5.20";
     }
 
     private LinearLayout newRoot() {
@@ -3198,6 +3864,9 @@ public class MainActivity extends Activity {
         if (availableUpdateDialog != null && availableUpdateDialog.isShowing()) {
             availableUpdateDialog.dismiss();
         }
+        maintenanceCancelRequested = true;
+        if (maintenanceCancellation != null) maintenanceCancellation.cancel();
+        dismissMaintenanceProgress();
         stopSlideshow();
         stopRadioPlayback();
         releaseVideoPlayer();
@@ -3210,6 +3879,7 @@ public class MainActivity extends Activity {
         for (Future<?> task : thumbnailTasks.values()) task.cancel(true);
         thumbnailTasks.clear();
         radioWorker.shutdownNow();
+        mediaMaintenanceWorker.shutdownNow();
         updateChecker.shutdownNow();
         backgroundIndexer.shutdownNow();
         worker.shutdownNow();

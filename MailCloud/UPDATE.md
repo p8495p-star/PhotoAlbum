@@ -148,3 +148,21 @@ inside words; year cards keep three columns. The media gallery uses three wider
 columns, taller thumbnails, and single-line ellipsized filenames. Filter controls,
 grid spacing, and card padding are reduced for a calmer touch-first layout.
 The TV release remains unchanged.
+
+
+## Duplicate search and EXIF capture-date tools (TV 1.5.20 / Mobile 1.0.9)
+
+The toolbar adds a duplicate-search action, a settings action, and a compact circular
+app-update check icon. Duplicate detection first narrows candidates by equal file
+size, then downloads and compares the full content using SHA-256. Matching groups
+are displayed for review; the app marks all but the oldest cloud copy as duplicates
+only after the user chooses the copies and confirms deletion. No file is deleted
+automatically.
+
+Settings can copy the WebDAV file creation date into EXIF DateTimeOriginal,
+DateTimeDigitized, DateTime, and corresponding offset tags, or manually set the year,
+month and day while preserving each photo's time-of-day. The modified file is checked
+locally before upload, and WebDAV ETag/If-Unmodified-Since guards prevent replacing
+a file that changed concurrently. Only JPEG, PNG and WebP photos are edited; videos
+and other formats are reported as skipped. Calendar ordering uses the stored
+capture-date override and otherwise keeps the existing last-modified date.

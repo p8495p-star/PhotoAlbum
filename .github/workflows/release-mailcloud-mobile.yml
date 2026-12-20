@@ -6,6 +6,7 @@ on:
       - "feature/mailcloud-touchscreen-mobile"
     tags:
       - "mailcloud-mobile-v*"
+      - "mailcloud-v*"
 
 permissions:
   contents: write
@@ -42,7 +43,7 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/mailcloud-release.jks"
           echo "MAILCLOUD_KEYSTORE_PATH=$RUNNER_TEMP/mailcloud-release.jks" >> "$GITHUB_ENV"
 
-      - name: Build signed mobile APK
+      - name: Build signed TV and mobile APKs sequentially
         env:
           MAILCLOUD_KEYSTORE_PASSWORD: ${{ secrets.MAILCLOUD_KEYSTORE_PASSWORD }}
           MAILCLOUD_KEY_ALIAS: ${{ secrets.MAILCLOUD_KEY_ALIAS }}
@@ -64,6 +65,8 @@ jobs:
             done
           }
 
+          run_gradle_with_retries assembleTvRelease
+          cp MailCloud/app/build/outputs/apk/tv/release/app-tv-release.apk "$GITHUB_WORKSPACE/MailCloud-TV.apk"
           run_gradle_with_retries assembleMobileRelease
           cp MailCloud/app/build/outputs/apk/mobile/release/app-mobile-release.apk "$GITHUB_WORKSPACE/MailCloud-Mobile.apk"
 
@@ -72,7 +75,7 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const tags = ["mailcloud-mobile-v1.0.8"];
+            const tags = ["mailcloud-mobile-v1.0.9", "mailcloud-v1.5.20"];
             for (const tagName of tags) {
               try {
                 await github.rest.git.createRef({
@@ -97,9 +100,19 @@ jobs:
       - name: Publish phone APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.8' }}
-          name: MailCloud Mobile v1.0.8
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.9' }}
+          name: MailCloud Mobile v1.0.9
           files: MailCloud-Mobile.apk
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+
+      - name: Publish TV APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mailcloud-v1.5.20
+          name: MailCloud TV v1.5.20
+          files: MailCloud-TV.apk
           generate_release_notes: true
           draft: false
           prerelease: false
