@@ -530,7 +530,15 @@ public class MainActivity extends Activity {
             selectedYear = latest.get(Calendar.YEAR);
             selectedMonth = latest.get(Calendar.MONTH) + 1;
             selectedDay = latest.get(Calendar.DAY_OF_MONTH);
-            level = 3;
+            long[] latestDayBounds = selectedDayBounds();
+            if (indexDatabase.countFiles(
+                    latestDayBounds[0], latestDayBounds[1], filter) > 0L) {
+                level = 3;
+            } else if (indexDatabase.countUndatedFiles(filter) > 0L) {
+                level = 4;
+            } else {
+                level = 0;
+            }
             mediaPage = 0;
         } else if (indexDatabase.countUndatedFiles(filter) > 0L) {
             level = 4;
@@ -917,7 +925,7 @@ public class MainActivity extends Activity {
     private void renderUndatedEntry() {
         long count = indexDatabase.countUndatedFiles(filter);
         if (count <= 0L) return;
-        TextView card = calendarCard("Без даты", count + " файлов");
+        TextView card = calendarCard("Файлы без даты", count + " фото и видео • открыть");
         card.setOnClickListener(v -> {
             selected.clear();
             level = 4;
@@ -998,9 +1006,17 @@ public class MainActivity extends Activity {
         ArrayList<View> cards = new ArrayList<>();
         for (WebDavClient.MediaFile item : media) cards.add(mediaCard(item));
         if (cards.isEmpty() && mediaPage == 0) {
-            content.addView(text(level == 4
-                    ? "Файлов без даты не найдено."
-                    : "В этот день файлов нет.", 17, MUTED, false));
+            String emptyMessage;
+            if (level == 4) {
+                emptyMessage = "Файлов без даты не найдено.";
+            } else {
+                long undatedCount = indexDatabase.countUndatedFiles(filter);
+                emptyMessage = undatedCount > 0L
+                        ? "В этот день файлов нет. Ещё " + undatedCount
+                                + " файлов без даты доступны в разделе выше."
+                        : "В этот день файлов нет.";
+            }
+            content.addView(text(emptyMessage, 17, MUTED, false));
         } else if (!cards.isEmpty()) {
             addGrid(cards, BuildConfig.IS_MOBILE ? 3 : 4);
         }

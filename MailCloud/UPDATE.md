@@ -189,3 +189,10 @@ WebDAV media without a parseable creation or modification date is now retained i
 the index rather than aborting the entire scan. These files are available from the
 "Без даты" entry in the calendar and are never assigned a fabricated capture date.
 Existing known timestamps are preserved when a later WebDAV response omits dates.
+
+
+## Open available undated media instead of an empty latest day (TV 1.5.24 / Mobile 1.0.13)
+
+When the latest dated day contains no entries but undated media exist, startup and
+refresh now open the undated gallery directly. An explicitly selected empty day
+explains how many files are available in the undated gallery.
