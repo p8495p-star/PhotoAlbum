@@ -395,7 +395,7 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             try {
                 client.testConnection();
-                if (indexDatabase.isIndexComplete()) {
+                if (indexDatabase.isIndexComplete() && indexDatabase.getFileCount() > 0L) {
                     long previousLatestTimestamp = indexDatabase.getLatestModifiedTimestamp("all");
                     runOnUiThread(() -> {
                         if (!isFinishing()) {
@@ -412,7 +412,7 @@ public class MainActivity extends Activity {
                 final String syncToken = java.util.UUID.randomUUID().toString();
                 indexDatabase.beginSync(syncToken);
                 runOnUiThread(() -> showProgress("Индексация метаданных облака…"));
-                client.scanIndex(
+                long scannedCount = client.scanIndex(
                         batch -> indexDatabase.upsertBatch(batch, syncToken),
                         (folders, files, folder) ->
                                 runOnUiThread(() -> {
@@ -420,7 +420,7 @@ public class MainActivity extends Activity {
                                         setProgressLabel("Папок: " + folders + " • медиа: " + files);
                                     }
                                 }));
-                indexDatabase.finishSync(syncToken);
+                indexDatabase.finishSync(syncToken, scannedCount);
                 runOnUiThread(() -> {
                     if (!isFinishing()) {
                         selected.clear();
@@ -3398,7 +3398,7 @@ public class MainActivity extends Activity {
             try {
                 final String syncToken = java.util.UUID.randomUUID().toString();
                 indexDatabase.beginSync(syncToken);
-                client.scanIndex(
+                long scannedCount = client.scanIndex(
                         batch -> indexDatabase.upsertBatch(batch, syncToken),
                         (folders, files, folder) ->
                                 runOnUiThread(() -> {
@@ -3406,7 +3406,7 @@ public class MainActivity extends Activity {
                                         setProgressLabel("Папок: " + folders + " • медиа: " + files);
                                     }
                                 }));
-                indexDatabase.finishSync(syncToken);
+                indexDatabase.finishSync(syncToken, scannedCount);
                 runOnUiThread(() -> {
                     selected.clear();
                     mediaPage = 0;
@@ -3591,7 +3591,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.10" : "MailCloud-TV/1.5.21";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.11" : "MailCloud-TV/1.5.22";
     }
 
     private LinearLayout newRoot() {

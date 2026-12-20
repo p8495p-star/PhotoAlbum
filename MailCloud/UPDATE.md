@@ -172,3 +172,12 @@ capture-date override and otherwise keeps the existing last-modified date.
 
 Closing the duplicate-search estimate dialog with Back or outside-tap now releases
 the maintenance lock, so the next search or date operation is not blocked.
+
+
+## WebDAV index recovery (TV 1.5.22 / Mobile 1.0.11)
+
+Media indexing now falls back to DAV:creationdate when DAV:getlastmodified is missing
+or cannot be parsed. Incremental scans do not discard files when the server omits a
+Last-Modified value. A scan that encounters media without any usable date is reported
+as incomplete, and an empty scan no longer deletes an already populated local index.
+If the local index is empty, the app performs a full scan again at startup.

@@ -107,6 +107,11 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         }
     }
 
+    synchronized long getFileCount() {
+        return queryLong(getReadableDatabase(),
+                "SELECT COUNT(*) FROM " + TABLE_MEDIA, null);
+    }
+
     synchronized long getLastSyncTimestamp() {
         return getMetaLong("last_sync_at");
     }
@@ -196,8 +201,14 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         }
     }
 
-    synchronized void finishSync(String token) {
+    synchronized void finishSync(String token, long scannedCount) {
         SQLiteDatabase db = getWritableDatabase();
+        long existingRows = queryLong(db, "SELECT COUNT(*) FROM " + TABLE_MEDIA, null);
+        if (scannedCount <= 0L && existingRows > 0L) {
+            throw new IllegalStateException(
+                    "Полное сканирование Mail.ru вернуло 0 фото и видео. "
+                    + "Прежний индекс сохранён — повтори обновление после проверки облака.");
+        }
         db.beginTransaction();
         try {
             db.delete(TABLE_MEDIA, "scan_token <> ?", new String[]{token});

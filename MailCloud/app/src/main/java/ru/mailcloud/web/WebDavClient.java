@@ -148,26 +148,27 @@ final class WebDavClient {
         propfind(baseUrl, "0", entry -> { });
     }
 
-    void scanIndex(MediaSink sink, Progress progress) throws IOException {
-        scanIndexInternal(0L, 0L, sink, progress);
+    long scanIndex(MediaSink sink, Progress progress) throws IOException {
+        return scanIndexInternal(0L, 0L, sink, progress);
     }
 
-    void scanIndexSince(long modifiedAtInclusive, MediaSink sink, Progress progress)
+    long scanIndexSince(long modifiedAtInclusive, MediaSink sink, Progress progress)
             throws IOException {
-        scanIndexInternal(Math.max(0L, modifiedAtInclusive), 0L, sink, progress);
+        return scanIndexInternal(Math.max(0L, modifiedAtInclusive), 0L, sink, progress);
     }
 
-    void scanIndexInBackground(MediaSink sink) throws IOException {
+    long scanIndexInBackground(MediaSink sink) throws IOException {
         // Slow the historical pass down so browsing and playback retain priority.
-        scanIndexInternal(0L, 180L, sink, null);
+        return scanIndexInternal(0L, 180L, sink, null);
     }
 
-    private void scanIndexInternal(long modifiedAtInclusive, long folderDelayMs,
+    private long scanIndexInternal(long modifiedAtInclusive, long folderDelayMs,
                                    MediaSink sink, Progress progress) throws IOException {
         ArrayDeque<String> folders = new ArrayDeque<>();
         Set<String> visited = new HashSet<>();
         ArrayList<MediaFile> batch = new ArrayList<>(DATABASE_BATCH_SIZE);
         final long[] mediaCount = new long[]{0L};
+        final long[] undatedMediaCount = new long[]{0L};
         folders.add(baseUrl);
         int folderCount = 0;
 
@@ -197,10 +198,22 @@ final class WebDavClient {
                 String lower = entry.name.toLowerCase(Locale.ROOT);
                 boolean video = isVideo(lower);
                 if (!video && !isImage(lower)) return;
-                if (entry.modifiedAt <= 0L || entry.modifiedAt < modifiedAtInclusive) return;
+
+                // Some WebDAV responses expose DAV:creationdate but omit or
+                // change the format of DAV:getlastmodified. Keep these media
+                // items visible; only apply the incremental cutoff to a real
+                // Last-Modified value so older creation dates are not skipped.
+                long effectiveModifiedAt = entry.modifiedAt > 0L
+                        ? entry.modifiedAt : entry.createdAt;
+                if (effectiveModifiedAt <= 0L) {
+                    undatedMediaCount[0]++;
+                    return;
+                }
+                if (modifiedAtInclusive > 0L && entry.modifiedAt > 0L
+                        && entry.modifiedAt < modifiedAtInclusive) return;
 
                 batch.add(new MediaFile(entry.url, entry.name, video, entry.size,
-                        entry.modifiedAt, 0L, entry.createdAt));
+                        effectiveModifiedAt, 0L, entry.createdAt));
                 mediaCount[0]++;
                 if (batch.size() >= DATABASE_BATCH_SIZE) {
                     sink.onBatch(new ArrayList<>(batch));
@@ -213,6 +226,12 @@ final class WebDavClient {
         }
 
         if (!batch.isEmpty()) sink.onBatch(new ArrayList<>(batch));
+        if (undatedMediaCount[0] > 0L) {
+            throw new IOException("WebDAV обнаружил " + undatedMediaCount[0]
+                    + " фото/видео без распознаваемой даты. Локальный индекс не завершён "
+                    + "и прежние записи сохранены.");
+        }
+        return mediaCount[0];
     }
 
     void delete(String fileUrl) throws IOException {
@@ -581,6 +600,15 @@ final class WebDavClient {
 
     private static long parseHttpDate(String value) {
         if (value == null || value.trim().isEmpty()) return 0;
+        String normalized = value.trim();
+        try {
+            return java.time.ZonedDateTime.parse(normalized,
+                    java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+                    .toInstant().toEpochMilli();
+        } catch (Exception ignored) { }
+        long isoTimestamp = parseIsoDate(normalized);
+        if (isoTimestamp > 0L) return isoTimestamp;
+
         String[] formats = {
                 "EEE, dd MMM yyyy HH:mm:ss zzz",
                 "EEEE, dd-MMM-yy HH:mm:ss zzz",
@@ -590,7 +618,8 @@ final class WebDavClient {
             try {
                 SimpleDateFormat format = new SimpleDateFormat(pattern, Locale.US);
                 format.setTimeZone(TimeZone.getTimeZone("GMT"));
-                Date date = format.parse(value.trim());
+                format.setLenient(false);
+                Date date = format.parse(normalized);
                 if (date != null) return date.getTime();
             } catch (ParseException ignored) { }
         }
