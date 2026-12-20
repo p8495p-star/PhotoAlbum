@@ -126,3 +126,14 @@ at its first file. Moving backward from the first file opens the previous older
 day at its last file. The slideshow follows the same chronological order and
 wraps from the newest indexed day back to the earliest indexed day. SQLite
 version 6 adds ascending composite indexes so date pages retain indexed ordering.
+
+
+## Chronological media order (TV 1.5.19 / Mobile 1.0.7)
+
+Files inside a selected calendar day are now ordered by modified timestamp
+ascending (oldest first), with filename and URL as deterministic tie-breakers.
+Moving forward past the last file of a day opens the nearest newer day and starts
+at its first file. Moving backward from the first file opens the previous older
+day at its last file. The slideshow follows the same chronological order and
+wraps from the newest indexed day back to the earliest indexed day. SQLite
+version 6 adds ascending composite indexes so date pages retain indexed ordering.

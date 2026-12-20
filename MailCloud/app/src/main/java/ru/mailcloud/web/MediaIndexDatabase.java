@@ -12,7 +12,7 @@ import java.util.List;
 
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
-    private static final int DATABASE_VERSION = 5;
+    private static final int DATABASE_VERSION = 6;
     private static final String TABLE_MEDIA = "media";
     private static final String TABLE_META = "index_meta";
     private static final String TABLE_ROTATION = "media_rotation";
@@ -36,6 +36,10 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 "(modified_at DESC, name COLLATE NOCASE ASC)");
         db.execSQL("CREATE INDEX idx_media_type_modified_order ON " + TABLE_MEDIA +
                 "(is_video, modified_at DESC, name COLLATE NOCASE ASC)");
+        db.execSQL("CREATE INDEX idx_media_modified_order_asc ON " + TABLE_MEDIA +
+                "(modified_at ASC, name COLLATE NOCASE ASC, url ASC)");
+        db.execSQL("CREATE INDEX idx_media_type_modified_order_asc ON " + TABLE_MEDIA +
+                "(is_video, modified_at ASC, name COLLATE NOCASE ASC, url ASC)");
         db.execSQL("CREATE TABLE " + TABLE_META + " (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)");
         db.execSQL("CREATE TABLE " + TABLE_ROTATION + " (url TEXT PRIMARY KEY NOT NULL, rotation_degrees INTEGER NOT NULL)");
         setMeta(db, "index_complete", "0");
@@ -71,6 +75,12 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             // the day of their newest item and schedule one safe historical backfill.
             setMeta(db, "last_sync_at", String.valueOf(latestIndexed));
             setMeta(db, "last_full_scan_at", "0");
+        }
+        if (oldVersion < 6) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_modified_order_asc ON " + TABLE_MEDIA +
+                    "(modified_at ASC, name COLLATE NOCASE ASC, url ASC)");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_type_modified_order_asc ON " + TABLE_MEDIA +
+                    "(is_video, modified_at ASC, name COLLATE NOCASE ASC, url ASC)");
         }
     }
 
@@ -204,6 +214,12 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                         " WHERE " + filterWhere(filter), null);
     }
 
+    synchronized long getEarliestTimestamp(String filter) {
+        return queryLong(getReadableDatabase(),
+                "SELECT COALESCE(MIN(modified_at), 0) FROM " + TABLE_MEDIA +
+                        " WHERE " + filterWhere(filter), null);
+    }
+
     synchronized LinkedHashMap<Integer, Long> getYearCounts(String filter) {
         String expression = "CAST(strftime('%Y', modified_at / 1000, 'unixepoch', 'localtime') AS INTEGER)";
         return groupedCounts(expression, filterWhere(filter), null, "DESC");
@@ -250,7 +266,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         String[] args = new String[]{String.valueOf(from), String.valueOf(to),
                 String.valueOf(limit), String.valueOf(offset)};
         String sql = "SELECT url, name, is_video, size, modified_at FROM " + TABLE_MEDIA +
-                " WHERE " + where + " ORDER BY modified_at DESC, name COLLATE NOCASE ASC LIMIT ? OFFSET ?";
+                " WHERE " + where + " ORDER BY modified_at ASC, name COLLATE NOCASE ASC, url ASC LIMIT ? OFFSET ?";
         try (Cursor cursor = getReadableDatabase().rawQuery(sql, args)) {
             while (cursor.moveToNext()) {
                 long modifiedAt = cursor.getLong(4);
