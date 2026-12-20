@@ -75,7 +75,7 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const tags = ["mailcloud-mobile-v1.0.15", "mailcloud-v1.5.26"];
+            const tags = ["mailcloud-mobile-v1.0.16", "mailcloud-v1.5.27"];
             for (const tagName of tags) {
               try {
                 await github.rest.git.createRef({
@@ -100,8 +100,8 @@ jobs:
       - name: Publish phone APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.15' }}
-          name: MailCloud Mobile v1.0.15
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.16' }}
+          name: MailCloud Mobile v1.0.16
           files: MailCloud-Mobile.apk
           generate_release_notes: true
           draft: false
@@ -110,8 +110,8 @@ jobs:
       - name: Publish TV APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: mailcloud-v1.5.26
-          name: MailCloud TV v1.5.26
+          tag_name: mailcloud-v1.5.27
+          name: MailCloud TV v1.5.27
           files: MailCloud-TV.apk
           generate_release_notes: true
           draft: false

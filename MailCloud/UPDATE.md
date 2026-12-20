@@ -215,3 +215,21 @@ marker is not advanced and the scan is retried on a later launch.
 Calendar day counts, restore-position checks, latest-day selection, and day gallery
 queries now use the same SQLite local-date key, avoiding mismatches between calendar
 buckets and the contents of a selected day.
+
+
+## Automatic media-date recovery (TV 1.5.27 / Mobile 1.0.16)
+
+The index resolves dates from EXIF DateTimeOriginal, XMP creation dates,
+IPTC DateCreated/TimeCreated, video-container metadata, recognized camera and
+messaging filename patterns, WebDAV creation date, and finally WebDAV last-modified.
+Google Pixel PXL filenames are interpreted as UTC. Date-only names use local noon
+only for calendar placement; implausible dates are rejected.
+
+Image metadata is read from a bounded one-megabyte range. Video metadata is
+requested through Android MediaMetadataRetriever with the WebDAV authorization
+header. The original cloud media is never rewritten by indexing.
+
+A date_source field is stored beside date_taken. Cached metadata is reused while
+the WebDAV modification timestamp and size remain unchanged. Failed metadata
+requests are marked for retry; manually assigned dates and legacy user dates are
+preserved.

@@ -6,6 +6,7 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import android.media.MediaMetadataRetriever;
 import javax.xml.parsers.SAXParserFactory;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -26,6 +27,8 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Locale;
 import java.util.List;
 import java.util.Set;
@@ -108,14 +111,20 @@ final class WebDavClient {
         final long modifiedAt;
         final long dateTaken;
         final long createdAt;
+        final String dateSource;
 
         MediaFile(String url, String name, boolean video, long size,
                   long modifiedAt, long dateTaken) {
-            this(url, name, video, size, modifiedAt, dateTaken, 0L);
+            this(url, name, video, size, modifiedAt, dateTaken, 0L, "");
         }
 
         MediaFile(String url, String name, boolean video, long size,
                   long modifiedAt, long dateTaken, long createdAt) {
+            this(url, name, video, size, modifiedAt, dateTaken, createdAt, "");
+        }
+
+        MediaFile(String url, String name, boolean video, long size,
+                  long modifiedAt, long dateTaken, long createdAt, String dateSource) {
             this.url = url;
             this.name = name;
             this.video = video;
@@ -123,6 +132,12 @@ final class WebDavClient {
             this.modifiedAt = modifiedAt;
             this.dateTaken = dateTaken;
             this.createdAt = createdAt;
+            this.dateSource = dateSource == null ? "" : dateSource;
+        }
+
+        MediaFile withDate(long resolvedDate, String source) {
+            return new MediaFile(url, name, video, size, modifiedAt, resolvedDate,
+                    createdAt, source);
         }
     }
 
@@ -210,7 +225,7 @@ final class WebDavClient {
                         && entry.modifiedAt < modifiedAtInclusive) return;
 
                 batch.add(new MediaFile(entry.url, entry.name, video, entry.size,
-                        effectiveModifiedAt, 0L, entry.createdAt));
+                        entry.modifiedAt, 0L, entry.createdAt, ""));
                 mediaCount[0]++;
                 if (batch.size() >= DATABASE_BATCH_SIZE) {
                     sink.onBatch(new ArrayList<>(batch));
@@ -407,6 +422,25 @@ final class WebDavClient {
         return authorization;
     }
 
+    String readVideoCreationDate(String fileUrl) {
+        if (!isInsideRoot(fileUrl)) return null;
+        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Authorization", authorization);
+        headers.put("User-Agent", BuildConfig.IS_MOBILE
+                ? "MailCloud-Mobile/1.0.16" : "MailCloud-TV/1.5.27");
+        try {
+            retriever.setDataSource(fileUrl, headers);
+            return retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE);
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            try {
+                retriever.release();
+            } catch (Exception ignored) { }
+        }
+    }
+
     private void propfind(String target, String depth, EntryConsumer consumer) throws IOException {
         String body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
                 "<d:propfind xmlns:d=\"DAV:\"><d:prop>" +
@@ -545,7 +579,7 @@ final class WebDavClient {
         return new Request.Builder().url(target)
                 .header("Authorization", authorization)
                 .header("User-Agent", BuildConfig.IS_MOBILE
-                        ? "MailCloud-Mobile/1.0.15" : "MailCloud-TV/1.5.26");
+                        ? "MailCloud-Mobile/1.0.16" : "MailCloud-TV/1.5.27");
     }
 
     private String resolveHref(String href) {

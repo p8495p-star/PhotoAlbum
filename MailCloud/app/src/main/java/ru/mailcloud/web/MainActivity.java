@@ -116,6 +116,7 @@ public class MainActivity extends Activity {
     private static final int MUTED = Color.rgb(177, 190, 210);
     private static final String KEY_ALIAS = "mailcloud_tv_key";
     private static final int MEDIA_PAGE_SIZE = 60;
+    private static final int METADATA_PREFIX_BYTES = 1024 * 1024;
     private static final int THUMBNAIL_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
     private static final int THUMBNAIL_CACHE_BYTES = 12 * 1024 * 1024;
     private static final long VIDEO_THUMBNAIL_IDLE_DELAY_MS = 1800L;
@@ -413,7 +414,7 @@ public class MainActivity extends Activity {
                 indexDatabase.beginSync(syncToken);
                 runOnUiThread(() -> showProgress("Индексация метаданных облака…"));
                 long scannedCount = client.scanIndex(
-                        batch -> indexDatabase.upsertBatch(batch, syncToken),
+                        batch -> indexDatabase.upsertBatch(resolveDateBatch(batch), syncToken),
                         (folders, files, folder) ->
                                 runOnUiThread(() -> {
                                     if (!isFinishing() && !showingViewer) {
@@ -488,11 +489,59 @@ public class MainActivity extends Activity {
     }
 
     private void upsertAutomaticScanBatch(List<WebDavClient.MediaFile> batch) throws IOException {
-        upsertBackgroundBatchSafely(batch);
+        upsertBackgroundBatchSafely(resolveDateBatch(batch));
     }
 
     private void upsertBackgroundScanBatch(List<WebDavClient.MediaFile> batch) throws IOException {
-        upsertBackgroundBatchSafely(batch);
+        upsertBackgroundBatchSafely(resolveDateBatch(batch));
+    }
+
+    private ArrayList<WebDavClient.MediaFile> resolveDateBatch(
+            List<WebDavClient.MediaFile> batch) throws IOException {
+        ArrayList<WebDavClient.MediaFile> resolved = new ArrayList<>(batch.size());
+        for (WebDavClient.MediaFile item : batch) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IOException("Индексация дат прервана.");
+            }
+            WebDavClient.MediaFile cached = indexDatabase.getCachedDateFor(item);
+            if (cached != null) {
+                resolved.add(cached);
+                continue;
+            }
+
+            MediaDateResolver.DateInfo info = null;
+            boolean metadataReadFailed = false;
+            if (item.video) {
+                try {
+                    info = MediaDateResolver.fromVideoMetadata(
+                            client.readVideoCreationDate(item.url));
+                } catch (Exception ignored) {
+                    metadataReadFailed = true;
+                }
+            } else {
+                try {
+                    info = MediaDateResolver.fromImage(
+                            client.download(item.url, METADATA_PREFIX_BYTES));
+                } catch (Exception ignored) {
+                    metadataReadFailed = true;
+                }
+            }
+
+            if (info == null) info = MediaDateResolver.fromFilename(item.name);
+            if (info == null && item.createdAt > 0L) {
+                info = new MediaDateResolver.DateInfo(item.createdAt, "WEBDAV_CREATED");
+            }
+            if (info == null && item.modifiedAt > 0L) {
+                info = new MediaDateResolver.DateInfo(0L, "WEBDAV_MODIFIED");
+            }
+            if (info == null) info = new MediaDateResolver.DateInfo(0L, "NONE");
+            if (metadataReadFailed && !info.source.startsWith("FILENAME")) {
+                info = new MediaDateResolver.DateInfo(
+                        info.timestamp, "RETRY_METADATA_" + info.source);
+            }
+            resolved.add(item.withDate(info.timestamp, info.source));
+        }
+        return resolved;
     }
 
     private void upsertBackgroundBatchSafely(List<WebDavClient.MediaFile> batch) {
@@ -3445,7 +3494,7 @@ public class MainActivity extends Activity {
                 final String syncToken = java.util.UUID.randomUUID().toString();
                 indexDatabase.beginSync(syncToken);
                 long scannedCount = client.scanIndex(
-                        batch -> indexDatabase.upsertBatch(batch, syncToken),
+                        batch -> indexDatabase.upsertBatch(resolveDateBatch(batch), syncToken),
                         (folders, files, folder) ->
                                 runOnUiThread(() -> {
                                     if (!isFinishing()) {
@@ -3645,7 +3694,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.15" : "MailCloud-TV/1.5.26";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.16" : "MailCloud-TV/1.5.27";
     }
 
     private LinearLayout newRoot() {
