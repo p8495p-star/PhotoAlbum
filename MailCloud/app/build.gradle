@@ -36,8 +36,8 @@ android {
         mobile {
             dimension "device"
             applicationId "ru.mailcloud.mobile"
-            versionCode 8
-            versionName "1.0.7"
+            versionCode 9
+            versionName "1.0.8"
             buildConfigField "boolean", "IS_MOBILE", "true"
         }
     }

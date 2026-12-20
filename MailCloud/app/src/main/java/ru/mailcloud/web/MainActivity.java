@@ -543,7 +543,11 @@ public class MainActivity extends Activity {
         page.addView(makeFilters());
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(18), dp(12), dp(18), dp(28));
+        content.setPadding(
+                dp(BuildConfig.IS_MOBILE ? 10 : 18),
+                dp(BuildConfig.IS_MOBILE ? 10 : 12),
+                dp(BuildConfig.IS_MOBILE ? 10 : 18),
+                dp(BuildConfig.IS_MOBILE ? 20 : 28));
         ScrollView scroll = new ScrollView(this);
         galleryScrollView = scroll;
         scroll.setFillViewport(false);
@@ -634,6 +638,8 @@ public class MainActivity extends Activity {
     }
 
     private LinearLayout makeToolbar() {
+        if (BuildConfig.IS_MOBILE) return makeMobileToolbar();
+
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(16), dp(8), dp(16), dp(8));
@@ -685,9 +691,95 @@ public class MainActivity extends Activity {
         return bar;
     }
 
+    private LinearLayout makeMobileToolbar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setPadding(dp(12), dp(7), dp(12), dp(8));
+        bar.setBackgroundColor(PANEL);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        if (level > 0) {
+            TextView back = toolbarAction("‹");
+            back.setTextSize(27);
+            back.setPadding(0, 0, 0, dp(2));
+            back.setContentDescription("Назад");
+            header.addView(back, new LinearLayout.LayoutParams(dp(40), dp(40)));
+            back.setOnClickListener(v -> {
+                selected.clear();
+                level--;
+                showCalendar();
+            });
+        }
+
+        TextView title = text(level == 0 ? "Облако Mail.ru" : levelTitle(),
+                18, TEXT, true);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setPadding(dp(4), 0, dp(4), 0);
+        header.addView(title, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        bar.addView(header, new LinearLayout.LayoutParams(-1, dp(40)));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(-1, dp(38));
+        actionsLp.topMargin = dp(5);
+        if (selected.isEmpty()) {
+            TextView refresh = mobileToolbarAction("↻ Обновить список");
+            addMobileToolbarAction(actions, refresh, 1.05f);
+            refresh.setOnClickListener(v -> {
+                selected.clear();
+                startRefresh();
+            });
+
+            TextView updateApp = mobileToolbarAction("Обновить приложение");
+            updateApp.setContentDescription("Проверить обновления приложения");
+            addMobileToolbarAction(actions, updateApp, 1.35f);
+            updateApp.setOnClickListener(v -> checkForAppUpdate());
+        } else {
+            if (level == 3) {
+                TextView download = mobileToolbarAction("↓ Скачать");
+                addMobileToolbarAction(actions, download, 0.9f);
+                download.setOnClickListener(v -> downloadSelectedMedia());
+            }
+            TextView delete = mobileToolbarAction("Удалить (" + selected.size() + ")");
+            addMobileToolbarAction(actions, delete, 1.1f);
+            delete.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
+
+            TextView updateApp = mobileToolbarAction("Обновить");
+            updateApp.setContentDescription("Проверить обновления приложения");
+            addMobileToolbarAction(actions, updateApp, 0.9f);
+            updateApp.setOnClickListener(v -> checkForAppUpdate());
+        }
+        bar.addView(actions, actionsLp);
+        return bar;
+    }
+
+    private TextView mobileToolbarAction(String value) {
+        TextView view = toolbarAction(value);
+        view.setTextSize(11);
+        view.setSingleLine(true);
+        view.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        view.setMinWidth(0);
+        view.setPadding(dp(4), dp(6), dp(4), dp(6));
+        return view;
+    }
+
+    private void addMobileToolbarAction(LinearLayout row, TextView action, float weight) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(38), weight);
+        params.leftMargin = dp(2);
+        params.rightMargin = dp(2);
+        row.addView(action, params);
+    }
+
     private LinearLayout makeFilters() {
         LinearLayout row = new LinearLayout(this);
-        row.setPadding(dp(14), dp(10), dp(14), dp(6));
+        row.setPadding(
+                dp(BuildConfig.IS_MOBILE ? 12 : 14),
+                dp(BuildConfig.IS_MOBILE ? 8 : 10),
+                dp(BuildConfig.IS_MOBILE ? 12 : 14),
+                dp(BuildConfig.IS_MOBILE ? 5 : 6));
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.addView(filterButton("Все", "all"));
         row.addView(filterButton("Фото", "photos"));
@@ -696,9 +788,15 @@ public class MainActivity extends Activity {
     }
 
     private TextView filterButton(String label, String value) {
-        TextView view = text(label, 15, filter.equals(value) ? TEXT : MUTED, true);
+        TextView view = text(label, BuildConfig.IS_MOBILE ? 14 : 15,
+                filter.equals(value) ? TEXT : MUTED, true);
         view.setGravity(Gravity.CENTER);
-        view.setPadding(dp(18), dp(10), dp(18), dp(10));
+        view.setPadding(
+                dp(BuildConfig.IS_MOBILE ? 15 : 18),
+                dp(BuildConfig.IS_MOBILE ? 8 : 10),
+                dp(BuildConfig.IS_MOBILE ? 15 : 18),
+                dp(BuildConfig.IS_MOBILE ? 8 : 10));
+        if (BuildConfig.IS_MOBILE) view.setMinHeight(dp(38));
         view.setBackground(round(filter.equals(value) ? ACCENT : PANEL, 18));
         view.setFocusable(true);
         applyFocusStyle(view,
@@ -763,7 +861,7 @@ public class MainActivity extends Activity {
             cards.add(card);
         }
         if (cards.isEmpty()) content.addView(text("В этом году файлов нет.", 17, MUTED, false));
-        else addGrid(cards, 4);
+        else addGrid(cards, BuildConfig.IS_MOBILE ? 2 : 4);
     }
 
     private void renderDays(Map<Integer, Long> counts) {
@@ -785,7 +883,7 @@ public class MainActivity extends Activity {
             cards.add(card);
         }
         if (cards.isEmpty()) content.addView(text("В этом месяце файлов нет.", 17, MUTED, false));
-        else addGrid(cards, 4);
+        else addGrid(cards, BuildConfig.IS_MOBILE ? 2 : 4);
     }
 
     private void renderMedia() {
@@ -794,7 +892,7 @@ public class MainActivity extends Activity {
         if (cards.isEmpty() && mediaPage == 0) {
             content.addView(text("В этот день файлов нет.", 17, MUTED, false));
         } else if (!cards.isEmpty()) {
-            addGrid(cards, 4);
+            addGrid(cards, BuildConfig.IS_MOBILE ? 3 : 4);
         }
         if (hasMoreMedia) {
             TextView more = calendarCard("Показать ещё", "Следующие " + MEDIA_PAGE_SIZE + " файлов");
@@ -850,17 +948,22 @@ public class MainActivity extends Activity {
         FrameLayout card = new FrameLayout(this);
         card.setTag(item.url);
         mediaCardViews.put(item.url, card);
-        card.setBackground(round(selected.contains(item.url) ? ACCENT : PANEL, 12));
+        card.setBackground(round(selected.contains(item.url) ? ACCENT : PANEL,
+                BuildConfig.IS_MOBILE ? 14 : 12));
+        card.setClipToOutline(true);
         card.setFocusable(true);
         card.setClickable(true);
         boolean itemSelected = selected.contains(item.url);
         applyFocusStyle(card,
                 itemSelected ? ACCENT : PANEL,
                 itemSelected ? 0xFF347DD0 : 0xFF315783,
-                12);
+                BuildConfig.IS_MOBILE ? 14 : 12);
         LinearLayout inner = new LinearLayout(this);
         inner.setOrientation(LinearLayout.VERTICAL);
-        inner.setPadding(dp(5), dp(5), dp(5), dp(5));
+        inner.setPadding(dp(BuildConfig.IS_MOBILE ? 4 : 5),
+                dp(BuildConfig.IS_MOBILE ? 4 : 5),
+                dp(BuildConfig.IS_MOBILE ? 4 : 5),
+                dp(BuildConfig.IS_MOBILE ? 5 : 5));
         ImageView image = new ImageView(this);
         image.setScaleType(ImageView.ScaleType.CENTER_CROP);
         image.setBackgroundColor(Color.rgb(38, 48, 65));
@@ -872,12 +975,21 @@ public class MainActivity extends Activity {
         if (cachedThumbnail != null && !cachedThumbnail.isRecycled()) {
             image.setImageBitmap(cachedThumbnail);
         }
-        inner.addView(image, new LinearLayout.LayoutParams(-1, dp(112)));
-        TextView name = text(item.video ? "▶ " + item.name : item.name, 12, TEXT, false);
-        name.setMaxLines(2);
-        name.setPadding(dp(4), dp(6), dp(4), dp(2));
+        inner.addView(image, new LinearLayout.LayoutParams(-1,
+                dp(BuildConfig.IS_MOBILE ? 124 : 112)));
+        TextView name = text(item.video ? "▶ " + item.name : item.name,
+                BuildConfig.IS_MOBILE ? 11 : 12, TEXT, false);
+        if (BuildConfig.IS_MOBILE) {
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            name.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
+        } else {
+            name.setMaxLines(2);
+        }
+        name.setPadding(dp(3), dp(6), dp(3), dp(2));
         inner.addView(name);
-        TextView date = text(item.size > 0 ? readableSize(item.size) : "", 11, MUTED, false);
+        TextView date = text(item.size > 0 ? readableSize(item.size) : "",
+                BuildConfig.IS_MOBILE ? 10 : 11, MUTED, false);
         date.setPadding(dp(4), 0, dp(4), dp(2));
         inner.addView(date);
         card.addView(inner, new FrameLayout.LayoutParams(-1, -2));
@@ -2652,9 +2764,19 @@ public class MainActivity extends Activity {
     }
 
     private TextView calendarCard(String heading, String subtitle) {
-        TextView card = text(heading + "\n" + subtitle, 19, TEXT, true);
+        TextView card = text(heading + "\n" + subtitle,
+                BuildConfig.IS_MOBILE ? 15 : 19, TEXT, true);
         card.setGravity(Gravity.CENTER);
-        card.setPadding(dp(10), dp(20), dp(10), dp(20));
+        card.setPadding(
+                dp(BuildConfig.IS_MOBILE ? 8 : 10),
+                dp(BuildConfig.IS_MOBILE ? 14 : 20),
+                dp(BuildConfig.IS_MOBILE ? 8 : 10),
+                dp(BuildConfig.IS_MOBILE ? 14 : 20));
+        if (BuildConfig.IS_MOBILE) {
+            card.setMinHeight(dp(82));
+            card.setMaxLines(3);
+            card.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
+        }
         card.setBackground(round(PANEL, 14));
         card.setFocusable(true);
         card.setClickable(true);
@@ -2668,14 +2790,14 @@ public class MainActivity extends Activity {
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.TOP);
             LinearLayout.LayoutParams rowLp = matchWrap();
-            rowLp.bottomMargin = dp(10);
+            rowLp.bottomMargin = dp(BuildConfig.IS_MOBILE ? 12 : 10);
             content.addView(row, rowLp);
             for (int col = 0; col < columns; col++) {
                 int index = start + col;
                 if (index >= cards.size()) break;
                 LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(0, -2, 1);
-                cellLp.leftMargin = dp(5);
-                cellLp.rightMargin = dp(5);
+                cellLp.leftMargin = dp(BuildConfig.IS_MOBILE ? 4 : 5);
+                cellLp.rightMargin = dp(BuildConfig.IS_MOBILE ? 4 : 5);
                 row.addView(cards.get(index), cellLp);
             }
         }

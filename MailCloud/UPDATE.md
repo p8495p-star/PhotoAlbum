@@ -137,3 +137,14 @@ at its first file. Moving backward from the first file opens the previous older
 day at its last file. The slideshow follows the same chronological order and
 wraps from the newest indexed day back to the earliest indexed day. SQLite
 version 6 adds ascending composite indexes so date pages retain indexed ordering.
+
+
+## Mobile interface layout refinement (Mobile 1.0.8)
+
+The phone toolbar now uses a compact two-row layout with an ellipsized title and
+equal-width action controls, so the app title and buttons remain within the screen.
+Calendar month/day grids use two columns to prevent Russian labels from breaking
+inside words; year cards keep three columns. The media gallery uses three wider
+columns, taller thumbnails, and single-line ellipsized filenames. Filter controls,
+grid spacing, and card padding are reduced for a calmer touch-first layout.
+The TV release remains unchanged.
