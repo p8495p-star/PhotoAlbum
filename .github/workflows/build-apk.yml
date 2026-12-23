@@ -42,11 +42,13 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build MailCloud debug APK
-        run: gradle -p MailCloud assembleDebug
+      - name: Build MailCloud TV and Mobile debug APKs
+        run: gradle -p MailCloud assembleTvDebug assembleMobileDebug
 
-      - name: Upload MailCloud APK
+      - name: Upload MailCloud APKs
         uses: actions/upload-artifact@v4
         with:
-          name: MailCloud-TV-debug
-          path: MailCloud/app/build/outputs/apk/debug/app-debug.apk
+          name: MailCloud-debug
+          path: |
+            MailCloud/app/build/outputs/apk/tv/debug/app-tv-debug.apk
+            MailCloud/app/build/outputs/apk/mobile/debug/app-mobile-debug.apk

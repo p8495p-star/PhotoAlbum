@@ -22,8 +22,6 @@ import okhttp3.ResponseBody;
 final class GithubAppUpdater {
     private static final String RELEASES_API =
             "https://api.github.com/repos/p8495p-star/PhotoAlbum/releases?per_page=100";
-    private static final String RELEASE_TAG_PREFIX = "mailcloud-v";
-    private static final String APK_ASSET_NAME = "MailCloud-TV.apk";
     private static final OkHttpClient HTTP = new OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(2, TimeUnit.MINUTES)
@@ -65,11 +63,17 @@ final class GithubAppUpdater {
     }
 
     static UpdateInfo findUpdate(Context context) throws IOException {
+        String releaseTagPrefix = BuildConfig.IS_MOBILE
+                ? "mailcloud-mobile-v" : "mailcloud-v";
+        String apkAssetName = BuildConfig.IS_MOBILE
+                ? "MailCloud-Mobile.apk" : "MailCloud-TV.apk";
+        String userAgent = BuildConfig.IS_MOBILE
+                ? "MailCloud-Mobile-Updater" : "MailCloud-TV-Updater";
         Request request = new Request.Builder()
                 .url(RELEASES_API)
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")
-                .header("User-Agent", "MailCloud-TV-Updater")
+                .header("User-Agent", userAgent)
                 .get()
                 .build();
 
@@ -95,8 +99,8 @@ final class GithubAppUpdater {
                         release.optBoolean("prerelease", true)) continue;
 
                 String tag = release.optString("tag_name", "");
-                if (!tag.startsWith(RELEASE_TAG_PREFIX)) continue;
-                String version = tag.substring(RELEASE_TAG_PREFIX.length());
+                if (!tag.startsWith(releaseTagPrefix)) continue;
+                String version = tag.substring(releaseTagPrefix.length());
                 if (version.isEmpty()) continue;
 
                 JSONArray assets = release.optJSONArray("assets");
@@ -104,7 +108,7 @@ final class GithubAppUpdater {
                 boolean releaseHasApk = false;
                 for (int a = 0; a < assets.length(); a++) {
                     JSONObject asset = assets.optJSONObject(a);
-                    if (asset != null && APK_ASSET_NAME.equals(asset.optString("name"))) {
+                    if (asset != null && apkAssetName.equals(asset.optString("name"))) {
                         releaseHasApk = true;
                         break;
                     }
@@ -115,7 +119,7 @@ final class GithubAppUpdater {
 
                 for (int a = 0; a < assets.length(); a++) {
                     JSONObject asset = assets.optJSONObject(a);
-                    if (asset == null || !APK_ASSET_NAME.equals(asset.optString("name"))) continue;
+                    if (asset == null || !apkAssetName.equals(asset.optString("name"))) continue;
                     String url = asset.optString("browser_download_url", "");
                     if (url.isEmpty() || !url.startsWith("https://github.com/")) continue;
 
@@ -149,7 +153,8 @@ final class GithubAppUpdater {
         Request request = new Request.Builder()
                 .url(update.downloadUrl)
                 .header("Accept", "application/octet-stream")
-                .header("User-Agent", "MailCloud-TV-Updater")
+                .header("User-Agent", BuildConfig.IS_MOBILE
+                        ? "MailCloud-Mobile-Updater" : "MailCloud-TV-Updater")
                 .get()
                 .build();
 
