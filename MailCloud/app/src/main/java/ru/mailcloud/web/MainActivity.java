@@ -891,7 +891,7 @@ public class MainActivity extends Activity {
         bar.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
 
         if (!selected.isEmpty()) {
-            if (level == 3 || level == 4) {
+            if (level == 3 || level == 4 || (folderNavigationMode && level == 5)) {
                 TextView download = toolbarAction("↓ Скачать");
                 download.setTextSize(12);
                 bar.addView(download);
@@ -951,7 +951,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(-1, dp(38));
         actionsLp.topMargin = dp(5);
         if (!selected.isEmpty()) {
-            if (level == 3 || level == 4) {
+            if (level == 3 || level == 4 || (folderNavigationMode && level == 5)) {
                 TextView download = mobileToolbarAction("↓ Скачать");
                 addMobileToolbarAction(actions, download, 0.9f);
                 download.setOnClickListener(v -> downloadSelectedMedia());
@@ -2551,10 +2551,17 @@ public class MainActivity extends Activity {
 
     private void downloadSelectedMedia() {
         if (selected.isEmpty()) return;
-        ArrayList<WebDavClient.MediaFile> files =
-                indexDatabase.loadFilesByUrls(new ArrayList<>(selected));
+        ArrayList<WebDavClient.MediaFile> files;
+        if (folderNavigationMode) {
+            files = new ArrayList<>();
+            for (WebDavClient.MediaFile item : cloudFolderMedia) {
+                if (selected.contains(item.url)) files.add(item);
+            }
+        } else {
+            files = indexDatabase.loadFilesByUrls(new ArrayList<>(selected));
+        }
         if (files.isEmpty()) {
-            Toast.makeText(this, "Не удалось найти выбранные файлы в индексе облака.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Не удалось найти выбранные файлы в текущем списке.", Toast.LENGTH_LONG).show();
             return;
         }
         downloadMediaFiles(files);
@@ -3821,7 +3828,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> showAvailableUpdateDialog(update));
             } catch (Exception ignored) {
                 // Startup checks are deliberately silent when offline or GitHub is unavailable.
-                // The user can still run the manual check from the login screen.
+                // The user can still run the manual check from the Settings menu.
             }
         });
     }
