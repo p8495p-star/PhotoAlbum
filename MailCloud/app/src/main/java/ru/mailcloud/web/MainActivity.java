@@ -4018,7 +4018,8 @@ public class MainActivity extends Activity {
             if (!folderUrlHistory.isEmpty()) {
                 currentFolderUrl = folderUrlHistory.remove(folderUrlHistory.size() - 1);
                 currentFolderName = folderNameHistory.remove(folderNameHistory.size() - 1);
-                level = folderUrlHistory.isEmpty() ? 0 : 5;
+                level = currentFolderUrl != null && client != null
+                        && currentFolderUrl.equals(client.rootUrl()) ? 0 : 5;
                 showCalendar();
             } else {
                 folderNavigationMode = false;
