@@ -197,7 +197,10 @@ public class MainActivity extends Activity {
     private final ArrayList<WebDavClient.MediaFile> media = new ArrayList<>();
     private final Set<String> selected = new HashSet<>();
     private final Map<String, View> mediaCardViews = new HashMap<>();
+    private final Map<String, TextView> mediaSelectionCheckViews = new HashMap<>();
     private final Map<String, ImageView> mediaThumbnailViews = new HashMap<>();
+    private TextView selectionDownloadAction;
+    private TextView selectionDeleteAction;
     private final Map<String, WebDavClient.MediaFile> mediaItemsByUrl = new HashMap<>();
     private final Set<String> thumbnailLoadsRequested = new HashSet<>();
     private final Map<String, Future<?>> thumbnailTasks = new HashMap<>();
@@ -763,6 +766,7 @@ public class MainActivity extends Activity {
         showingViewer = false;
         clearViewerReferences();
         mediaCardViews.clear();
+        mediaSelectionCheckViews.clear();
         mediaThumbnailViews.clear();
         mediaItemsByUrl.clear();
         galleryScrollView = null;
@@ -871,6 +875,8 @@ public class MainActivity extends Activity {
     }
 
     private LinearLayout makeToolbar() {
+        selectionDownloadAction = null;
+        selectionDeleteAction = null;
         if (BuildConfig.IS_MOBILE) return makeMobileToolbar();
 
         LinearLayout bar = new LinearLayout(this);
@@ -890,17 +896,15 @@ public class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER_VERTICAL);
         bar.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
 
-        if (!selected.isEmpty()) {
-            if (level == 3 || level == 4 || (folderNavigationMode && (level == 0 || level == 5))) {
-                TextView download = toolbarAction("↓ Скачать");
-                download.setTextSize(12);
-                bar.addView(download);
-                download.setOnClickListener(v -> downloadSelectedMedia());
-            }
-            TextView delete = toolbarAction("Удалить (" + selected.size() + ")");
-            bar.addView(delete);
-            delete.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
-        }
+        selectionDownloadAction = toolbarAction("↓ Скачать");
+        selectionDownloadAction.setTextSize(12);
+        bar.addView(selectionDownloadAction);
+        selectionDownloadAction.setOnClickListener(v -> downloadSelectedMedia());
+
+        selectionDeleteAction = toolbarAction("Удалить (0)");
+        bar.addView(selectionDeleteAction);
+        selectionDeleteAction.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
+        updateSelectionToolbar();
 
         TextView navigationMode = toolbarIconAction(
                 folderNavigationMode ? "▦" : "📁",
@@ -950,16 +954,14 @@ public class MainActivity extends Activity {
         actions.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(-1, dp(38));
         actionsLp.topMargin = dp(5);
-        if (!selected.isEmpty()) {
-            if (level == 3 || level == 4 || (folderNavigationMode && (level == 0 || level == 5))) {
-                TextView download = mobileToolbarAction("↓ Скачать");
-                addMobileToolbarAction(actions, download, 0.9f);
-                download.setOnClickListener(v -> downloadSelectedMedia());
-            }
-            TextView delete = mobileToolbarAction("Удалить (" + selected.size() + ")");
-            addMobileToolbarAction(actions, delete, 1.1f);
-            delete.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
-        }
+        selectionDownloadAction = mobileToolbarAction("↓ Скачать");
+        addMobileToolbarAction(actions, selectionDownloadAction, 0.9f);
+        selectionDownloadAction.setOnClickListener(v -> downloadSelectedMedia());
+
+        selectionDeleteAction = mobileToolbarAction("Удалить (0)");
+        addMobileToolbarAction(actions, selectionDeleteAction, 1.1f);
+        selectionDeleteAction.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
+        updateSelectionToolbar();
 
         TextView navigationMode = mobileToolbarIcon(
                 folderNavigationMode ? "▦" : "📁",
@@ -973,6 +975,21 @@ public class MainActivity extends Activity {
 
         bar.addView(actions, actionsLp);
         return bar;
+    }
+
+    private void updateSelectionToolbar() {
+        boolean hasSelection = !selected.isEmpty();
+        boolean showDownload = hasSelection &&
+                (level == 3 || level == 4 ||
+                        (folderNavigationMode && (level == 0 || level == 5)));
+
+        if (selectionDownloadAction != null) {
+            selectionDownloadAction.setVisibility(showDownload ? View.VISIBLE : View.GONE);
+        }
+        if (selectionDeleteAction != null) {
+            selectionDeleteAction.setText("Удалить (" + selected.size() + ")");
+            selectionDeleteAction.setVisibility(hasSelection ? View.VISIBLE : View.GONE);
+        }
     }
 
     private TextView mobileToolbarIcon(String glyph, String description, boolean circular) {
@@ -1495,17 +1512,18 @@ public class MainActivity extends Activity {
             play.setBackground(round(0x99000000, 50));
             card.addView(play, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER));
         }
-        if (selected.contains(item.url)) {
-            TextView check = text("✓", 19, TEXT, true);
-            check.setGravity(Gravity.CENTER);
-            check.setBackground(round(ACCENT, 40));
-            card.addView(check, new FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP | Gravity.RIGHT));
-        }
+        TextView check = text("✓", 19, TEXT, true);
+        check.setGravity(Gravity.CENTER);
+        check.setBackground(round(ACCENT, 40));
+        check.setVisibility(itemSelected ? View.VISIBLE : View.GONE);
+        card.addView(check, new FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP | Gravity.RIGHT));
+        mediaSelectionCheckViews.put(item.url, check);
+
         card.setOnClickListener(v -> {
             rememberGalleryState(item.url);
             if (!selected.isEmpty()) {
                 toggleSelected(item);
-                showCalendar();
+                updateMediaCardSelectionUi(item);
             } else {
                 openViewer(item);
             }
@@ -1513,10 +1531,26 @@ public class MainActivity extends Activity {
         card.setOnLongClickListener(v -> {
             rememberGalleryState(item.url);
             toggleSelected(item);
-            showCalendar();
+            updateMediaCardSelectionUi(item);
             return true;
         });
         return card;
+    }
+
+    private void updateMediaCardSelectionUi(WebDavClient.MediaFile item) {
+        boolean itemSelected = selected.contains(item.url);
+        View card = mediaCardViews.get(item.url);
+        if (card != null) {
+            applyFocusStyle(card,
+                    itemSelected ? ACCENT : PANEL,
+                    itemSelected ? 0xFF347DD0 : 0xFF315783,
+                    BuildConfig.IS_MOBILE ? 14 : 12);
+        }
+        TextView check = mediaSelectionCheckViews.get(item.url);
+        if (check != null) {
+            check.setVisibility(itemSelected ? View.VISIBLE : View.GONE);
+        }
+        updateSelectionToolbar();
     }
 
     private void scheduleVisibleThumbnailLoads() {
@@ -4234,7 +4268,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.25" : "MailCloud-TV/1.5.36";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.26" : "MailCloud-TV/1.5.37";
     }
 
     private LinearLayout newRoot() {
@@ -4261,22 +4295,21 @@ public class MainActivity extends Activity {
 
     private void applyFocusStyle(View view, int normalColor, int focusedColor, int radius) {
         view.setFocusable(true);
-        view.setOnFocusChangeListener((focusedView, hasFocus) -> {
-            GradientDrawable background = new GradientDrawable();
-            background.setColor(hasFocus ? focusedColor : normalColor);
-            background.setCornerRadius(dp(radius));
-            background.setStroke(
-                    dp(hasFocus ? 3 : 1),
-                    hasFocus ? 0xFFB8DCFF : 0xFF46566F);
-            focusedView.setBackground(background);
-            focusedView.setElevation(hasFocus ? dp(6) : 0f);
-        });
+        view.setOnFocusChangeListener((focusedView, hasFocus) ->
+                applyFocusAppearance(focusedView, hasFocus, normalColor, focusedColor, radius));
+        applyFocusAppearance(view, view.hasFocus(), normalColor, focusedColor, radius);
+    }
 
-        GradientDrawable initial = new GradientDrawable();
-        initial.setColor(normalColor);
-        initial.setCornerRadius(dp(radius));
-        initial.setStroke(dp(1), 0xFF46566F);
-        view.setBackground(initial);
+    private void applyFocusAppearance(View view, boolean hasFocus,
+                                      int normalColor, int focusedColor, int radius) {
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(hasFocus ? focusedColor : normalColor);
+        background.setCornerRadius(dp(radius));
+        background.setStroke(
+                dp(hasFocus ? 3 : 1),
+                hasFocus ? 0xFFB8DCFF : 0xFF46566F);
+        view.setBackground(background);
+        view.setElevation(hasFocus ? dp(6) : 0f);
     }
 
     private TextView toolbarAction(String value) {
