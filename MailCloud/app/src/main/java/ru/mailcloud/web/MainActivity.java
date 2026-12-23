@@ -2667,11 +2667,10 @@ public class MainActivity extends Activity {
         actions.add("Проверить обновления приложения");
         actions.add("Обновить список");
 
-        boolean canEditDates = !folderNavigationMode && !selected.isEmpty();
-        if (canEditDates) {
-            actions.add("Установить дату съёмки из даты создания файла");
-            actions.add("Изменить год, месяц и день вручную");
-        }
+        // Date tools stay available in both calendar and cloud-folder modes.
+        // When nothing is selected, an opened viewer item is used as the target.
+        actions.add("Установить дату съёмки из даты создания файла");
+        actions.add("Изменить год, месяц и день вручную");
 
         new AlertDialog.Builder(this)
                 .setTitle("Настройки")
@@ -2689,12 +2688,10 @@ public class MainActivity extends Activity {
                         else startRefresh();
                         return;
                     }
-                    if (!canEditDates) return;
-
                     ArrayList<WebDavClient.MediaFile> targets = getDateEditTargets();
                     if (targets.isEmpty()) {
                         Toast.makeText(this,
-                                "Выдели одну или несколько фотографий в галерее.",
+                                "Открой фотографию или выдели одну либо несколько фотографий.",
                                 Toast.LENGTH_LONG).show();
                         return;
                     }
@@ -2707,6 +2704,13 @@ public class MainActivity extends Activity {
 
     private ArrayList<WebDavClient.MediaFile> getDateEditTargets() {
         if (!selected.isEmpty()) {
+            if (folderNavigationMode) {
+                ArrayList<WebDavClient.MediaFile> targets = new ArrayList<>();
+                for (WebDavClient.MediaFile item : cloudFolderMedia) {
+                    if (selected.contains(item.url)) targets.add(item);
+                }
+                return targets;
+            }
             return indexDatabase.loadFilesByUrls(new ArrayList<>(selected));
         }
         if (showingViewer && currentViewer != null) {
@@ -2845,7 +2849,10 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 finishMaintenanceOperation();
                 selected.clear();
-                if (!isFinishing()) showCalendar();
+                if (!isFinishing()) {
+                    if (folderNavigationMode) refreshCurrentCloudFolder();
+                    else showCalendar();
+                }
                 String result = "Изменено: " + changedCount +
                         "\nПропущено: " + skippedCount +
                         "\nОшибок: " + failedCount;
@@ -4227,7 +4234,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.24" : "MailCloud-TV/1.5.35";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.25" : "MailCloud-TV/1.5.36";
     }
 
     private LinearLayout newRoot() {
