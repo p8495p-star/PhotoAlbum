@@ -1553,8 +1553,17 @@ public class MainActivity extends Activity {
         updateSelectionToolbar();
     }
 
+    private boolean isThumbnailGalleryLevel() {
+        if (folderNavigationMode) {
+            // The folder browser displays media at the root (level 0) and
+            // inside folders (level 5); both use the same thumbnail pipeline.
+            return level == 0 || level == 5;
+        }
+        return level == 3 || level == 4;
+    }
+
     private void scheduleVisibleThumbnailLoads() {
-        if ((level != 3 && level != 4) || galleryScrollView == null || showingViewer) {
+        if (!isThumbnailGalleryLevel() || galleryScrollView == null || showingViewer) {
             uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
             return;
         }
@@ -1583,7 +1592,7 @@ public class MainActivity extends Activity {
     }
 
     private void loadVisiblePhotoThumbnails() {
-        if ((level != 3 && level != 4) || galleryScrollView == null || showingViewer) return;
+        if (!isThumbnailGalleryLevel() || galleryScrollView == null || showingViewer) return;
 
         // Photos in the visible area and the next row are loaded first.
         for (WebDavClient.MediaFile item : media) {
@@ -1595,7 +1604,7 @@ public class MainActivity extends Activity {
     }
 
     private void loadNextVisibleVideoThumbnail() {
-        if ((level != 3 && level != 4) || galleryScrollView == null || showingViewer
+        if (!isThumbnailGalleryLevel() || galleryScrollView == null || showingViewer
                 || videoThumbnailInFlight) return;
 
         // Remote video metadata extraction can be expensive. Do one visible
@@ -1668,7 +1677,7 @@ public class MainActivity extends Activity {
                 if (video && item.url.equals(activeVideoThumbnailUrl)) {
                     videoThumbnailInFlight = false;
                     activeVideoThumbnailUrl = null;
-                    if (!showingViewer && (level == 3 || level == 4)) {
+                    if (!showingViewer && isThumbnailGalleryLevel()) {
                         uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
                         uiHandler.postDelayed(delayedVideoThumbnailRunnable, 500L);
                     }
@@ -4268,7 +4277,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.26" : "MailCloud-TV/1.5.37";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.27" : "MailCloud-TV/1.5.38";
     }
 
     private LinearLayout newRoot() {
