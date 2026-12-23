@@ -891,7 +891,7 @@ public class MainActivity extends Activity {
         bar.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
 
         if (!selected.isEmpty()) {
-            if (level == 3 || level == 4 || (folderNavigationMode && level == 5)) {
+            if (level == 3 || level == 4 || (folderNavigationMode && (level == 0 || level == 5))) {
                 TextView download = toolbarAction("↓ Скачать");
                 download.setTextSize(12);
                 bar.addView(download);
@@ -951,7 +951,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(-1, dp(38));
         actionsLp.topMargin = dp(5);
         if (!selected.isEmpty()) {
-            if (level == 3 || level == 4 || (folderNavigationMode && level == 5)) {
+            if (level == 3 || level == 4 || (folderNavigationMode && (level == 0 || level == 5))) {
                 TextView download = mobileToolbarAction("↓ Скачать");
                 addMobileToolbarAction(actions, download, 0.9f);
                 download.setOnClickListener(v -> downloadSelectedMedia());
