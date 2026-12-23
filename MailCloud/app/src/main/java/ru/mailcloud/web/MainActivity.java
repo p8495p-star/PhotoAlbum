@@ -407,7 +407,7 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             try {
                 client.testConnection();
-                if (indexDatabase.isIndexComplete() && indexDatabase.getFileCount() > 0L) {
+                if (indexDatabase.getFileCount() > 0L) {
                     long previousLatestTimestamp = indexDatabase.getLatestModifiedTimestamp("all");
                     runOnUiThread(() -> {
                         if (!isFinishing()) {
@@ -480,9 +480,19 @@ public class MainActivity extends Activity {
                 long lastFullScan = indexDatabase.getLastFullScanTimestamp();
                 long now = System.currentTimeMillis();
                 if (lastFullScan <= 0L || now - lastFullScan >= FULL_BACKGROUND_SCAN_INTERVAL_MS) {
-                    long historicalCount =
-                            client.scanIndexInBackground(
-                                    batch -> upsertBackgroundScanBatch(batch, interactionVersionAtStart));
+                    // Start historical backfill only after the recent sync and a quiet period.
+                    try {
+                        Thread.sleep(TimeUnit.MINUTES.toMillis(5));
+                        while (!isFinishing() && (showingViewer || slideshowActive)) {
+                            Thread.sleep(TimeUnit.SECONDS.toMillis(30));
+                        }
+                        if (isFinishing()) return;
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    long historicalCount = client.scanIndexInBackground(
+                            batch -> upsertBackgroundScanBatch(batch, interactionVersionAtStart));
                     if (historicalCount <= 0L && indexDatabase.getFileCount() > 0L) {
                         throw new IOException("Историческое сканирование не вернуло медиафайлы. "
                                 + "Прежний индекс сохранён; повторю проверку при следующем запуске.");
@@ -1104,7 +1114,7 @@ public class MainActivity extends Activity {
             });
             cards.add(card);
         }
-        addGrid(cards, 3);
+        addGrid(cards, 3, false);
     }
 
     private void renderMonths(Map<Integer, Long> counts) {
@@ -1124,7 +1134,7 @@ public class MainActivity extends Activity {
             cards.add(card);
         }
         if (cards.isEmpty()) content.addView(text("В этом году файлов нет.", 17, MUTED, false));
-        else addGrid(cards, BuildConfig.IS_MOBILE ? 2 : 4);
+        else addGrid(cards, BuildConfig.IS_MOBILE ? 2 : 4, true);
     }
 
     private void renderDays(Map<Integer, Long> counts) {
@@ -1146,7 +1156,7 @@ public class MainActivity extends Activity {
             cards.add(card);
         }
         if (cards.isEmpty()) content.addView(text("В этом месяце файлов нет.", 17, MUTED, false));
-        else addGrid(cards, BuildConfig.IS_MOBILE ? 2 : 4);
+        else addGrid(cards, BuildConfig.IS_MOBILE ? 2 : 4, true);
     }
 
     private void renderMedia() {
@@ -3713,6 +3723,20 @@ public class MainActivity extends Activity {
     }
 
     private void addGrid(List<View> cards, int columns) {
+        addGrid(cards, columns, false);
+    }
+
+    private void addGrid(List<View> cards, int columns, boolean highlightFirst) {
+        if (highlightFirst && !cards.isEmpty()) {
+            View first = cards.get(0);
+            first.setBackground(round(ACCENT, 14));
+            applyFocusStyle(first, ACCENT, 0xFF347DD0, 14);
+            first.setSelected(true);
+            first.setContentDescription("Первый доступный элемент, выбран");
+            first.post(() -> {
+                if (!BuildConfig.IS_MOBILE && first.isShown()) first.requestFocus();
+            });
+        }
         for (int start = 0; start < cards.size(); start += columns) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
