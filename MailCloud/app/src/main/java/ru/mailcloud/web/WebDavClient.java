@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import org.xml.sax.SAXException;
 import org.xml.sax.helpers.DefaultHandler;
 
@@ -164,21 +165,31 @@ final class WebDavClient {
     }
 
     long scanIndex(MediaSink sink, Progress progress) throws IOException {
-        return scanIndexInternal(0L, 0L, sink, progress);
+        return scanIndexInternal(0L, 0L, sink, progress, null);
     }
 
     long scanIndexSince(long modifiedAtInclusive, MediaSink sink, Progress progress)
             throws IOException {
-        return scanIndexInternal(Math.max(0L, modifiedAtInclusive), 0L, sink, progress);
+        return scanIndexInternal(Math.max(0L, modifiedAtInclusive), 0L, sink, progress, null);
     }
 
     long scanIndexInBackground(MediaSink sink) throws IOException {
-        // Slow the historical pass down so browsing and playback retain priority.
-        return scanIndexInternal(0L, 180L, sink, null);
+        return scanIndexInBackground(sink, () -> false);
+    }
+
+    long scanIndexInBackground(MediaSink sink, BooleanSupplier pauseRequested) throws IOException {
+        // Low-priority historical backfill yields whenever the viewer or slideshow is active.
+        return scanIndexInternal(0L, 180L, sink, null, pauseRequested);
     }
 
     private long scanIndexInternal(long modifiedAtInclusive, long folderDelayMs,
                                    MediaSink sink, Progress progress) throws IOException {
+        return scanIndexInternal(modifiedAtInclusive, folderDelayMs, sink, progress, null);
+    }
+
+    private long scanIndexInternal(long modifiedAtInclusive, long folderDelayMs,
+                                   MediaSink sink, Progress progress,
+                                   BooleanSupplier pauseRequested) throws IOException {
         ArrayDeque<String> folders = new ArrayDeque<>();
         Set<String> visited = new HashSet<>();
         ArrayList<MediaFile> batch = new ArrayList<>(DATABASE_BATCH_SIZE);
@@ -187,6 +198,14 @@ final class WebDavClient {
         int folderCount = 0;
 
         while (!folders.isEmpty()) {
+            while (pauseRequested != null && pauseRequested.getAsBoolean()) {
+                try {
+                    Thread.sleep(TimeUnit.SECONDS.toMillis(30));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Фоновая индексация прервана", interrupted);
+                }
+            }
             String folder = folders.removeFirst();
             if (!visited.add(folder)) continue;
             folderCount++;
