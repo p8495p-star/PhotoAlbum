@@ -142,6 +142,27 @@ final class WebDavClient {
         }
     }
 
+    static final class CloudEntry {
+        final String url;
+        final String name;
+        final boolean directory;
+        final boolean video;
+        final long size;
+        final long modifiedAt;
+        final long createdAt;
+
+        CloudEntry(String url, String name, boolean directory, boolean video,
+                   long size, long modifiedAt, long createdAt) {
+            this.url = url;
+            this.name = name == null ? "" : name;
+            this.directory = directory;
+            this.video = video;
+            this.size = size;
+            this.modifiedAt = modifiedAt;
+            this.createdAt = createdAt;
+        }
+    }
+
     private static final class Entry {
         String url;
         String href;
@@ -162,6 +183,61 @@ final class WebDavClient {
 
     void testConnection() throws IOException {
         propfind(baseUrl, "0", entry -> { });
+    }
+
+    String rootUrl() {
+        return baseUrl;
+    }
+
+    ArrayList<CloudEntry> listFolder(String folderUrl) throws IOException {
+        String target = folderUrl == null || folderUrl.trim().isEmpty()
+                ? baseUrl : folderUrl.trim();
+        if (!isInsideRoot(target)) {
+            throw new IOException("Отклонён адрес папки вне корня Mail.ru.");
+        }
+        if (!target.endsWith("/")) target += "/";
+
+        final String normalizedTarget = withoutTrailingSlash(target);
+        ArrayList<CloudEntry> entries = new ArrayList<>();
+        propfind(target, "1", entry -> {
+            if (entry.url == null || !isInsideRoot(entry.url)
+                    || withoutTrailingSlash(entry.url).equals(normalizedTarget)) {
+                return;
+            }
+
+            if (entry.directory) {
+                entries.add(new CloudEntry(entry.url, entry.name, true, false,
+                        entry.size, entry.modifiedAt, entry.createdAt));
+                return;
+            }
+
+            String name = entry.name == null ? "" : entry.name;
+            String lower = name.toLowerCase(Locale.ROOT);
+            boolean video = isVideo(lower);
+            if (video || isImage(lower)) {
+                entries.add(new CloudEntry(entry.url, name, false, video,
+                        entry.size, entry.modifiedAt, entry.createdAt));
+            }
+        });
+
+        entries.sort((left, right) -> {
+            if (left.directory != right.directory) return left.directory ? -1 : 1;
+            if (left.directory) return left.name.compareToIgnoreCase(right.name);
+
+            long leftTime = left.modifiedAt > 0L ? left.modifiedAt : left.createdAt;
+            long rightTime = right.modifiedAt > 0L ? right.modifiedAt : right.createdAt;
+            int byDate = Long.compare(rightTime, leftTime);
+            return byDate != 0 ? byDate : left.name.compareToIgnoreCase(right.name);
+        });
+        return entries;
+    }
+
+    private static String withoutTrailingSlash(String value) {
+        String normalized = value == null ? "" : value;
+        while (normalized.length() > 1 && normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return normalized;
     }
 
     long scanIndex(MediaSink sink, Progress progress) throws IOException {
@@ -468,7 +544,7 @@ final class WebDavClient {
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", authorization);
         headers.put("User-Agent", BuildConfig.IS_MOBILE
-                ? "MailCloud-Mobile/1.0.22" : "MailCloud-TV/1.5.33");
+                ? "MailCloud-Mobile/1.0.24" : "MailCloud-TV/1.5.35");
         try {
             retriever.setDataSource(fileUrl, headers);
             return retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE);
@@ -619,7 +695,7 @@ final class WebDavClient {
         return new Request.Builder().url(target)
                 .header("Authorization", authorization)
                 .header("User-Agent", BuildConfig.IS_MOBILE
-                        ? "MailCloud-Mobile/1.0.22" : "MailCloud-TV/1.5.33");
+                        ? "MailCloud-Mobile/1.0.24" : "MailCloud-TV/1.5.35");
     }
 
     private String resolveHref(String href) {

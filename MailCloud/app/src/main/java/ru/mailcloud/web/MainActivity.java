@@ -249,6 +249,16 @@ public class MainActivity extends Activity {
     private String email = "";
     private String password = "";
     private String filter = "all";
+    private boolean folderNavigationMode;
+    private String currentFolderUrl;
+    private String currentFolderName = "Облако Mail.ru";
+    private final ArrayList<String> folderUrlHistory = new ArrayList<>();
+    private final ArrayList<String> folderNameHistory = new ArrayList<>();
+    private final ArrayList<WebDavClient.CloudEntry> cloudFolderEntries = new ArrayList<>();
+    private final ArrayList<WebDavClient.MediaFile> cloudFolderMedia = new ArrayList<>();
+    private String loadedCloudFolderUrl;
+    private boolean cloudFolderLoading;
+    private long cloudFolderRequestToken;
     private int level = 0;
     private int selectedYear;
     private int selectedMonth;
@@ -299,6 +309,8 @@ public class MainActivity extends Activity {
                     View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         }
         indexDatabase = new MediaIndexDatabase(this);
+        folderNavigationMode = getPreferences(Context.MODE_PRIVATE)
+                .getBoolean("folder_navigation_mode", false);
         radioStationIndex = getPreferences(Context.MODE_PRIVATE).getInt("radio_index", 0);
         loadRadioStations();
         email = getPreferences(Context.MODE_PRIVATE).getString("email", "");
@@ -382,12 +394,6 @@ public class MainActivity extends Activity {
                     .apply();
             connectAndScan();
         });
-
-        Button updateAppButton = button("Проверить обновления приложения");
-        LinearLayout.LayoutParams updateAppLp = matchWrap();
-        updateAppLp.topMargin = dp(10);
-        form.addView(updateAppButton, updateAppLp);
-        updateAppButton.setOnClickListener(v -> checkForAppUpdate());
 
         TextView note = text("Пароль хранится локально в зашифрованном виде на этом устройстве. Сервер не используется.", 12, MUTED, false);
         LinearLayout.LayoutParams noteLp = matchWrap();
@@ -677,6 +683,20 @@ public class MainActivity extends Activity {
     }
 
     private void showLatestDay() {
+        if (folderNavigationMode && client != null) {
+            currentFolderUrl = client.rootUrl();
+            currentFolderName = "Облако Mail.ru";
+            folderUrlHistory.clear();
+            folderNameHistory.clear();
+            cloudFolderEntries.clear();
+            cloudFolderMedia.clear();
+            loadedCloudFolderUrl = null;
+            cloudFolderLoading = false;
+            level = 0;
+            mediaPage = 0;
+            showCalendar();
+            return;
+        }
         if (restoreSavedGalleryPosition()) {
             showCalendar();
             return;
@@ -802,6 +822,7 @@ public class MainActivity extends Activity {
     }
 
     private void persistGalleryPosition() {
+        if (folderNavigationMode) return;
         if (galleryScrollView != null && level == 3) {
             galleryScrollY = galleryScrollView.getScrollY();
         }
@@ -870,7 +891,7 @@ public class MainActivity extends Activity {
         bar.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
 
         if (!selected.isEmpty()) {
-            if (level == 3 || level == 4) {
+            if (level == 3 || level == 4 || (folderNavigationMode && (level == 0 || level == 5))) {
                 TextView download = toolbarAction("↓ Скачать");
                 download.setTextSize(12);
                 bar.addView(download);
@@ -879,22 +900,16 @@ public class MainActivity extends Activity {
             TextView delete = toolbarAction("Удалить (" + selected.size() + ")");
             bar.addView(delete);
             delete.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
-        } else {
-            TextView duplicates = toolbarAction("Поиск дублей");
-            duplicates.setTextSize(12);
-            bar.addView(duplicates);
-            duplicates.setOnClickListener(v -> startDuplicateSearch());
-
-            TextView refresh = toolbarAction("Обновить список");
-            refresh.setTextSize(12);
-            LinearLayout.LayoutParams refreshLp = new LinearLayout.LayoutParams(-2, dp(40));
-            refreshLp.leftMargin = dp(6);
-            bar.addView(refresh, refreshLp);
-            refresh.setOnClickListener(v -> {
-                selected.clear();
-                startRefresh();
-            });
         }
+
+        TextView navigationMode = toolbarIconAction(
+                folderNavigationMode ? "▦" : "📁",
+                folderNavigationMode ? "Перейти к годам" : "Перейти к папкам",
+                22, false);
+        LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(dp(42), dp(40));
+        modeLp.leftMargin = dp(6);
+        bar.addView(navigationMode, modeLp);
+        navigationMode.setOnClickListener(v -> toggleNavigationMode());
 
         TextView settings = toolbarIconAction("⚙", "Настройки", 18, false);
         LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(dp(42), dp(40));
@@ -902,11 +917,6 @@ public class MainActivity extends Activity {
         bar.addView(settings, settingsLp);
         settings.setOnClickListener(v -> showSettingsDialog());
 
-        TextView updateApp = toolbarIconAction("↻", "Проверить обновления приложения", 22, true);
-        LinearLayout.LayoutParams updateLp = new LinearLayout.LayoutParams(dp(42), dp(40));
-        updateLp.leftMargin = dp(6);
-        bar.addView(updateApp, updateLp);
-        updateApp.setOnClickListener(v -> checkForAppUpdate());
         return bar;
     }
 
@@ -940,19 +950,8 @@ public class MainActivity extends Activity {
         actions.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(-1, dp(38));
         actionsLp.topMargin = dp(5);
-        if (selected.isEmpty()) {
-            TextView duplicates = mobileToolbarAction("Дубли");
-            addMobileToolbarAction(actions, duplicates, 0.8f);
-            duplicates.setOnClickListener(v -> startDuplicateSearch());
-
-            TextView refresh = mobileToolbarAction("↻ Список");
-            addMobileToolbarAction(actions, refresh, 1.1f);
-            refresh.setOnClickListener(v -> {
-                selected.clear();
-                startRefresh();
-            });
-        } else {
-            if (level == 3 || level == 4) {
+        if (!selected.isEmpty()) {
+            if (level == 3 || level == 4 || (folderNavigationMode && (level == 0 || level == 5))) {
                 TextView download = mobileToolbarAction("↓ Скачать");
                 addMobileToolbarAction(actions, download, 0.9f);
                 download.setOnClickListener(v -> downloadSelectedMedia());
@@ -962,13 +961,15 @@ public class MainActivity extends Activity {
             delete.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
         }
 
+        TextView navigationMode = mobileToolbarIcon(
+                folderNavigationMode ? "▦" : "📁",
+                folderNavigationMode ? "Перейти к годам" : "Перейти к папкам", false);
+        addMobileToolbarIcon(actions, navigationMode, false);
+        navigationMode.setOnClickListener(v -> toggleNavigationMode());
+
         TextView settings = mobileToolbarIcon("⚙", "Настройки", false);
         addMobileToolbarIcon(actions, settings, false);
         settings.setOnClickListener(v -> showSettingsDialog());
-
-        TextView updateApp = mobileToolbarIcon("↻", "Проверить обновления приложения", true);
-        addMobileToolbarIcon(actions, updateApp, true);
-        updateApp.setOnClickListener(v -> checkForAppUpdate());
 
         bar.addView(actions, actionsLp);
         return bar;
@@ -1073,11 +1074,213 @@ public class MainActivity extends Activity {
 
     private void renderCalendarLevel() {
         content.removeAllViews();
+        if (folderNavigationMode) {
+            renderCloudFolderContents();
+            return;
+        }
         if (level == 0 || level == 3) renderUndatedEntry();
         if (level == 0) renderYears(indexDatabase.getYearCounts(filter));
         else if (level == 1) renderMonths(indexDatabase.getMonthCounts(selectedYear, filter));
         else if (level == 2) renderDays(indexDatabase.getDayCounts(selectedYear, selectedMonth, filter));
         else renderMedia();
+    }
+
+    private void renderCloudFolderContents() {
+        content.removeAllViews();
+        if (client == null) {
+            content.addView(text("Сначала подключись к облаку Mail.ru.", 17, MUTED, false));
+            return;
+        }
+        if (currentFolderUrl == null) currentFolderUrl = client.rootUrl();
+
+        if (cloudFolderLoading) {
+            TextView loading = text("Загружаю содержимое папки…", 17, MUTED, false);
+            loading.setGravity(Gravity.CENTER);
+            content.addView(loading, matchWrap());
+            return;
+        }
+        if (!currentFolderUrl.equals(loadedCloudFolderUrl)) {
+            loadCurrentCloudFolder();
+            return;
+        }
+
+        ArrayList<View> folders = new ArrayList<>();
+        for (WebDavClient.CloudEntry entry : cloudFolderEntries) {
+            if (!entry.directory) continue;
+            TextView card = calendarCard("📁 " + entry.name, "Открыть папку");
+            card.setOnClickListener(v -> openCloudFolder(entry));
+            folders.add(card);
+        }
+        if (!folders.isEmpty()) {
+            TextView heading = text("Папки (" + folders.size() + ")", 14, MUTED, true);
+            LinearLayout.LayoutParams headingLp = matchWrap();
+            headingLp.bottomMargin = dp(8);
+            content.addView(heading, headingLp);
+            addGrid(folders, BuildConfig.IS_MOBILE ? 2 : 4, false);
+        }
+
+        cloudFolderMedia.clear();
+        for (WebDavClient.CloudEntry entry : cloudFolderEntries) {
+            if (entry.directory) continue;
+            if ("photos".equals(filter) && entry.video) continue;
+            if ("videos".equals(filter) && !entry.video) continue;
+            cloudFolderMedia.add(new WebDavClient.MediaFile(
+                    entry.url, entry.name, entry.video, entry.size,
+                    entry.modifiedAt, 0L, entry.createdAt, ""));
+        }
+
+        loadCloudFolderMediaPage();
+        if (!media.isEmpty()) {
+            TextView heading = text("Файлы • сначала новые", 14, MUTED, true);
+            LinearLayout.LayoutParams headingLp = matchWrap();
+            headingLp.topMargin = dp(8);
+            headingLp.bottomMargin = dp(8);
+            content.addView(heading, headingLp);
+            ArrayList<View> cards = new ArrayList<>();
+            for (WebDavClient.MediaFile item : media) cards.add(mediaCard(item));
+            addGrid(cards, BuildConfig.IS_MOBILE ? 3 : 4, false);
+        }
+
+        if (hasMoreMedia) {
+            TextView more = calendarCard("Показать ещё", "Следующие " + MEDIA_PAGE_SIZE + " файлов");
+            more.setOnClickListener(v -> {
+                mediaPage++;
+                showCalendar();
+            });
+            LinearLayout.LayoutParams moreLp = matchWrap();
+            moreLp.topMargin = dp(8);
+            content.addView(more, moreLp);
+        }
+
+        if (folders.isEmpty() && cloudFolderMedia.isEmpty()) {
+            content.addView(text("В этой папке нет фотографий, видео или вложенных папок.",
+                    17, MUTED, false));
+        }
+    }
+
+    private void loadCurrentCloudFolder() {
+        if (client == null || currentFolderUrl == null || cloudFolderLoading) return;
+        final String requestedUrl = currentFolderUrl;
+        final long requestToken = ++cloudFolderRequestToken;
+        cloudFolderLoading = true;
+        content.removeAllViews();
+        TextView loading = text("Загружаю содержимое папки…", 17, MUTED, false);
+        loading.setGravity(Gravity.CENTER);
+        content.addView(loading, matchWrap());
+
+        worker.execute(() -> {
+            try {
+                ArrayList<WebDavClient.CloudEntry> result = client.listFolder(requestedUrl);
+                runOnUiThread(() -> {
+                    if (isFinishing() || requestToken != cloudFolderRequestToken
+                            || !folderNavigationMode
+                            || !requestedUrl.equals(currentFolderUrl)) return;
+                    cloudFolderEntries.clear();
+                    cloudFolderEntries.addAll(result);
+                    loadedCloudFolderUrl = requestedUrl;
+                    cloudFolderLoading = false;
+                    mediaPage = 0;
+                    renderCloudFolderContents();
+                    scheduleVisibleThumbnailLoads();
+                });
+            } catch (Exception exception) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || requestToken != cloudFolderRequestToken
+                            || !folderNavigationMode
+                            || !requestedUrl.equals(currentFolderUrl)) return;
+                    cloudFolderLoading = false;
+                    content.removeAllViews();
+                    TextView error = text("Не удалось открыть папку: " +
+                            (exception.getMessage() == null ? "ошибка WebDAV" : exception.getMessage()),
+                            15, Color.rgb(255, 130, 130), false);
+                    content.addView(error, matchWrap());
+                    TextView retry = calendarCard("Повторить", "Загрузить содержимое ещё раз");
+                    retry.setOnClickListener(v -> loadCurrentCloudFolder());
+                    LinearLayout.LayoutParams retryLp = matchWrap();
+                    retryLp.topMargin = dp(10);
+                    content.addView(retry, retryLp);
+                });
+            }
+        });
+    }
+
+    private void loadCloudFolderMediaPage() {
+        media.clear();
+        long total = cloudFolderMedia.size();
+        if (total <= 0L) {
+            mediaPage = 0;
+            hasMoreMedia = false;
+            return;
+        }
+        long offset = (long) mediaPage * MEDIA_PAGE_SIZE;
+        if (offset >= total && mediaPage > 0) {
+            mediaPage = (int) ((total - 1L) / MEDIA_PAGE_SIZE);
+            offset = (long) mediaPage * MEDIA_PAGE_SIZE;
+        }
+        int start = (int) offset;
+        int end = (int) Math.min(total, offset + MEDIA_PAGE_SIZE);
+        media.addAll(cloudFolderMedia.subList(start, end));
+        hasMoreMedia = end < total;
+    }
+
+    private void openCloudFolder(WebDavClient.CloudEntry folder) {
+        if (folder == null || !folder.directory) return;
+        folderUrlHistory.add(currentFolderUrl);
+        folderNameHistory.add(currentFolderName);
+        currentFolderUrl = folder.url;
+        currentFolderName = folder.name;
+        level = 5;
+        mediaPage = 0;
+        selected.clear();
+        loadedCloudFolderUrl = null;
+        cloudFolderEntries.clear();
+        cloudFolderMedia.clear();
+        cloudFolderRequestToken++;
+        cloudFolderLoading = false;
+        showCalendar();
+    }
+
+    private void toggleNavigationMode() {
+        if (client == null) return;
+        folderNavigationMode = !folderNavigationMode;
+        getPreferences(Context.MODE_PRIVATE).edit()
+                .putBoolean("folder_navigation_mode", folderNavigationMode)
+                .apply();
+        selected.clear();
+        mediaPage = 0;
+        if (folderNavigationMode) {
+            currentFolderUrl = client.rootUrl();
+            currentFolderName = "Облако Mail.ru";
+            folderUrlHistory.clear();
+            folderNameHistory.clear();
+            cloudFolderEntries.clear();
+            cloudFolderMedia.clear();
+            loadedCloudFolderUrl = null;
+            cloudFolderRequestToken++;
+            cloudFolderLoading = false;
+            level = 0;
+            showCalendar();
+        } else {
+            cloudFolderRequestToken++;
+            cloudFolderLoading = false;
+            loadedCloudFolderUrl = null;
+            folderUrlHistory.clear();
+            folderNameHistory.clear();
+            level = 0;
+            showLatestDay();
+        }
+    }
+
+    private void refreshCurrentCloudFolder() {
+        if (!folderNavigationMode || client == null || currentFolderUrl == null) return;
+        selected.clear();
+        mediaPage = 0;
+        cloudFolderRequestToken++;
+        cloudFolderLoading = false;
+        loadedCloudFolderUrl = null;
+        cloudFolderEntries.clear();
+        cloudFolderMedia.clear();
+        showCalendar();
     }
 
     private void renderUndatedEntry() {
@@ -1867,6 +2070,21 @@ public class MainActivity extends Activity {
     private void handleMissingViewerItem(WebDavClient.MediaFile missingItem) {
         if (!showingViewer || currentViewer != missingItem) return;
 
+        if (folderNavigationMode) {
+            cloudFolderMedia.removeIf(item -> item.url.equals(missingItem.url));
+            cloudFolderEntries.removeIf(item -> item.url.equals(missingItem.url));
+            loadCloudFolderMediaPage();
+            if (!media.isEmpty()) {
+                int nextIndex = Math.min(Math.max(0, currentViewerIndex), media.size() - 1);
+                openViewer(media.get(nextIndex));
+            } else {
+                Toast.makeText(this, "Файл удалён из папки. Других файлов нет.",
+                        Toast.LENGTH_SHORT).show();
+                showCalendar();
+            }
+            return;
+        }
+
         int missingIndex = media.indexOf(missingItem);
         indexDatabase.removeUrls(Collections.singletonList(missingItem.url));
         selected.remove(missingItem.url);
@@ -2154,6 +2372,28 @@ public class MainActivity extends Activity {
             return;
         }
 
+        if (folderNavigationMode) {
+            if (direction > 0 && hasMoreMedia) {
+                mediaPage++;
+                loadCloudFolderMediaPage();
+                if (!media.isEmpty()) {
+                    openViewer(media.get(0));
+                    return;
+                }
+            } else if (direction < 0 && mediaPage > 0) {
+                mediaPage--;
+                loadCloudFolderMediaPage();
+                if (!media.isEmpty()) {
+                    openViewer(media.get(media.size() - 1));
+                    return;
+                }
+            }
+            Toast.makeText(this,
+                    direction > 0 ? "В папке больше нет файлов." : "Это самый новый файл в папке.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+
         if (direction > 0 && hasMoreMedia) {
             mediaPage++;
             loadMediaPage();
@@ -2311,10 +2551,17 @@ public class MainActivity extends Activity {
 
     private void downloadSelectedMedia() {
         if (selected.isEmpty()) return;
-        ArrayList<WebDavClient.MediaFile> files =
-                indexDatabase.loadFilesByUrls(new ArrayList<>(selected));
+        ArrayList<WebDavClient.MediaFile> files;
+        if (folderNavigationMode) {
+            files = new ArrayList<>();
+            for (WebDavClient.MediaFile item : cloudFolderMedia) {
+                if (selected.contains(item.url)) files.add(item);
+            }
+        } else {
+            files = indexDatabase.loadFilesByUrls(new ArrayList<>(selected));
+        }
         if (files.isEmpty()) {
-            Toast.makeText(this, "Не удалось найти выбранные файлы в индексе облака.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Не удалось найти выбранные файлы в текущем списке.", Toast.LENGTH_LONG).show();
             return;
         }
         downloadMediaFiles(files);
@@ -2415,12 +2662,35 @@ public class MainActivity extends Activity {
     }
 
     private void showSettingsDialog() {
+        ArrayList<String> actions = new ArrayList<>();
+        actions.add("Поиск дублей");
+        actions.add("Проверить обновления приложения");
+        actions.add("Обновить список");
+
+        boolean canEditDates = !folderNavigationMode && !selected.isEmpty();
+        if (canEditDates) {
+            actions.add("Установить дату съёмки из даты создания файла");
+            actions.add("Изменить год, месяц и день вручную");
+        }
+
         new AlertDialog.Builder(this)
                 .setTitle("Настройки")
-                .setItems(new String[]{
-                        "Установить дату съёмки из даты создания файла",
-                        "Изменить год, месяц и день вручную"
-                }, (dialog, which) -> {
+                .setItems(actions.toArray(new String[0]), (dialog, which) -> {
+                    if (which == 0) {
+                        startDuplicateSearch();
+                        return;
+                    }
+                    if (which == 1) {
+                        checkForAppUpdate();
+                        return;
+                    }
+                    if (which == 2) {
+                        if (folderNavigationMode) refreshCurrentCloudFolder();
+                        else startRefresh();
+                        return;
+                    }
+                    if (!canEditDates) return;
+
                     ArrayList<WebDavClient.MediaFile> targets = getDateEditTargets();
                     if (targets.isEmpty()) {
                         Toast.makeText(this,
@@ -2428,8 +2698,8 @@ public class MainActivity extends Activity {
                                 Toast.LENGTH_LONG).show();
                         return;
                     }
-                    if (which == 0) confirmDateUpdate(targets, true, 0L);
-                    else showManualCaptureDatePicker(targets);
+                    if (which == 3) confirmDateUpdate(targets, true, 0L);
+                    else if (which == 4) showManualCaptureDatePicker(targets);
                 })
                 .setNegativeButton("Закрыть", null)
                 .show();
@@ -3034,6 +3304,50 @@ public class MainActivity extends Activity {
                 if (isFinishing()) return;
                 selected.clear();
 
+                if (folderNavigationMode) {
+                    if (!deletedUrls.isEmpty()) {
+                        cloudFolderMedia.removeIf(item -> deletedUrls.contains(item.url));
+                        cloudFolderEntries.removeIf(item -> deletedUrls.contains(item.url));
+                    }
+                    if (wasViewerDeletion) {
+                        loadCloudFolderMediaPage();
+                        if (media.isEmpty() && mediaPage > 0) {
+                            mediaPage--;
+                            loadCloudFolderMediaPage();
+                        }
+                        if (count == 0 && deletedViewerUrl != null) {
+                            for (int i = 0; i < media.size(); i++) {
+                                if (deletedViewerUrl.equals(media.get(i).url)) {
+                                    Toast.makeText(this,
+                                            "Не удалось удалить файл: " + lastError,
+                                            Toast.LENGTH_LONG).show();
+                                    openViewer(media.get(i));
+                                    return;
+                                }
+                            }
+                        }
+                        if (!media.isEmpty()) {
+                            int nextIndex = Math.min(Math.max(0, deletedViewerIndex), media.size() - 1);
+                            if (lastError != null) {
+                                Toast.makeText(this, "Удалено: " + count + ". Ошибка: " + lastError,
+                                        Toast.LENGTH_LONG).show();
+                            } else {
+                                Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
+                            }
+                            openViewer(media.get(nextIndex));
+                            return;
+                        }
+                    }
+                    if (lastError != null) {
+                        Toast.makeText(this, "Удалено: " + count + ". Ошибка: " + lastError,
+                                Toast.LENGTH_LONG).show();
+                    } else {
+                        Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
+                    }
+                    showCalendar();
+                    return;
+                }
+
                 if (wasViewerDeletion) {
                     int oldPage = mediaPage;
                     loadMediaPage();
@@ -3467,12 +3781,19 @@ public class MainActivity extends Activity {
 
         if (hasMoreMedia) {
             mediaPage++;
-            loadMediaPage();
+            if (folderNavigationMode) loadCloudFolderMediaPage();
+            else loadMediaPage();
             if (!media.isEmpty()) {
                 slideshowTransitionPending = true;
                 openViewer(media.get(0));
                 return;
             }
+        }
+
+        if (folderNavigationMode) {
+            stopSlideshow();
+            Toast.makeText(this, "В папке больше нет файлов для слайдшоу.", Toast.LENGTH_SHORT).show();
+            return;
         }
 
         if (navigateAdjacentDay(1, true)) return;
@@ -3507,7 +3828,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> showAvailableUpdateDialog(update));
             } catch (Exception ignored) {
                 // Startup checks are deliberately silent when offline or GitHub is unavailable.
-                // The user can still run the manual check from the login screen.
+                // The user can still run the manual check from the Settings menu.
             }
         });
     }
@@ -3646,6 +3967,10 @@ public class MainActivity extends Activity {
     }
 
     private void startRefresh() {
+        if (folderNavigationMode) {
+            refreshCurrentCloudFolder();
+            return;
+        }
         showProgress("Обновляю индекс облака…");
         worker.execute(() -> {
             final long metadataInteractionVersion = userInteractionVersion;
@@ -3683,12 +4008,38 @@ public class MainActivity extends Activity {
 
     private void navigateCalendarBack() {
         selected.clear();
+        if (folderNavigationMode) {
+            cloudFolderRequestToken++;
+            cloudFolderLoading = false;
+            loadedCloudFolderUrl = null;
+            cloudFolderEntries.clear();
+            cloudFolderMedia.clear();
+            mediaPage = 0;
+            if (!folderUrlHistory.isEmpty()) {
+                currentFolderUrl = folderUrlHistory.remove(folderUrlHistory.size() - 1);
+                currentFolderName = folderNameHistory.remove(folderNameHistory.size() - 1);
+                level = currentFolderUrl != null && client != null
+                        && currentFolderUrl.equals(client.rootUrl()) ? 0 : 5;
+                showCalendar();
+            } else {
+                folderNavigationMode = false;
+                getPreferences(Context.MODE_PRIVATE).edit()
+                        .putBoolean("folder_navigation_mode", false)
+                        .apply();
+                level = 0;
+                showLatestDay();
+            }
+            return;
+        }
         if (level == 4) level = 0;
         else level = Math.max(0, level - 1);
         showCalendar();
     }
 
     private String levelTitle() {
+        if (folderNavigationMode) {
+            return level == 0 ? "Облако Mail.ru" : currentFolderName;
+        }
         if (level == 0) return "Облако Mail.ru";
         if (level == 4) return "Без даты";
         if (level == 1) return String.valueOf(selectedYear);
@@ -3876,7 +4227,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.22" : "MailCloud-TV/1.5.33";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.24" : "MailCloud-TV/1.5.35";
     }
 
     private LinearLayout newRoot() {
@@ -4132,7 +4483,7 @@ public class MainActivity extends Activity {
     public void onBackPressed() {
         if (showingViewer) {
             returnToGallery();
-        } else if (level > 0) {
+        } else if (folderNavigationMode || level > 0) {
             navigateCalendarBack();
         } else {
             super.onBackPressed();
