@@ -16,8 +16,8 @@ android {
         applicationId "ru.mailcloud.web"
         minSdk 29
         targetSdk 35
-        versionCode 42
-        versionName "1.5.36"
+        versionCode 43
+        versionName "1.5.37"
     }
 
     buildFeatures {
@@ -29,15 +29,15 @@ android {
     productFlavors {
         tv {
             dimension "device"
-            versionCode 42
-            versionName "1.5.36"
+            versionCode 43
+            versionName "1.5.37"
             buildConfigField "boolean", "IS_MOBILE", "false"
         }
         mobile {
             dimension "device"
             applicationId "ru.mailcloud.mobile"
-            versionCode 26
-            versionName "1.0.25"
+            versionCode 27
+            versionName "1.0.26"
             buildConfigField "boolean", "IS_MOBILE", "true"
         }
     }
