@@ -230,7 +230,7 @@ public class MainActivity extends Activity {
     private ScrollView galleryScrollView;
     private int galleryScrollY;
     private String galleryFocusUrl;
-    private boolean slideshowActive;
+    private volatile boolean slideshowActive;
     private boolean slideshowTransitionPending;
     private boolean currentViewerNeedsTransition;
     private boolean radioPlayRequested;
@@ -253,7 +253,7 @@ public class MainActivity extends Activity {
     private int selectedYear;
     private int selectedMonth;
     private int selectedDay;
-    private boolean showingViewer;
+    private volatile boolean showingViewer;
     private WebDavClient.MediaFile currentViewer;
     private int currentViewerIndex = -1;
     private LinearLayout viewerToolbar;
