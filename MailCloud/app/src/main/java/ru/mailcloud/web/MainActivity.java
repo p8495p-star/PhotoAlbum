@@ -492,7 +492,8 @@ public class MainActivity extends Activity {
                         return;
                     }
                     long historicalCount = client.scanIndexInBackground(
-                            batch -> upsertBackgroundScanBatch(batch, interactionVersionAtStart));
+                            batch -> upsertBackgroundScanBatch(batch, interactionVersionAtStart),
+                            () -> isFinishing() || showingViewer || slideshowActive);
                     if (historicalCount <= 0L && indexDatabase.getFileCount() > 0L) {
                         throw new IOException("Историческое сканирование не вернуло медиафайлы. "
                                 + "Прежний индекс сохранён; повторю проверку при следующем запуске.");
