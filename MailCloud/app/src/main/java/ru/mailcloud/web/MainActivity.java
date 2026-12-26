@@ -1212,12 +1212,14 @@ public class MainActivity extends Activity {
                 .setView(panel)
                 .setNegativeButton("Отмена", null)
                 .create();
+        // Populate before showing so the dialog measures its full calendar grid
+        // on the first frame and the remote can focus a real day cell immediately.
+        renderTvSameDayDatePicker(panel, displayedMonth, dialog);
         dialog.show();
         if (dialog.getWindow() != null) {
             int screenWidth = getResources().getDisplayMetrics().widthPixels;
             dialog.getWindow().setLayout(Math.min(screenWidth - dp(80), dp(900)), -2);
         }
-        renderTvSameDayDatePicker(panel, displayedMonth, dialog);
     }
 
     private void applySameDayDate(int month, int day) {
