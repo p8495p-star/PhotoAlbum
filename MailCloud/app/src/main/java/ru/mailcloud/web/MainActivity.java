@@ -264,6 +264,8 @@ public class MainActivity extends Activity {
     private long cloudFolderRequestToken;
     private int level = 0;
     private boolean sameDayYearsMode;
+    private int sameDayMonth;
+    private int sameDayDay;
     private int selectedYear;
     private int selectedMonth;
     private int selectedDay;
@@ -1107,8 +1109,10 @@ public class MainActivity extends Activity {
 
     private void openSameDay() {
         Calendar today = Calendar.getInstance();
-        selectedMonth = today.get(Calendar.MONTH) + 1;
-        selectedDay = today.get(Calendar.DAY_OF_MONTH);
+        sameDayMonth = today.get(Calendar.MONTH) + 1;
+        sameDayDay = today.get(Calendar.DAY_OF_MONTH);
+        selectedMonth = sameDayMonth;
+        selectedDay = sameDayDay;
         sameDayYearsMode = true;
         selected.clear();
         mediaPage = 0;
@@ -1136,7 +1140,7 @@ public class MainActivity extends Activity {
     }
 
     private void renderSameDayYears() {
-        String dateLabel = selectedDay + " " + monthName(selectedMonth);
+        String dateLabel = sameDayDay + " " + monthName(sameDayMonth);
         TextView heading = text("Снимки на " + dateLabel + " из разных лет",
                 BuildConfig.IS_MOBILE ? 15 : 18, MUTED, true);
         LinearLayout.LayoutParams headingLp = matchWrap();
@@ -1144,17 +1148,19 @@ public class MainActivity extends Activity {
         content.addView(heading, headingLp);
 
         Map<Integer, Long> yearCounts =
-                indexDatabase.getSameDayYearCounts(selectedMonth, selectedDay, filter);
+                indexDatabase.getSameDayYearCounts(sameDayMonth, sameDayDay, filter);
         ArrayList<View> cards = new ArrayList<>();
         for (Map.Entry<Integer, Long> entry : yearCounts.entrySet()) {
             final int year = entry.getKey();
             long count = entry.getValue();
             TextView card = calendarCard(
-                    selectedDay + " " + monthName(selectedMonth) + " " + year + " года",
+                    sameDayDay + " " + monthName(sameDayMonth) + " " + year + " года",
                     count + " файлов • открыть");
             card.setOnClickListener(v -> {
                 selected.clear();
                 selectedYear = year;
+                selectedMonth = sameDayMonth;
+                selectedDay = sameDayDay;
                 sameDayYearsMode = true;
                 level = 3;
                 mediaPage = 0;
@@ -4132,6 +4138,8 @@ public class MainActivity extends Activity {
     private void navigateCalendarBack() {
         selected.clear();
         if (!folderNavigationMode && level == 3 && sameDayYearsMode) {
+            selectedMonth = sameDayMonth;
+            selectedDay = sameDayDay;
             level = 6;
             mediaPage = 0;
             galleryFocusUrl = null;
