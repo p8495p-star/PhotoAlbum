@@ -1382,7 +1382,7 @@ public class MainActivity extends Activity {
             positive.setOnClickListener(v -> {
                 String name = input.getText() == null ? "" : input.getText().toString().trim();
                 if (!isValidFolderName(name)) {
-                    input.setError("Укажи имя без символов / и \\");
+                    input.setError("Имя не должно содержать символы / или обратную косую черту.");
                     return;
                 }
                 dialog.dismiss();
@@ -1416,7 +1416,7 @@ public class MainActivity extends Activity {
             positive.setOnClickListener(v -> {
                 String name = input.getText() == null ? "" : input.getText().toString().trim();
                 if (!isValidFolderName(name)) {
-                    input.setError("Укажи имя без символов / и \\");
+                    input.setError("Имя не должно содержать символы / или обратную косую черту.");
                     return;
                 }
                 dialog.dismiss();
