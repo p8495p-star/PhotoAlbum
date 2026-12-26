@@ -5846,7 +5846,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.36" : "MailCloud-TV/1.5.44";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.37" : "MailCloud-TV/1.5.45";
     }
 
     private LinearLayout newRoot() {
@@ -6086,6 +6086,21 @@ public class MainActivity extends Activity {
     public void onUserInteraction() {
         super.onUserInteraction();
         userInteractionVersion++;
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+
+        // On TV, pressing HOME should leave no background slideshow timer or audio.
+        // Do not use onPause(): it also runs for transient system UI and dialogs.
+        if (!BuildConfig.IS_MOBILE) {
+            stopSlideshow();
+            stopRadioPlayback();
+            if (videoPlayer != null) {
+                videoPlayer.pause();
+            }
+        }
     }
 
     @Override
