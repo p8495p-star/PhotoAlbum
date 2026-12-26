@@ -6,13 +6,16 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okio.BufferedSink;
 import android.media.MediaMetadataRetriever;
+import android.net.Uri;
 import javax.xml.parsers.SAXParserFactory;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.InterruptedIOException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -102,6 +105,46 @@ final class WebDavClient {
 
     private interface EntryConsumer {
         void onEntry(Entry entry) throws IOException;
+    }
+
+    private static final class ProgressFileRequestBody extends RequestBody {
+        private final File source;
+        private final MediaType mediaType;
+        private final TransferProgress progress;
+
+        ProgressFileRequestBody(File source, MediaType mediaType, TransferProgress progress) {
+            this.source = source;
+            this.mediaType = mediaType;
+            this.progress = progress;
+        }
+
+        @Override
+        public MediaType contentType() {
+            return mediaType;
+        }
+
+        @Override
+        public long contentLength() {
+            return source.length();
+        }
+
+        @Override
+        public void writeTo(BufferedSink sink) throws IOException {
+            long totalBytes = source.length();
+            long sentBytes = 0L;
+            try (InputStream input = new FileInputStream(source)) {
+                byte[] buffer = new byte[64 * 1024];
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new InterruptedIOException("Загрузка файла прервана.");
+                    }
+                    sink.write(buffer, 0, count);
+                    sentBytes += count;
+                    if (progress != null) progress.onProgress(sentBytes, totalBytes);
+                }
+            }
+        }
     }
 
     static final class MediaFile {
@@ -230,6 +273,119 @@ final class WebDavClient {
             return byDate != 0 ? byDate : left.name.compareToIgnoreCase(right.name);
         });
         return entries;
+    }
+
+    void createFolder(String parentFolderUrl, String folderName) throws IOException {
+        String destination = childResourceUrl(parentFolderUrl, folderName, true);
+        Request request = request(destination).method("MKCOL", null).build();
+        try (Response response = http.newCall(request).execute()) {
+            int code = response.code();
+            if (code == 201 || code == 200 || code == 204) return;
+            if (code == 405 || code == 409 || code == 412) {
+                throw new IOException("Папка с таким именем уже существует или не может быть создана.");
+            }
+            throw new IOException(httpError(code));
+        }
+    }
+
+    void renameFolder(String parentFolderUrl, String sourceFolderUrl,
+                      String newFolderName) throws IOException {
+        if (!isInsideRoot(sourceFolderUrl) || !isDirectChild(sourceFolderUrl, parentFolderUrl)) {
+            throw new IOException("Переименовать можно только папку текущего уровня.");
+        }
+        String destination = childResourceUrl(parentFolderUrl, newFolderName, true);
+        if (withoutTrailingSlash(sourceFolderUrl).equals(withoutTrailingSlash(destination))) return;
+
+        Request request = request(sourceFolderUrl)
+                .header("Destination", destination)
+                .header("Overwrite", "F")
+                .method("MOVE", null)
+                .build();
+        try (Response response = http.newCall(request).execute()) {
+            int code = response.code();
+            if (code == 200 || code == 201 || code == 204) return;
+            if (code == 404) throw new IOException("Исходная папка больше не существует.");
+            if (code == 409) throw new IOException("Не удалось переименовать папку: конфликт пути.");
+            if (code == 412) throw new IOException("Папка с таким именем уже существует.");
+            throw new IOException(httpError(code));
+        }
+    }
+
+    void uploadFile(String parentFolderUrl, String fileName, File source,
+                    String mimeType, TransferProgress progress) throws IOException {
+        if (source == null || !source.isFile() || !source.canRead()) {
+            throw new IOException("Выбранный файл недоступен для чтения.");
+        }
+        if (!isSupportedMediaFile(fileName)) {
+            throw new IOException("Поддерживаются только фотографии и видео.");
+        }
+
+        String destination = childResourceUrl(parentFolderUrl, fileName, false);
+        MediaType type = MediaType.parse(
+                mimeType == null || mimeType.trim().isEmpty()
+                        ? "application/octet-stream" : mimeType.trim());
+        RequestBody body = new ProgressFileRequestBody(source, type, progress);
+        Request request = request(destination)
+                .header("If-None-Match", "*")
+                .put(body)
+                .build();
+        try (Response response = http.newCall(request).execute()) {
+            int code = response.code();
+            if (code == 200 || code == 201 || code == 202 || code == 204) return;
+            if (code == 412 || code == 409) {
+                throw new IOException("Файл «" + fileName
+                        + "» уже существует. Перезапись запрещена.");
+            }
+            throw new IOException(httpError(code));
+        }
+    }
+
+    private String childResourceUrl(String parentFolderUrl, String name,
+                                    boolean collection) throws IOException {
+        validateResourceName(name);
+        if (!isInsideRoot(parentFolderUrl)) {
+            throw new IOException("Отклонён адрес папки вне корня Mail.ru.");
+        }
+        String parent = parentFolderUrl.trim();
+        if (!parent.endsWith("/")) parent += "/";
+        String destination = parent + Uri.encode(name.trim()) + (collection ? "/" : "");
+        if (!isInsideRoot(destination)) {
+            throw new IOException("Отклонён адрес назначения вне корня Mail.ru.");
+        }
+        return destination;
+    }
+
+    private static void validateResourceName(String value) throws IOException {
+        String name = value == null ? "" : value.trim();
+        if (name.isEmpty() || ".".equals(name) || "..".equals(name)
+                || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0) {
+            throw new IOException("Укажи корректное имя без символов / и \\.");
+        }
+        for (int i = 0; i < name.length(); i++) {
+            if (Character.isISOControl(name.charAt(i))) {
+                throw new IOException("Имя не должно содержать управляющие символы.");
+            }
+        }
+    }
+
+    private boolean isDirectChild(String resourceUrl, String parentFolderUrl) {
+        try {
+            URL resource = new URL(resourceUrl);
+            URL parent = new URL(parentFolderUrl.endsWith("/")
+                    ? parentFolderUrl : parentFolderUrl + "/");
+            if (!resource.getHost().equalsIgnoreCase(parent.getHost())) return false;
+            String parentPath = parent.getPath();
+            String resourcePath = resource.getPath();
+            if (!parentPath.endsWith("/")) parentPath += "/";
+            while (resourcePath.length() > 1 && resourcePath.endsWith("/")) {
+                resourcePath = resourcePath.substring(0, resourcePath.length() - 1);
+            }
+            if (!resourcePath.startsWith(parentPath)) return false;
+            String child = resourcePath.substring(parentPath.length());
+            return !child.isEmpty() && child.indexOf('/') < 0;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private static String withoutTrailingSlash(String value) {
@@ -544,7 +700,7 @@ final class WebDavClient {
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", authorization);
         headers.put("User-Agent", BuildConfig.IS_MOBILE
-                ? "MailCloud-Mobile/1.0.27" : "MailCloud-TV/1.5.38");
+                ? "MailCloud-Mobile/1.0.30" : "MailCloud-TV/1.5.41");
         try {
             retriever.setDataSource(fileUrl, headers);
             return retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE);
@@ -695,7 +851,7 @@ final class WebDavClient {
         return new Request.Builder().url(target)
                 .header("Authorization", authorization)
                 .header("User-Agent", BuildConfig.IS_MOBILE
-                        ? "MailCloud-Mobile/1.0.27" : "MailCloud-TV/1.5.38");
+                        ? "MailCloud-Mobile/1.0.30" : "MailCloud-TV/1.5.41");
     }
 
     private String resolveHref(String href) {
@@ -766,6 +922,12 @@ final class WebDavClient {
             } catch (ParseException ignored) { }
         }
         return 0;
+    }
+
+    static boolean isSupportedMediaFile(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(Locale.ROOT);
+        return isImage(lower) || isVideo(lower);
     }
 
     private static boolean isImage(String name) {
