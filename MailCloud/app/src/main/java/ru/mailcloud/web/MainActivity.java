@@ -3666,8 +3666,9 @@ public class MainActivity extends Activity {
             if (sourceValue.isEmpty() || destinationUrl.isEmpty()) return;
             Uri sourceUri = Uri.parse(sourceValue);
             DocumentFile sourceFolder = DocumentFile.fromTreeUri(this, sourceUri);
-            if (sourceFolder == null || !sourceFolder.isDirectory() || !sourceFolder.canRead()) {
-                throw new IOException("Нет доступа к выбранной папке телефона. Настрой автозагрузку заново.");
+            if (sourceFolder == null || !sourceFolder.isDirectory()
+                    || !sourceFolder.canRead() || !sourceFolder.canWrite()) {
+                throw new IOException("У выбранной папки телефона нет постоянного доступа на чтение и удаление файлов. Настрой автозагрузку заново.");
             }
             HashMap<String, String> remoteHashCache = new HashMap<>();
             syncAutoUploadDirectory(sourceFolder, destinationUrl, 0, summary, remoteHashCache);
