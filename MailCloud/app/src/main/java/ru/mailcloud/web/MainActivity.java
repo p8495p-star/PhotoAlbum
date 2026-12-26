@@ -1206,10 +1206,14 @@ public class MainActivity extends Activity {
         panel.setOrientation(LinearLayout.VERTICAL);
         Calendar displayedMonth = (Calendar) initial.clone();
         displayedMonth.set(Calendar.DAY_OF_MONTH, 1);
+        ScrollView pickerScroll = new ScrollView(this);
+        pickerScroll.setFillViewport(true);
+        pickerScroll.setVerticalScrollBarEnabled(true);
+        pickerScroll.addView(panel);
 
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Выбрать дату")
-                .setView(panel)
+                .setView(pickerScroll)
                 .setNegativeButton("Отмена", null)
                 .create();
         // Populate before showing so the dialog measures its full calendar grid
@@ -1218,7 +1222,10 @@ public class MainActivity extends Activity {
         dialog.show();
         if (dialog.getWindow() != null) {
             int screenWidth = getResources().getDisplayMetrics().widthPixels;
-            dialog.getWindow().setLayout(Math.min(screenWidth - dp(80), dp(900)), -2);
+            int screenHeight = getResources().getDisplayMetrics().heightPixels;
+            int dialogWidth = Math.min(screenWidth - dp(80), dp(900));
+            int dialogHeight = Math.min(screenHeight - dp(120), dp(660));
+            dialog.getWindow().setLayout(dialogWidth, dialogHeight);
         }
     }
 
