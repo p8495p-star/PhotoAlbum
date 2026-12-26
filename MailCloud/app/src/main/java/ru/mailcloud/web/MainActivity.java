@@ -3630,6 +3630,7 @@ public class MainActivity extends Activity {
                             }
                         })
                         .setNegativeButton("Отмена", (dialog, which) -> showCalendar())
+                        .setOnCancelListener(dialog -> showCalendar())
                         .show();
             });
         });
