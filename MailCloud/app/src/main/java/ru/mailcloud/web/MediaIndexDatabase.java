@@ -45,17 +45,29 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     }
 
     private String[] withFolderScopeArgs(String[] args) {
-        return withFolderScopeArgs(args, 1);
+        return withFolderScopeArgs(args, 1, args == null ? 0 : args.length);
     }
 
     private String[] withFolderScopeArgs(String[] args, int repetitions) {
+        return withFolderScopeArgs(args, repetitions, args == null ? 0 : args.length);
+    }
+
+    // Insert the folder predicate arguments at the same position as its SQL
+    // placeholders. Paginated queries place the folder predicate before LIMIT/OFFSET.
+    private String[] withFolderScopeArgs(String[] args, int repetitions, int insertionIndex) {
         if (folderScopeUrl == null || repetitions <= 0) return args;
         int originalLength = args == null ? 0 : args.length;
+        int prefixLength = Math.max(0, Math.min(insertionIndex, originalLength));
         String[] result = new String[originalLength + repetitions * 2];
-        if (originalLength > 0) System.arraycopy(args, 0, result, 0, originalLength);
+        if (prefixLength > 0) System.arraycopy(args, 0, result, 0, prefixLength);
         for (int i = 0; i < repetitions; i++) {
-            result[originalLength + i * 2] = String.valueOf(folderScopeUrl.length());
-            result[originalLength + i * 2 + 1] = folderScopeUrl;
+            result[prefixLength + i * 2] = String.valueOf(folderScopeUrl.length());
+            result[prefixLength + i * 2 + 1] = folderScopeUrl;
+        }
+        int suffixLength = originalLength - prefixLength;
+        if (suffixLength > 0) {
+            System.arraycopy(args, prefixLength, result,
+                    prefixLength + repetitions * 2, suffixLength);
         }
         return result;
     }
@@ -344,7 +356,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 " <= 0" + folderScopeWhere()
                 + " ORDER BY name COLLATE NOCASE ASC, url ASC LIMIT ? OFFSET ?";
         try (Cursor cursor = getReadableDatabase().rawQuery(sql,
-                withFolderScopeArgs(new String[]{String.valueOf(limit), String.valueOf(offset)}))) {
+                withFolderScopeArgs(new String[]{String.valueOf(limit), String.valueOf(offset)}, 1, 0))) {
             while (cursor.moveToNext()) items.add(mediaFileFromCursor(cursor));
         }
         return items;
@@ -469,7 +481,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         String where = filterWhere(filter) + " AND " + DATE_EXPRESSION +
                 " > 0 AND " + DATE_KEY_EXPRESSION + " = ?" + folderScopeWhere();
         String[] args = withFolderScopeArgs(new String[]{dateKey(year, month, day),
-                String.valueOf(limit), String.valueOf(offset)});
+                String.valueOf(limit), String.valueOf(offset)}, 1, 1);
         String sql = "SELECT url, name, is_video, size, modified_at, date_taken, created_at, date_source FROM " +
                 TABLE_MEDIA + " WHERE " + where + " ORDER BY " + DATE_EXPRESSION +
                 " ASC, name COLLATE NOCASE ASC, url ASC LIMIT ? OFFSET ?";
@@ -493,7 +505,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         String where = filterWhere(filter) + " AND " + DATE_EXPRESSION + " >= ? AND " +
                 DATE_EXPRESSION + " < ?" + folderScopeWhere();
         String[] args = withFolderScopeArgs(new String[]{String.valueOf(from), String.valueOf(to),
-                String.valueOf(limit), String.valueOf(offset)});
+                String.valueOf(limit), String.valueOf(offset)}, 1, 2);
         String sql = "SELECT url, name, is_video, size, modified_at, date_taken, created_at, date_source FROM " + TABLE_MEDIA +
                 " WHERE " + where + " ORDER BY " + DATE_EXPRESSION +
                 " ASC, name COLLATE NOCASE ASC, url ASC LIMIT ? OFFSET ?";

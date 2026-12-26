@@ -5818,7 +5818,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.34" : "MailCloud-TV/1.5.42";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.35" : "MailCloud-TV/1.5.43";
     }
 
     private LinearLayout newRoot() {
