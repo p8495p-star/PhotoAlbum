@@ -2792,13 +2792,19 @@ public class MainActivity extends Activity {
     }
 
     private PlayerView createVideoPlayerView() {
-        // SurfaceView keeps the decoder on Android TV's efficient direct-output path.
-        // Manual rotation is applied to decoded frames without replacing this view.
-        PlayerView playerView = new PlayerView(this);
+        // TextureView is required on phones so pinch zoom can transform video together
+        // with the PlayerView. Keep SurfaceView on TV for efficient full-resolution output.
+        PlayerView playerView;
+        if (BuildConfig.IS_MOBILE) {
+            playerView = (PlayerView) android.view.LayoutInflater.from(this)
+                    .inflate(R.layout.player_view_texture, null, false);
+        } else {
+            playerView = new PlayerView(this);
+            playerView.setUseController(false);
+            playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
+        }
         playerView.setBackgroundColor(Color.TRANSPARENT);
         playerView.setShutterBackgroundColor(Color.TRANSPARENT);
-        playerView.setUseController(false);
-        playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
         playerView.setFocusable(true);
         playerView.setFocusableInTouchMode(true);
         return playerView;
