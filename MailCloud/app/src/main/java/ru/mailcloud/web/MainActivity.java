@@ -3628,7 +3628,17 @@ public class MainActivity extends Activity {
         galleryFolderName = folderName == null || folderName.trim().isEmpty()
                 ? "Все папки" : folderName.trim();
         indexDatabase.setFolderScope(galleryFolderUrl);
+        folderNavigationMode = false;
+        currentFolderUrl = null;
+        folderUrlHistory.clear();
+        folderNameHistory.clear();
+        cloudFolderEntries.clear();
+        cloudFolderMedia.clear();
+        loadedCloudFolderUrl = null;
+        cloudFolderLoading = false;
+        cloudFolderRequestToken++;
         getPreferences(Context.MODE_PRIVATE).edit()
+                .putBoolean("folder_navigation_mode", false)
                 .putString("gallery_folder_url", galleryFolderUrl)
                 .putString("gallery_folder_name", galleryFolderName)
                 // A remembered day from another folder must not be restored.
