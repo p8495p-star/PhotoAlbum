@@ -6092,11 +6092,14 @@ public class MainActivity extends Activity {
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
 
-        // On TV, pressing HOME should leave no background slideshow timer or audio.
-        // Do not use onPause(): it also runs for transient system UI and dialogs.
+        // Radio must never keep playing after the user leaves the app.
+        // onUserLeaveHint() is used instead of onPause(), which also runs for
+        // transient system UI and dialogs.
+        stopRadioPlayback();
+
+        // TV should also stop slideshow scheduling and the active video on HOME.
         if (!BuildConfig.IS_MOBILE) {
             stopSlideshow();
-            stopRadioPlayback();
             if (videoPlayer != null) {
                 videoPlayer.pause();
             }
