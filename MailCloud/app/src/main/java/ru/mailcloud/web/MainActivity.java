@@ -939,11 +939,15 @@ public class MainActivity extends Activity {
         }
 
         if (!folderNavigationMode) {
-            TextView sameDay = toolbarIconAction("📅", "В этот день", 18, false);
+            TextView sameDay = toolbarIconAction("📅",
+                    sameDayYearsMode ? "Выбрать другую дату" : "В этот день", 18, false);
             LinearLayout.LayoutParams sameDayLp = new LinearLayout.LayoutParams(dp(42), dp(40));
             sameDayLp.leftMargin = dp(6);
             bar.addView(sameDay, sameDayLp);
-            sameDay.setOnClickListener(v -> openSameDay());
+            sameDay.setOnClickListener(v -> {
+                if (sameDayYearsMode) showSameDayDatePicker();
+                else openSameDay();
+            });
         }
 
         TextView settings = toolbarIconAction("⚙", "Настройки", 18, false);
@@ -1011,9 +1015,13 @@ public class MainActivity extends Activity {
         }
 
         if (!folderNavigationMode) {
-            TextView sameDay = mobileToolbarIcon("📅", "В этот день", false);
+            TextView sameDay = mobileToolbarIcon("📅",
+                    sameDayYearsMode ? "Выбрать другую дату" : "В этот день", false);
             addMobileToolbarIcon(actions, sameDay, false);
-            sameDay.setOnClickListener(v -> openSameDay());
+            sameDay.setOnClickListener(v -> {
+                if (sameDayYearsMode) showSameDayDatePicker();
+                else openSameDay();
+            });
         }
 
         TextView settings = mobileToolbarIcon("⚙", "Настройки", false);
@@ -1149,6 +1157,231 @@ public class MainActivity extends Activity {
         galleryScrollY = 0;
         level = 6;
         showCalendar();
+    }
+
+    private Calendar createSameDayPickerInitialDate() {
+        Calendar initial = Calendar.getInstance();
+        int month = sameDayMonth >= 1 && sameDayMonth <= 12
+                ? sameDayMonth - 1 : initial.get(Calendar.MONTH);
+        int desiredDay = sameDayDay > 0 ? sameDayDay : initial.get(Calendar.DAY_OF_MONTH);
+        int year = initial.get(Calendar.YEAR);
+
+        Calendar candidate = Calendar.getInstance();
+        candidate.clear();
+        candidate.set(year, month, 1, 12, 0, 0);
+        while (desiredDay > candidate.getActualMaximum(Calendar.DAY_OF_MONTH) && year > 1900) {
+            year--;
+            candidate.clear();
+            candidate.set(year, month, 1, 12, 0, 0);
+        }
+        candidate.set(Calendar.DAY_OF_MONTH,
+                Math.min(desiredDay, candidate.getActualMaximum(Calendar.DAY_OF_MONTH)));
+        candidate.set(Calendar.MILLISECOND, 0);
+        return candidate;
+    }
+
+    private void showSameDayDatePicker() {
+        if (!sameDayYearsMode || folderNavigationMode) {
+            openSameDay();
+            return;
+        }
+
+        Calendar initial = createSameDayPickerInitialDate();
+        if (BuildConfig.IS_MOBILE) {
+            DatePickerDialog picker = new DatePickerDialog(this,
+                    (view, year, month, dayOfMonth) ->
+                            applySameDayDate(month + 1, dayOfMonth),
+                    initial.get(Calendar.YEAR),
+                    initial.get(Calendar.MONTH),
+                    initial.get(Calendar.DAY_OF_MONTH));
+            picker.setTitle("Выбрать дату для просмотра по годам");
+            picker.show();
+            return;
+        }
+
+        // Android TV gets a remote-friendly month grid with large focusable day
+        // cells. Separate month/year controls avoid the tiny spinner targets
+        // commonly used by the platform date picker.
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        Calendar displayedMonth = (Calendar) initial.clone();
+        displayedMonth.set(Calendar.DAY_OF_MONTH, 1);
+        ScrollView pickerScroll = new ScrollView(this);
+        pickerScroll.setFillViewport(true);
+        pickerScroll.setVerticalScrollBarEnabled(true);
+        pickerScroll.addView(panel);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Выбрать дату")
+                .setView(pickerScroll)
+                .setNegativeButton("Отмена", null)
+                .create();
+        // Populate before showing so the dialog measures its full calendar grid
+        // on the first frame and the remote can focus a real day cell immediately.
+        renderTvSameDayDatePicker(panel, displayedMonth, dialog);
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            int screenWidth = getResources().getDisplayMetrics().widthPixels;
+            int screenHeight = getResources().getDisplayMetrics().heightPixels;
+            int dialogWidth = Math.min(screenWidth - dp(80), dp(900));
+            int dialogHeight = Math.min(screenHeight - dp(120), dp(660));
+            dialog.getWindow().setLayout(dialogWidth, dialogHeight);
+        }
+    }
+
+    private void applySameDayDate(int month, int day) {
+        if (month < 1 || month > 12 || day < 1 || day > 31) return;
+        sameDayMonth = month;
+        sameDayDay = day;
+        selectedMonth = month;
+        selectedDay = day;
+        selectedYear = 0;
+        sameDayYearsMode = true;
+        selected.clear();
+        mediaPage = 0;
+        galleryFocusUrl = null;
+        galleryScrollY = 0;
+        level = 6;
+        showCalendar();
+    }
+
+    private void renderTvSameDayDatePicker(LinearLayout panel,
+                                           Calendar displayedMonth,
+                                           AlertDialog dialog) {
+        panel.removeAllViews();
+        panel.setPadding(dp(12), dp(8), dp(12), dp(12));
+
+        LinearLayout monthRow = new LinearLayout(this);
+        monthRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView previousMonth = toolbarAction("‹ МЕСЯЦ");
+        previousMonth.setTextSize(13);
+        monthRow.addView(previousMonth, new LinearLayout.LayoutParams(dp(112), dp(48)));
+        TextView monthTitle = text(monthName(displayedMonth.get(Calendar.MONTH) + 1)
+                        + " " + displayedMonth.get(Calendar.YEAR),
+                19, TEXT, true);
+        monthTitle.setGravity(Gravity.CENTER);
+        monthRow.addView(monthTitle, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        TextView nextMonth = toolbarAction("МЕСЯЦ ›");
+        nextMonth.setTextSize(13);
+        monthRow.addView(nextMonth, new LinearLayout.LayoutParams(dp(112), dp(48)));
+        panel.addView(monthRow, matchWrap());
+
+        previousMonth.setOnClickListener(v -> {
+            displayedMonth.add(Calendar.MONTH, -1);
+            renderTvSameDayDatePicker(panel, displayedMonth, dialog);
+        });
+        nextMonth.setOnClickListener(v -> {
+            displayedMonth.add(Calendar.MONTH, 1);
+            renderTvSameDayDatePicker(panel, displayedMonth, dialog);
+        });
+
+        LinearLayout yearRow = new LinearLayout(this);
+        yearRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams yearRowLp = matchWrap();
+        yearRowLp.topMargin = dp(6);
+        yearRowLp.bottomMargin = dp(8);
+        TextView previousYear = toolbarAction("− ГОД");
+        previousYear.setTextSize(13);
+        yearRow.addView(previousYear, new LinearLayout.LayoutParams(dp(112), dp(44)));
+        TextView yearTitle = text("ГОД " + displayedMonth.get(Calendar.YEAR),
+                16, MUTED, true);
+        yearTitle.setGravity(Gravity.CENTER);
+        yearRow.addView(yearTitle, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        TextView nextYear = toolbarAction("+ ГОД");
+        nextYear.setTextSize(13);
+        yearRow.addView(nextYear, new LinearLayout.LayoutParams(dp(112), dp(44)));
+        panel.addView(yearRow, yearRowLp);
+
+        previousYear.setOnClickListener(v -> {
+            displayedMonth.add(Calendar.YEAR, -1);
+            renderTvSameDayDatePicker(panel, displayedMonth, dialog);
+        });
+        nextYear.setOnClickListener(v -> {
+            displayedMonth.add(Calendar.YEAR, 1);
+            renderTvSameDayDatePicker(panel, displayedMonth, dialog);
+        });
+
+        TextView today = toolbarAction("Сегодня");
+        today.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams todayLp = new LinearLayout.LayoutParams(-1, dp(40));
+        todayLp.bottomMargin = dp(8);
+        panel.addView(today, todayLp);
+        today.setOnClickListener(v -> {
+            Calendar now = Calendar.getInstance();
+            dialog.dismiss();
+            applySameDayDate(now.get(Calendar.MONTH) + 1, now.get(Calendar.DAY_OF_MONTH));
+        });
+
+        String[] weekdays = {"ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"};
+        LinearLayout weekdayRow = new LinearLayout(this);
+        weekdayRow.setGravity(Gravity.CENTER_VERTICAL);
+        for (String weekday : weekdays) {
+            TextView label = text(weekday, 13, MUTED, true);
+            label.setGravity(Gravity.CENTER);
+            weekdayRow.addView(label, new LinearLayout.LayoutParams(0, dp(30), 1f));
+        }
+        panel.addView(weekdayRow, matchWrap());
+
+        Calendar firstDay = (Calendar) displayedMonth.clone();
+        firstDay.set(Calendar.DAY_OF_MONTH, 1);
+        int offset = (firstDay.get(Calendar.DAY_OF_WEEK) + 5) % 7;
+        int daysInMonth = firstDay.getActualMaximum(Calendar.DAY_OF_MONTH);
+        int initialFocusDay = 1;
+        if (displayedMonth.get(Calendar.MONTH) == sameDayMonth - 1
+                && sameDayDay >= 1 && sameDayDay <= daysInMonth) {
+            initialFocusDay = sameDayDay;
+        }
+
+        TextView initialFocus = null;
+        int dayNumber = 1;
+        for (int week = 0; week < 6; week++) {
+            LinearLayout weekRow = new LinearLayout(this);
+            weekRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams weekLp = matchWrap();
+            weekLp.topMargin = dp(3);
+            for (int column = 0; column < 7; column++) {
+                int cell = week * 7 + column;
+                LinearLayout.LayoutParams cellLp =
+                        new LinearLayout.LayoutParams(0, dp(54), 1f);
+                cellLp.leftMargin = dp(2);
+                cellLp.rightMargin = dp(2);
+                if (cell < offset || dayNumber > daysInMonth) {
+                    weekRow.addView(new View(this), cellLp);
+                    continue;
+                }
+
+                final int selectedDay = dayNumber++;
+                TextView dayCell = text(String.valueOf(selectedDay), 20, TEXT, true);
+                dayCell.setGravity(Gravity.CENTER);
+                dayCell.setBackground(round(
+                        displayedMonth.get(Calendar.MONTH) == sameDayMonth - 1
+                                && selectedDay == sameDayDay ? ACCENT : PANEL, 9));
+                dayCell.setFocusable(true);
+                dayCell.setClickable(true);
+                applyFocusStyle(dayCell,
+                        displayedMonth.get(Calendar.MONTH) == sameDayMonth - 1
+                                && selectedDay == sameDayDay ? ACCENT : PANEL,
+                        0xFF347DD0, 9);
+                dayCell.setContentDescription(selectedDay + " "
+                        + monthName(displayedMonth.get(Calendar.MONTH) + 1) + " "
+                        + displayedMonth.get(Calendar.YEAR));
+                dayCell.setOnClickListener(v -> {
+                    int selectedMonth = displayedMonth.get(Calendar.MONTH) + 1;
+                    dialog.dismiss();
+                    applySameDayDate(selectedMonth, selectedDay);
+                });
+                weekRow.addView(dayCell, cellLp);
+                if (selectedDay == initialFocusDay) initialFocus = dayCell;
+            }
+            panel.addView(weekRow, weekLp);
+        }
+
+        if (initialFocus != null) {
+            TextView focusTarget = initialFocus;
+            focusTarget.post(focusTarget::requestFocus);
+        } else {
+            previousMonth.post(previousMonth::requestFocus);
+        }
     }
 
     private void renderCalendarLevel() {
@@ -4759,7 +4992,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.30" : "MailCloud-TV/1.5.41";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.31" : "MailCloud-TV/1.5.42";
     }
 
     private LinearLayout newRoot() {
