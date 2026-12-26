@@ -311,6 +311,47 @@ final class WebDavClient {
         }
     }
 
+    void deleteEmptyFolder(String parentFolderUrl, String folderUrl) throws IOException {
+        if (!isInsideRoot(folderUrl) || !isDirectChild(folderUrl, parentFolderUrl)
+                || withoutTrailingSlash(folderUrl).equals(withoutTrailingSlash(baseUrl))) {
+            throw new IOException("Удалить можно только вложенную папку облака, не корень.");
+        }
+        String target = folderUrl.endsWith("/") ? folderUrl : folderUrl + "/";
+        String normalizedTarget = withoutTrailingSlash(target);
+        final boolean[] containsChildren = {false};
+        propfind(target, "1", entry -> {
+            if (entry.url != null
+                    && !withoutTrailingSlash(entry.url).equals(normalizedTarget)) {
+                containsChildren[0] = true;
+            }
+        });
+        if (containsChildren[0]) {
+            throw new IOException("Папка не пустая. Сначала удали или перемести её содержимое.");
+        }
+
+        Request request = request(target).delete().build();
+        try (Response response = http.newCall(request).execute()) {
+            int code = response.code();
+            if (code == 404) return;
+            if (code != 200 && code != 202 && code != 204) {
+                throw new IOException(httpError(code));
+            }
+        }
+
+        for (int attempt = 0; attempt < 12; attempt++) {
+            if (!resourceExists(target)) return;
+            if (attempt < 11) {
+                try {
+                    Thread.sleep(500L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Проверка удаления папки была прервана.", interrupted);
+                }
+            }
+        }
+        throw new IOException("Mail.ru подтвердил удаление, но папка всё ещё существует.");
+    }
+
     void uploadFile(String parentFolderUrl, String fileName, File source,
                     String mimeType, TransferProgress progress) throws IOException {
         if (source == null || !source.isFile() || !source.canRead()) {
@@ -700,7 +741,7 @@ final class WebDavClient {
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", authorization);
         headers.put("User-Agent", BuildConfig.IS_MOBILE
-                ? "MailCloud-Mobile/1.0.31" : "MailCloud-TV/1.5.42");
+                ? "MailCloud-Mobile/1.0.32" : "MailCloud-TV/1.5.42");
         try {
             retriever.setDataSource(fileUrl, headers);
             return retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE);
@@ -851,7 +892,7 @@ final class WebDavClient {
         return new Request.Builder().url(target)
                 .header("Authorization", authorization)
                 .header("User-Agent", BuildConfig.IS_MOBILE
-                        ? "MailCloud-Mobile/1.0.31" : "MailCloud-TV/1.5.42");
+                        ? "MailCloud-Mobile/1.0.32" : "MailCloud-TV/1.5.42");
     }
 
     private String resolveHref(String href) {

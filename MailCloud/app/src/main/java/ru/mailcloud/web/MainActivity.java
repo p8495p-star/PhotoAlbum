@@ -39,6 +39,7 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.PixelCopy;
 import android.view.ViewConfiguration;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -57,6 +58,7 @@ import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
+import androidx.documentfile.provider.DocumentFile;
 import androidx.exifinterface.media.ExifInterface;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
@@ -83,6 +85,8 @@ import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.text.DateFormatSymbols;
 import java.text.SimpleDateFormat;
 import java.text.ParseException;
@@ -126,6 +130,7 @@ public class MainActivity extends Activity {
     private static final long VIDEO_THUMBNAIL_IDLE_DELAY_MS = 1800L;
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
     private static final int FOLDER_UPLOAD_REQUEST = 9302;
+    private static final int AUTO_UPLOAD_TREE_REQUEST = 9303;
 
     private static final class DuplicateGroup {
         final long size;
@@ -136,6 +141,21 @@ public class MainActivity extends Activity {
             this.size = size;
             this.hash = hash;
             this.files = files;
+        }
+    }
+
+    private static final class AutoUploadSummary {
+        int uploaded;
+        int alreadyPresent;
+        int deletedFromPhone;
+        int failed;
+        String firstError;
+
+        void failure(String message) {
+            failed++;
+            if (firstError == null && message != null && !message.trim().isEmpty()) {
+                firstError = message;
+            }
         }
     }
 
@@ -171,6 +191,7 @@ public class MainActivity extends Activity {
         return thread;
     });
     private final AtomicBoolean maintenanceActive = new AtomicBoolean(false);
+    private final AtomicBoolean autoUploadInProgress = new AtomicBoolean(false);
     private volatile boolean maintenanceCancelRequested;
     private volatile WebDavClient.CancellationToken maintenanceCancellation;
     private ProgressDialog maintenanceProgressDialog;
@@ -262,6 +283,8 @@ public class MainActivity extends Activity {
     private String currentFolderName = "Облако Mail.ru";
     private final ArrayList<String> folderUrlHistory = new ArrayList<>();
     private final ArrayList<String> folderNameHistory = new ArrayList<>();
+    private final ArrayList<String> autoUploadPickerUrlHistory = new ArrayList<>();
+    private final ArrayList<String> autoUploadPickerPathHistory = new ArrayList<>();
     private final ArrayList<WebDavClient.CloudEntry> cloudFolderEntries = new ArrayList<>();
     private final ArrayList<WebDavClient.MediaFile> cloudFolderMedia = new ArrayList<>();
     private String loadedCloudFolderUrl;
@@ -424,6 +447,7 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             try {
                 client.testConnection();
+                if (BuildConfig.IS_MOBILE) runAutomaticUploadIfConfigured();
                 if (indexDatabase.getFileCount() > 0L) {
                     long previousLatestTimestamp = indexDatabase.getLatestModifiedTimestamp("all");
                     runOnUiThread(() -> {
@@ -1510,7 +1534,64 @@ public class MainActivity extends Activity {
         if (folders.isEmpty() && cloudFolderMedia.isEmpty()) {
             content.addView(text("В этой папке нет фотографий, видео или вложенных папок.",
                     17, MUTED, false));
+            if (BuildConfig.IS_MOBILE && cloudFolderEntries.isEmpty()
+                    && !isCurrentCloudRoot() && !folderUrlHistory.isEmpty()) {
+                TextView deleteFolder = calendarCard("Удалить пустую папку", currentFolderName);
+                deleteFolder.setOnClickListener(v -> confirmDeleteCurrentEmptyFolder());
+                LinearLayout.LayoutParams deleteLp = matchWrap();
+                deleteLp.topMargin = dp(12);
+                content.addView(deleteFolder, deleteLp);
+            }
         }
+    }
+
+    private boolean isCurrentCloudRoot() {
+        return client == null || currentFolderUrl == null
+                || currentFolderUrl.equals(client.rootUrl());
+    }
+
+    private void confirmDeleteCurrentEmptyFolder() {
+        if (!BuildConfig.IS_MOBILE || client == null || isCurrentCloudRoot()
+                || folderUrlHistory.isEmpty()) return;
+        final String target = currentFolderUrl;
+        final String parent = folderUrlHistory.get(folderUrlHistory.size() - 1);
+        final String deletedName = currentFolderName;
+        new AlertDialog.Builder(this)
+                .setTitle("Удалить пустую папку?")
+                .setMessage("Папка «" + deletedName + "» будет удалена из облака. Удалить можно только действительно пустую папку.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Удалить", (dialog, which) -> {
+                    showProgress("Проверяю папку и удаляю…");
+                    worker.execute(() -> {
+                        String failure = null;
+                        try {
+                            client.deleteEmptyFolder(parent, target);
+                        } catch (Exception exception) {
+                            failure = exception.getMessage();
+                            if (failure == null || failure.trim().isEmpty()) failure = "ошибка WebDAV";
+                        }
+                        final String error = failure;
+                        runOnUiThread(() -> {
+                            if (isFinishing()) return;
+                            if (error == null) {
+                                currentFolderUrl = folderUrlHistory.remove(folderUrlHistory.size() - 1);
+                                currentFolderName = folderNameHistory.remove(folderNameHistory.size() - 1);
+                                selected.clear();
+                                mediaPage = 0;
+                                loadedCloudFolderUrl = null;
+                                cloudFolderEntries.clear();
+                                cloudFolderMedia.clear();
+                                showCalendar();
+                                Toast.makeText(this, "Пустая папка удалена.", Toast.LENGTH_SHORT).show();
+                            } else {
+                                showCalendar();
+                                Toast.makeText(this, "Не удалось удалить папку: " + error,
+                                        Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    });
+                })
+                .show();
     }
 
     private View cloudFolderCard(WebDavClient.CloudEntry entry) {
@@ -2711,13 +2792,19 @@ public class MainActivity extends Activity {
     }
 
     private PlayerView createVideoPlayerView() {
-        // SurfaceView keeps the decoder on Android TV's efficient direct-output path.
-        // Manual rotation is applied to decoded frames without replacing this view.
-        PlayerView playerView = new PlayerView(this);
+        // TextureView is required on phones so pinch zoom can transform video together
+        // with the PlayerView. Keep SurfaceView on TV for efficient full-resolution output.
+        PlayerView playerView;
+        if (BuildConfig.IS_MOBILE) {
+            playerView = (PlayerView) android.view.LayoutInflater.from(this)
+                    .inflate(R.layout.player_view_texture, null, false);
+        } else {
+            playerView = new PlayerView(this);
+            playerView.setUseController(false);
+            playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
+        }
         playerView.setBackgroundColor(Color.TRANSPARENT);
         playerView.setShutterBackgroundColor(Color.TRANSPARENT);
-        playerView.setUseController(false);
-        playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
         playerView.setFocusable(true);
         playerView.setFocusableInTouchMode(true);
         return playerView;
@@ -3381,11 +3468,13 @@ public class MainActivity extends Activity {
         actions.add("Поиск дублей");
         actions.add("Проверить обновления приложения");
         actions.add("Обновить список");
+        if (BuildConfig.IS_MOBILE) actions.add("Автозагрузка файлов");
 
         // Date tools stay available in both calendar and cloud-folder modes.
         // When nothing is selected, an opened viewer item is used as the target.
         actions.add("Установить дату съёмки из даты создания файла");
         actions.add("Изменить год, месяц и день вручную");
+        final int dateToolsStartIndex = BuildConfig.IS_MOBILE ? 4 : 3;
 
         new AlertDialog.Builder(this)
                 .setTitle("Настройки")
@@ -3403,6 +3492,10 @@ public class MainActivity extends Activity {
                         else startRefresh();
                         return;
                     }
+                    if (BuildConfig.IS_MOBILE && which == 3) {
+                        showAutoUploadSettingsDialog();
+                        return;
+                    }
                     ArrayList<WebDavClient.MediaFile> targets = getDateEditTargets();
                     if (targets.isEmpty()) {
                         Toast.makeText(this,
@@ -3410,11 +3503,419 @@ public class MainActivity extends Activity {
                                 Toast.LENGTH_LONG).show();
                         return;
                     }
-                    if (which == 3) confirmDateUpdate(targets, true, 0L);
-                    else if (which == 4) showManualCaptureDatePicker(targets);
+                    if (which == dateToolsStartIndex) confirmDateUpdate(targets, true, 0L);
+                    else if (which == dateToolsStartIndex + 1) showManualCaptureDatePicker(targets);
                 })
                 .setNegativeButton("Закрыть", null)
                 .show();
+    }
+
+    private void showAutoUploadSettingsDialog() {
+        if (!BuildConfig.IS_MOBILE) return;
+        android.content.SharedPreferences preferences = getPreferences(Context.MODE_PRIVATE);
+        String sourceName = preferences.getString("auto_upload_source_name", "");
+        String destinationName = preferences.getString("auto_upload_destination_name", "");
+        String sourceUri = preferences.getString("auto_upload_source_uri", "");
+        String destinationUrl = preferences.getString("auto_upload_destination_url", "");
+        boolean enabled = preferences.getBoolean("auto_upload_enabled", false);
+        boolean configured = !sourceUri.isEmpty() && !destinationUrl.isEmpty();
+        String message;
+        if (configured) {
+            message = "Телефон: " + sourceName + "\nОблако: " + destinationName
+                    + "\n\nПри запуске MailCloud новые фото и видео будут загружаться автоматически. "
+                    + "Совпадения проверяются по имени, размеру и SHA-256. "
+                    + "После подтверждения, что копия есть в облаке, файл удаляется с телефона.\n\nСостояние: "
+                    + (enabled ? "включено" : "выключено");
+        } else {
+            message = "Выбери папку с фото и видео на телефоне, затем папку назначения в облаке Mail.ru. "
+                    + "После подтверждённой загрузки локальные файлы будут удаляться.";
+        }
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("Автозагрузка файлов")
+                .setMessage(message)
+                .setPositiveButton(configured ? "Изменить папки" : "Настроить",
+                        (dialog, which) -> beginAutoUploadSetup())
+                .setNegativeButton("Закрыть", null);
+        if (configured) {
+            builder.setNeutralButton(enabled ? "Выключить" : "Включить", (dialog, which) -> {
+                boolean nextEnabled = !enabled;
+                preferences.edit().putBoolean("auto_upload_enabled", nextEnabled).apply();
+                Toast.makeText(this, nextEnabled
+                        ? "Автозагрузка включена." : "Автозагрузка выключена.",
+                        Toast.LENGTH_SHORT).show();
+                if (nextEnabled) scheduleAutoUploadNow();
+            });
+        }
+        builder.show();
+    }
+
+    private void beginAutoUploadSetup() {
+        if (!BuildConfig.IS_MOBILE) return;
+        autoUploadPickerUrlHistory.clear();
+        autoUploadPickerPathHistory.clear();
+        if (client == null) {
+            Toast.makeText(this, "Сначала подключи облако Mail.ru.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(picker, AUTO_UPLOAD_TREE_REQUEST);
+        } catch (Exception exception) {
+            Toast.makeText(this, "Не удалось открыть выбор папки телефона.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void showAutoUploadRemoteFolderPicker(String folderUrl, String folderPath) {
+        if (!BuildConfig.IS_MOBILE || client == null) return;
+        showProgress("Получаю список папок облака…");
+        worker.execute(() -> {
+            ArrayList<WebDavClient.CloudEntry> entries;
+            try {
+                entries = client.listFolder(folderUrl);
+            } catch (Exception exception) {
+                String error = exception.getMessage();
+                runOnUiThread(() -> {
+                    if (!isFinishing()) {
+                        showCalendar();
+                        Toast.makeText(this, "Не удалось открыть папки облака: "
+                                + (error == null ? "ошибка WebDAV" : error),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+                return;
+            }
+            ArrayList<WebDavClient.CloudEntry> directories = new ArrayList<>();
+            for (WebDavClient.CloudEntry entry : entries) {
+                if (entry.directory) directories.add(entry);
+            }
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                ArrayList<String> labels = new ArrayList<>();
+                labels.add("Выбрать эту папку — " + folderPath);
+                if (!autoUploadPickerUrlHistory.isEmpty()) labels.add("⬆ Назад");
+                for (WebDavClient.CloudEntry directory : directories) {
+                    labels.add("📁 " + directory.name);
+                }
+                final boolean canGoUp = !autoUploadPickerUrlHistory.isEmpty();
+                final int directoryStart = canGoUp ? 2 : 1;
+                new AlertDialog.Builder(this)
+                        .setTitle("Куда загружать в облаке?")
+                        .setItems(labels.toArray(new String[0]), (dialog, which) -> {
+                            if (which == 0) {
+                                android.content.SharedPreferences.Editor editor =
+                                        getPreferences(Context.MODE_PRIVATE).edit();
+                                editor.putString("auto_upload_destination_url", folderUrl)
+                                        .putString("auto_upload_destination_name", folderPath)
+                                        .putBoolean("auto_upload_enabled", true)
+                                        .apply();
+                                Toast.makeText(this, "Автозагрузка настроена. Начинаю первую проверку.",
+                                        Toast.LENGTH_LONG).show();
+                                scheduleAutoUploadNow();
+                                return;
+                            }
+                            if (which == 1 && canGoUp) {
+                                int last = autoUploadPickerUrlHistory.size() - 1;
+                                String previousUrl = autoUploadPickerUrlHistory.remove(last);
+                                String previousPath = autoUploadPickerPathHistory.remove(last);
+                                showAutoUploadRemoteFolderPicker(previousUrl, previousPath);
+                                return;
+                            }
+                            int index = which - directoryStart;
+                            if (index >= 0 && index < directories.size()) {
+                                WebDavClient.CloudEntry selectedFolder = directories.get(index);
+                                autoUploadPickerUrlHistory.add(folderUrl);
+                                autoUploadPickerPathHistory.add(folderPath);
+                                showAutoUploadRemoteFolderPicker(
+                                        selectedFolder.url,
+                                        folderPath + " / " + selectedFolder.name);
+                            }
+                        })
+                        .setNegativeButton("Отмена", (dialog, which) -> showCalendar())
+                        .setOnCancelListener(dialog -> showCalendar())
+                        .show();
+            });
+        });
+    }
+
+    private void scheduleAutoUploadNow() {
+        if (!BuildConfig.IS_MOBILE || client == null) return;
+        showProgress("Автозагрузка файлов…");
+        worker.execute(() -> {
+            runAutomaticUploadIfConfigured();
+            runOnUiThread(() -> {
+                if (!isFinishing()) showCalendar();
+            });
+        });
+    }
+
+    private void runAutomaticUploadIfConfigured() {
+        if (!BuildConfig.IS_MOBILE || client == null || !autoUploadInProgress.compareAndSet(false, true)) {
+            return;
+        }
+        AutoUploadSummary summary = new AutoUploadSummary();
+        try {
+            android.content.SharedPreferences preferences = getPreferences(Context.MODE_PRIVATE);
+            if (!preferences.getBoolean("auto_upload_enabled", false)) return;
+            String sourceValue = preferences.getString("auto_upload_source_uri", "");
+            String destinationUrl = preferences.getString("auto_upload_destination_url", "");
+            if (sourceValue.isEmpty() || destinationUrl.isEmpty()) return;
+            Uri sourceUri = Uri.parse(sourceValue);
+            DocumentFile sourceFolder = DocumentFile.fromTreeUri(this, sourceUri);
+            if (sourceFolder == null || !sourceFolder.isDirectory()
+                    || !sourceFolder.canRead() || !sourceFolder.canWrite()) {
+                throw new IOException("У выбранной папки телефона нет постоянного доступа на чтение и удаление файлов. Настрой автозагрузку заново.");
+            }
+            HashMap<String, String> remoteHashCache = new HashMap<>();
+            syncAutoUploadDirectory(sourceFolder, destinationUrl, 0, summary, remoteHashCache);
+        } catch (Exception exception) {
+            summary.failure(exception.getMessage() == null ? "ошибка автозагрузки" : exception.getMessage());
+        } finally {
+            autoUploadInProgress.set(false);
+        }
+
+        final String message = "Автозагрузка: отправлено " + summary.uploaded
+                + ", уже было в облаке " + summary.alreadyPresent
+                + ", удалено с телефона " + summary.deletedFromPhone
+                + ", ошибок " + summary.failed
+                + (summary.firstError == null ? "" : ". " + summary.firstError);
+        runOnUiThread(() -> {
+            if (!isFinishing() && (summary.uploaded > 0 || summary.alreadyPresent > 0 || summary.failed > 0)) {
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    private void syncAutoUploadDirectory(
+            DocumentFile localFolder,
+            String remoteFolderUrl,
+            int depth,
+            AutoUploadSummary summary,
+            Map<String, String> remoteHashCache) throws IOException {
+        if (depth > 20) {
+            summary.failure("Пропущена слишком глубокая вложенность папок.");
+            return;
+        }
+        ArrayList<WebDavClient.CloudEntry> remoteEntries = client.listFolder(remoteFolderUrl);
+        DocumentFile[] localEntries = localFolder.listFiles();
+
+        for (DocumentFile localEntry : localEntries) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IOException("Автозагрузка прервана.");
+            }
+            String localName = localEntry.getName();
+            if (localName == null || localName.trim().isEmpty()) continue;
+
+            if (localEntry.isDirectory()) {
+                if (!isValidFolderName(localName)) {
+                    summary.failure("Пропущена папка с недопустимым именем: " + localName);
+                    continue;
+                }
+                WebDavClient.CloudEntry remoteDirectory = null;
+                for (WebDavClient.CloudEntry remote : remoteEntries) {
+                    if (remote.directory && remote.name.equalsIgnoreCase(localName)) {
+                        remoteDirectory = remote;
+                        break;
+                    }
+                }
+                String childRemoteUrl;
+                if (remoteDirectory != null) {
+                    childRemoteUrl = remoteDirectory.url;
+                } else {
+                    try {
+                        client.createFolder(remoteFolderUrl, localName);
+                        childRemoteUrl = buildAutoUploadChildFolderUrl(remoteFolderUrl, localName);
+                        remoteEntries.add(new WebDavClient.CloudEntry(
+                                childRemoteUrl, localName, true, false, 0L, 0L, 0L));
+                    } catch (Exception exception) {
+                        summary.failure("Папка " + localName + ": " + exception.getMessage());
+                        continue;
+                    }
+                }
+                try {
+                    syncAutoUploadDirectory(localEntry, childRemoteUrl, depth + 1,
+                            summary, remoteHashCache);
+                } catch (Exception exception) {
+                    summary.failure("Папка " + localName + ": " + exception.getMessage());
+                }
+                continue;
+            }
+
+            if (!localEntry.isFile()) continue;
+            String fileName = localName.trim();
+            String mimeType = localEntry.getType();
+            if (!WebDavClient.isSupportedMediaFile(fileName)
+                    && fileName.lastIndexOf('.') < 0
+                    && mimeType != null && (mimeType.startsWith("image/") || mimeType.startsWith("video/"))) {
+                String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType);
+                if (extension != null && !extension.trim().isEmpty()) fileName += "." + extension.trim();
+            }
+            if (!WebDavClient.isSupportedMediaFile(fileName)) continue;
+
+            File temporaryFile = null;
+            try {
+                temporaryFile = File.createTempFile("mailcloud-autoupload-", ".tmp", getCacheDir());
+                copyDocumentFileToCache(localEntry, temporaryFile);
+                long fileSize = temporaryFile.length();
+                String localHash = sha256File(temporaryFile);
+                WebDavClient.CloudEntry sameName = null;
+                for (WebDavClient.CloudEntry remote : remoteEntries) {
+                    if (!remote.directory && remote.name.equalsIgnoreCase(fileName)) {
+                        sameName = remote;
+                        break;
+                    }
+                }
+
+                if (sameName != null && sameName.size == fileSize) {
+                    try {
+                        String remoteHash = remoteHashCache.get(sameName.url);
+                        if (remoteHash == null) {
+                            remoteHash = client.sha256(sameName.url, null);
+                            remoteHashCache.put(sameName.url, remoteHash);
+                        }
+                        if (localHash.equals(remoteHash)) {
+                            summary.alreadyPresent++;
+                            if (localEntry.delete()) summary.deletedFromPhone++;
+                            else summary.failure("Файл уже есть в облаке, но не удалось удалить локальную копию: " + fileName);
+                            continue;
+                        }
+                    } catch (Exception ignored) {
+                        // An uncertain hash is never treated as a duplicate and never authorizes deletion.
+                    }
+                }
+
+                String uploadName = uniqueAutoUploadFileName(fileName, remoteEntries);
+                runOnUiThread(() -> setProgressLabel("Загружаю: " + uploadName));
+                client.uploadFile(remoteFolderUrl, uploadName, temporaryFile,
+                        mimeType == null ? getMediaMimeType(uploadName,
+                                isVideoName(uploadName)) : mimeType, null);
+                String uploadedUrl = buildAutoUploadFileUrl(remoteFolderUrl, uploadName);
+                if (!verifyAutoUploadedFile(uploadedUrl, fileSize)) {
+                    throw new IOException("Сервер не подтвердил наличие полной копии в облаке.");
+                }
+                summary.uploaded++;
+                boolean isVideo = isVideoName(uploadName);
+                remoteEntries.add(new WebDavClient.CloudEntry(
+                        uploadedUrl, uploadName, false, isVideo, fileSize,
+                        System.currentTimeMillis(), 0L));
+                if (localEntry.delete()) {
+                    summary.deletedFromPhone++;
+                } else {
+                    summary.failure("Файл загружен и проверен, но локальную копию удалить не удалось: " + fileName);
+                }
+            } catch (Exception exception) {
+                summary.failure(fileName + ": "
+                        + (exception.getMessage() == null ? "ошибка загрузки" : exception.getMessage()));
+            } finally {
+                if (temporaryFile != null && temporaryFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    temporaryFile.delete();
+                }
+            }
+        }
+    }
+
+    private void copyDocumentFileToCache(DocumentFile source, File destination) throws IOException {
+        InputStream input = getContentResolver().openInputStream(source.getUri());
+        if (input == null) throw new IOException("Не удалось прочитать файл телефона.");
+        try (InputStream stream = input;
+             FileOutputStream output = new FileOutputStream(destination, false)) {
+            byte[] buffer = new byte[64 * 1024];
+            int count;
+            while ((count = stream.read(buffer)) != -1) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IOException("Подготовка файла прервана.");
+                }
+                output.write(buffer, 0, count);
+            }
+            output.flush();
+        }
+    }
+
+    private String sha256File(File source) throws IOException {
+        final MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IOException("SHA-256 недоступен на устройстве.", exception);
+        }
+        try (InputStream input = new java.io.FileInputStream(source)) {
+            byte[] buffer = new byte[64 * 1024];
+            int count;
+            while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count);
+        }
+        StringBuilder result = new StringBuilder(64);
+        for (byte value : digest.digest()) {
+            result.append(String.format(Locale.US, "%02x", value & 0xFF));
+        }
+        return result.toString();
+    }
+
+    private boolean verifyAutoUploadedFile(String fileUrl, long expectedSize) {
+        for (int attempt = 0; attempt < 6; attempt++) {
+            try {
+                WebDavClient.RemoteMetadata metadata = client.getRemoteMetadata(fileUrl);
+                if (metadata.size == expectedSize) return true;
+            } catch (Exception ignored) { }
+            if (attempt < 5) {
+                try {
+                    Thread.sleep(500L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    private String buildAutoUploadChildFolderUrl(String parentUrl, String name) {
+        String parent = parentUrl.endsWith("/") ? parentUrl : parentUrl + "/";
+        return parent + Uri.encode(name) + "/";
+    }
+
+    private String buildAutoUploadFileUrl(String parentUrl, String name) {
+        String parent = parentUrl.endsWith("/") ? parentUrl : parentUrl + "/";
+        return parent + Uri.encode(name);
+    }
+
+    private String uniqueAutoUploadFileName(
+            String originalName, List<WebDavClient.CloudEntry> remoteEntries) {
+        boolean exists = false;
+        for (WebDavClient.CloudEntry remote : remoteEntries) {
+            if (!remote.directory && remote.name.equalsIgnoreCase(originalName)) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) return originalName;
+        int dot = originalName.lastIndexOf('.');
+        String stem = dot > 0 ? originalName.substring(0, dot) : originalName;
+        String extension = dot > 0 ? originalName.substring(dot) : "";
+        for (int index = 2; index < 10000; index++) {
+            String candidate = stem + " (" + index + ")" + extension;
+            boolean used = false;
+            for (WebDavClient.CloudEntry remote : remoteEntries) {
+                if (!remote.directory && remote.name.equalsIgnoreCase(candidate)) {
+                    used = true;
+                    break;
+                }
+            }
+            if (!used) return candidate;
+        }
+        return stem + " (" + System.currentTimeMillis() + ")" + extension;
+    }
+
+    private boolean isVideoName(String name) {
+        String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".m4v")
+                || lower.endsWith(".mkv") || lower.endsWith(".webm") || lower.endsWith(".avi")
+                || lower.endsWith(".3gp") || lower.endsWith(".ts") || lower.endsWith(".mpeg")
+                || lower.endsWith(".mpg");
     }
 
     private ArrayList<WebDavClient.MediaFile> getDateEditTargets() {
@@ -4682,6 +5183,53 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == AUTO_UPLOAD_TREE_REQUEST) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri treeUri = data.getData();
+                int grants = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                try {
+                    getContentResolver().takePersistableUriPermission(treeUri, grants);
+                } catch (Exception exception) {
+                    Toast.makeText(this,
+                            "Проводник не разрешил постоянный доступ к папке. Выбери другую папку.",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                boolean readGranted = false;
+                boolean writeGranted = false;
+                for (android.content.UriPermission permission : getContentResolver().getPersistedUriPermissions()) {
+                    if (treeUri.equals(permission.getUri())) {
+                        readGranted = permission.isReadPermission();
+                        writeGranted = permission.isWritePermission();
+                        break;
+                    }
+                }
+                if (!readGranted || !writeGranted) {
+                    Toast.makeText(this,
+                            "Для автозагрузки с удалением нужен постоянный доступ на чтение и запись. Выбери другую папку.",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                DocumentFile sourceFolder = DocumentFile.fromTreeUri(this, treeUri);
+                if (sourceFolder == null || !sourceFolder.isDirectory()) {
+                    Toast.makeText(this, "Не удалось открыть выбранную папку телефона.",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                String sourceName = sourceFolder.getName();
+                if (sourceName == null || sourceName.trim().isEmpty()) sourceName = "Папка телефона";
+                getPreferences(Context.MODE_PRIVATE).edit()
+                        .putString("auto_upload_source_uri", treeUri.toString())
+                        .putString("auto_upload_source_name", sourceName)
+                        .remove("auto_upload_destination_url")
+                        .remove("auto_upload_destination_name")
+                        .putBoolean("auto_upload_enabled", false)
+                        .apply();
+                showAutoUploadRemoteFolderPicker(client.rootUrl(), "Облако Mail.ru");
+            }
+            return;
+        }
         if (requestCode == FOLDER_UPLOAD_REQUEST) {
             if (resultCode == RESULT_OK && data != null) {
                 ArrayList<Uri> uris = collectPickedFiles(data);
@@ -4896,24 +5444,55 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Intercepts only deliberate one-finger swipes in the media viewer.
-     * Taps, video controls and all TV/remote input continue through the
-     * original view hierarchy.
+     * Mobile viewer gestures: one finger changes the current item; two fingers
+     * zoom the photo or video. TV remote input remains unchanged.
      */
     private final class ViewerGestureFrameLayout extends FrameLayout {
         private static final int AXIS_NONE = 0;
         private static final int AXIS_HORIZONTAL = 1;
         private static final int AXIS_VERTICAL = 2;
+        private static final int AXIS_PINCH = 3;
 
         private final float minimumSwipeDistance;
+        private final ScaleGestureDetector scaleDetector;
         private float startX;
         private float startY;
         private int gestureAxis = AXIS_NONE;
+        private float viewerScale = 1f;
 
         ViewerGestureFrameLayout(Context context) {
             super(context);
             float touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
-            minimumSwipeDistance = Math.max(dp(64), touchSlop * 4f);
+            minimumSwipeDistance = Math.max(dp(52), touchSlop * 3f);
+            scaleDetector = new ScaleGestureDetector(context,
+                    new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                        @Override
+                        public boolean onScale(ScaleGestureDetector detector) {
+                            if (!showingViewer || viewerContent == null) return false;
+                            viewerScale = Math.max(1f, Math.min(5f,
+                                    viewerScale * detector.getScaleFactor()));
+                            viewerContent.setScaleX(viewerScale);
+                            viewerContent.setScaleY(viewerScale);
+                            return true;
+                        }
+
+                        @Override
+                        public void onScaleEnd(ScaleGestureDetector detector) {
+                            if (viewerScale < 1.03f) {
+                                viewerScale = 1f;
+                                if (viewerContent != null) {
+                                    viewerContent.setScaleX(1f);
+                                    viewerContent.setScaleY(1f);
+                                }
+                            }
+                        }
+                    });
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent event) {
+            if (BuildConfig.IS_MOBILE && showingViewer) scaleDetector.onTouchEvent(event);
+            return super.dispatchTouchEvent(event);
         }
 
         @Override
@@ -4927,10 +5506,16 @@ public class MainActivity extends Activity {
                     gestureAxis = AXIS_NONE;
                     return false;
                 case MotionEvent.ACTION_POINTER_DOWN:
-                    gestureAxis = AXIS_NONE;
+                    if (event.getPointerCount() >= 2) {
+                        gestureAxis = AXIS_PINCH;
+                        return true;
+                    }
                     return false;
                 case MotionEvent.ACTION_MOVE:
-                    if (event.getPointerCount() != 1) return false;
+                    if (event.getPointerCount() >= 2) {
+                        gestureAxis = AXIS_PINCH;
+                        return true;
+                    }
                     if (gestureAxis == AXIS_NONE) {
                         float dx = event.getX() - startX;
                         float dy = event.getY() - startY;
@@ -4954,6 +5539,13 @@ public class MainActivity extends Activity {
         @Override
         public boolean onTouchEvent(MotionEvent event) {
             if (!BuildConfig.IS_MOBILE) return super.onTouchEvent(event);
+            if (gestureAxis == AXIS_PINCH) {
+                if (event.getActionMasked() == MotionEvent.ACTION_UP
+                        || event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                    resetGesture();
+                }
+                return true;
+            }
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_MOVE:
                     return gestureAxis != AXIS_NONE;
@@ -4964,13 +5556,10 @@ public class MainActivity extends Activity {
                         int axis = gestureAxis;
                         resetGesture();
                         if (axis == AXIS_HORIZONTAL) {
-                            // Right-to-left: next item. Left-to-right: previous item.
                             navigateViewer(dx < 0 ? 1 : -1);
                         } else if (dy > 0) {
-                            // Top-to-bottom: reveal the viewer menu.
                             setViewerToolbarVisible(true);
                         } else {
-                            // Bottom-to-top: open the cloud-delete confirmation.
                             confirmDeleteViewerItem();
                         }
                         return true;
@@ -4992,7 +5581,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.31" : "MailCloud-TV/1.5.42";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.32" : "MailCloud-TV/1.5.42";
     }
 
     private LinearLayout newRoot() {

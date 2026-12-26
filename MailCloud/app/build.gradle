@@ -36,8 +36,8 @@ android {
         mobile {
             dimension "device"
             applicationId "ru.mailcloud.mobile"
-            versionCode 32
-            versionName "1.0.31"
+            versionCode 33
+            versionName "1.0.32"
             buildConfigField "boolean", "IS_MOBILE", "true"
         }
     }
@@ -71,6 +71,7 @@ android {
 dependencies {
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'androidx.core:core:1.15.0'
+    implementation 'androidx.documentfile:documentfile:1.0.1'
     implementation 'androidx.exifinterface:exifinterface:1.4.2'
     implementation 'com.drewnoakes:metadata-extractor:2.22.0'
     testImplementation 'junit:junit:4.13.2'
