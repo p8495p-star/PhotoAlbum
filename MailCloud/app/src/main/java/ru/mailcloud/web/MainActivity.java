@@ -5598,20 +5598,20 @@ public class MainActivity extends Activity {
 
                 case MotionEvent.ACTION_UP:
                     if (!multiTouchGesture && viewerScale <= 1.02f) {
-                        float dx = event.getX() - startX;
-                        float dy = event.getY() - startY;
+                        float swipeDx = event.getX() - startX;
+                        float swipeDy = event.getY() - startY;
                         if (gestureAxis == AXIS_HORIZONTAL
-                                && Math.abs(dx) >= minimumSwipeDistance) {
-                            navigateViewer(dx < 0f ? 1 : -1);
+                                && Math.abs(swipeDx) >= minimumSwipeDistance) {
+                            navigateViewer(swipeDx < 0f ? 1 : -1);
                         } else if (gestureAxis == AXIS_VERTICAL
-                                && Math.abs(dy) >= minimumSwipeDistance) {
-                            if (dy > 0f) {
+                                && Math.abs(swipeDy) >= minimumSwipeDistance) {
+                            if (swipeDy > 0f) {
                                 setViewerToolbarVisible(true);
                             } else {
                                 confirmDeleteViewerItem();
                             }
-                        } else if (!moved && Math.abs(dx) < touchSlop
-                                && Math.abs(dy) < touchSlop) {
+                        } else if (!moved && Math.abs(swipeDx) < touchSlop
+                                && Math.abs(swipeDy) < touchSlop) {
                             setViewerToolbarVisible(true);
                         }
                     }
