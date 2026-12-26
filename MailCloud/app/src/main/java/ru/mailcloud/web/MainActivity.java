@@ -3023,6 +3023,21 @@ public class MainActivity extends Activity {
         viewerDeleteDialog = null;
     }
 
+    private boolean toggleViewerVideoPlayback() {
+        if (!BuildConfig.IS_MOBILE || !showingViewer || currentViewer == null
+                || !currentViewer.video || videoPlayer == null) return false;
+
+        if (videoPlayer.getPlaybackState() == Player.STATE_ENDED) {
+            videoPlayer.seekTo(0L);
+            videoPlayer.play();
+        } else if (videoPlayer.getPlayWhenReady()) {
+            videoPlayer.pause();
+        } else {
+            videoPlayer.play();
+        }
+        return true;
+    }
+
     private void setViewerToolbarVisible(boolean visible) {
         if (!showingViewer || viewerToolbar == null) return;
         viewerToolbarVisible = visible;
@@ -5060,8 +5075,8 @@ public class MainActivity extends Activity {
 
     private void toggleRadioPlayback() {
         if (radioPlayRequested || radioLoading || (radioPlayer != null && radioPlayer.isPlaying())) {
+            // Radio audio and slideshow navigation are independent controls.
             stopRadioPlayback();
-            stopSlideshow();
         } else {
             startRadioPlayback();
         }
@@ -5757,7 +5772,13 @@ public class MainActivity extends Activity {
                             }
                         } else if (!moved && Math.abs(swipeDx) < touchSlop
                                 && Math.abs(swipeDy) < touchSlop) {
-                            setViewerToolbarVisible(true);
+                            if (currentViewer != null && currentViewer.video
+                                    && isCenterTap(startX, startY)
+                                    && toggleViewerVideoPlayback()) {
+                                // A center tap on mobile video toggles pause/resume.
+                            } else {
+                                setViewerToolbarVisible(true);
+                            }
                         }
                     }
                     finishGesture();
@@ -5770,6 +5791,13 @@ public class MainActivity extends Activity {
                 default:
                     return true;
             }
+        }
+
+        private boolean isCenterTap(float x, float y) {
+            float width = Math.max(1f, getWidth());
+            float height = Math.max(1f, getHeight());
+            return Math.abs(x - width / 2f) <= width * 0.25f
+                    && Math.abs(y - height / 2f) <= height * 0.25f;
         }
 
         private void applyContentTransform() {
@@ -5818,7 +5846,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.35" : "MailCloud-TV/1.5.43";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.36" : "MailCloud-TV/1.5.44";
     }
 
     private LinearLayout newRoot() {
