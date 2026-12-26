@@ -2536,11 +2536,19 @@ public class MainActivity extends Activity {
 
         if (navigateAdjacentDay(direction)) return;
 
-        Toast.makeText(this,
-                direction > 0
-                        ? "Нет более новых дней с медиа."
-                        : "Нет более ранних дней с медиа.",
-                Toast.LENGTH_SHORT).show();
+        String boundaryMessage;
+        if (sameDayYearsMode) {
+            boundaryMessage = direction > 0
+                    ? "Нет более поздних лет с файлами за " + sameDayDay + " "
+                            + monthName(sameDayMonth) + "."
+                    : "Нет более ранних лет с файлами за " + sameDayDay + " "
+                            + monthName(sameDayMonth) + ".";
+        } else {
+            boundaryMessage = direction > 0
+                    ? "Нет более новых дней с медиа."
+                    : "Нет более ранних дней с медиа.";
+        }
+        Toast.makeText(this, boundaryMessage, Toast.LENGTH_SHORT).show();
     }
 
     private boolean navigateAdjacentDay(int direction) {
@@ -2550,6 +2558,10 @@ public class MainActivity extends Activity {
     private boolean navigateAdjacentDay(int direction, boolean slideshowTransition) {
         if (level != 3 || selectedYear <= 0 || selectedMonth <= 0 || selectedDay <= 0) {
             return false;
+        }
+
+        if (sameDayYearsMode) {
+            return navigateAdjacentSameDayYear(direction, slideshowTransition);
         }
 
         // Use the same local calendar-day key as the calendar and gallery SQL.
@@ -2571,6 +2583,30 @@ public class MainActivity extends Activity {
         if (media.isEmpty()) return false;
         // Forward opens the first (oldest) item of the next day. Backward opens
         // the last (newest) item of the previous day to preserve time direction.
+        slideshowTransitionPending = slideshowTransition && slideshowActive;
+        WebDavClient.MediaFile boundaryItem = direction > 0
+                ? media.get(0) : media.get(media.size() - 1);
+        openViewer(boundaryItem);
+        return true;
+    }
+
+    private boolean navigateAdjacentSameDayYear(int direction, boolean slideshowTransition) {
+        if (sameDayMonth <= 0 || sameDayDay <= 0 || selectedYear <= 0) return false;
+
+        int adjacentYear = indexDatabase.getAdjacentSameDayYear(
+                sameDayMonth, sameDayDay, selectedYear, filter, direction < 0);
+        if (adjacentYear <= 0) return false;
+
+        selectedYear = adjacentYear;
+        selectedMonth = sameDayMonth;
+        selectedDay = sameDayDay;
+        level = 3;
+        mediaPage = 0;
+        loadMediaPage();
+        if (media.isEmpty()) return false;
+
+        // Files within each date are ordered oldest-first. Moving forward starts
+        // at the first file of the next matching year; moving backward at its last.
         slideshowTransitionPending = slideshowTransition && slideshowActive;
         WebDavClient.MediaFile boundaryItem = direction > 0
                 ? media.get(0) : media.get(media.size() - 1);
@@ -3926,6 +3962,14 @@ public class MainActivity extends Activity {
         }
 
         if (navigateAdjacentDay(1, true)) return;
+
+        if (sameDayYearsMode) {
+            stopSlideshow();
+            Toast.makeText(this,
+                    "В этот день больше нет файлов за последующие годы.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
 
         long earliest = indexDatabase.getEarliestTimestamp(filter);
         if (earliest > 0L) {
