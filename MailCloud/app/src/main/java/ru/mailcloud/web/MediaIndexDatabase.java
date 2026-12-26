@@ -354,6 +354,23 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 new String[]{String.valueOf(year), String.format(java.util.Locale.US, "%02d", month)}, "ASC");
     }
 
+    synchronized LinkedHashMap<Integer, Long> getSameDayYearCounts(
+            int month, int day, String filter) {
+        String yearExpression =
+                "CAST(strftime('%Y', (" + DATE_EXPRESSION + ") / 1000, 'unixepoch', 'localtime') AS INTEGER)";
+        String monthExpression =
+                "CAST(strftime('%m', (" + DATE_EXPRESSION + ") / 1000, 'unixepoch', 'localtime') AS INTEGER)";
+        String dayExpression =
+                "CAST(strftime('%d', (" + DATE_EXPRESSION + ") / 1000, 'unixepoch', 'localtime') AS INTEGER)";
+        String where = filterWhere(filter) + " AND " + monthExpression + " = ? AND "
+                + dayExpression + " = ?";
+        String[] args = new String[]{
+                String.format(java.util.Locale.US, "%02d", month),
+                String.format(java.util.Locale.US, "%02d", day)
+        };
+        return groupedCounts(yearExpression, where, args, "DESC");
+    }
+
     synchronized long getAdjacentDayTimestamp(int year, int month, int day,
                                                String filter, boolean older) {
         String dayAggregate = older ? "MAX" : "MIN";

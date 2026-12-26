@@ -263,6 +263,9 @@ public class MainActivity extends Activity {
     private boolean cloudFolderLoading;
     private long cloudFolderRequestToken;
     private int level = 0;
+    private boolean sameDayYearsMode;
+    private int sameDayMonth;
+    private int sameDayDay;
     private int selectedYear;
     private int selectedMonth;
     private int selectedDay;
@@ -686,6 +689,7 @@ public class MainActivity extends Activity {
     }
 
     private void showLatestDay() {
+        sameDayYearsMode = false;
         if (folderNavigationMode && client != null) {
             currentFolderUrl = client.rootUrl();
             currentFolderName = "Облако Mail.ru";
@@ -826,7 +830,7 @@ public class MainActivity extends Activity {
     }
 
     private void persistGalleryPosition() {
-        if (folderNavigationMode) return;
+        if (folderNavigationMode || level == 6) return;
         if (galleryScrollView != null && level == 3) {
             galleryScrollY = galleryScrollView.getScrollY();
         }
@@ -915,6 +919,14 @@ public class MainActivity extends Activity {
         bar.addView(navigationMode, modeLp);
         navigationMode.setOnClickListener(v -> toggleNavigationMode());
 
+        if (!folderNavigationMode) {
+            TextView sameDay = toolbarIconAction("📅", "В этот день", 18, false);
+            LinearLayout.LayoutParams sameDayLp = new LinearLayout.LayoutParams(dp(42), dp(40));
+            sameDayLp.leftMargin = dp(6);
+            bar.addView(sameDay, sameDayLp);
+            sameDay.setOnClickListener(v -> openSameDay());
+        }
+
         TextView settings = toolbarIconAction("⚙", "Настройки", 18, false);
         LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(dp(42), dp(40));
         settingsLp.leftMargin = dp(6);
@@ -968,6 +980,12 @@ public class MainActivity extends Activity {
                 folderNavigationMode ? "Перейти к годам" : "Перейти к папкам", false);
         addMobileToolbarIcon(actions, navigationMode, false);
         navigationMode.setOnClickListener(v -> toggleNavigationMode());
+
+        if (!folderNavigationMode) {
+            TextView sameDay = mobileToolbarIcon("📅", "В этот день", false);
+            addMobileToolbarIcon(actions, sameDay, false);
+            sameDay.setOnClickListener(v -> openSameDay());
+        }
 
         TextView settings = mobileToolbarIcon("⚙", "Настройки", false);
         addMobileToolbarIcon(actions, settings, false);
@@ -1089,10 +1107,29 @@ public class MainActivity extends Activity {
         return view;
     }
 
+    private void openSameDay() {
+        Calendar today = Calendar.getInstance();
+        sameDayMonth = today.get(Calendar.MONTH) + 1;
+        sameDayDay = today.get(Calendar.DAY_OF_MONTH);
+        selectedMonth = sameDayMonth;
+        selectedDay = sameDayDay;
+        sameDayYearsMode = true;
+        selected.clear();
+        mediaPage = 0;
+        galleryFocusUrl = null;
+        galleryScrollY = 0;
+        level = 6;
+        showCalendar();
+    }
+
     private void renderCalendarLevel() {
         content.removeAllViews();
         if (folderNavigationMode) {
             renderCloudFolderContents();
+            return;
+        }
+        if (level == 6) {
+            renderSameDayYears();
             return;
         }
         if (level == 0 || level == 3) renderUndatedEntry();
@@ -1100,6 +1137,47 @@ public class MainActivity extends Activity {
         else if (level == 1) renderMonths(indexDatabase.getMonthCounts(selectedYear, filter));
         else if (level == 2) renderDays(indexDatabase.getDayCounts(selectedYear, selectedMonth, filter));
         else renderMedia();
+    }
+
+    private void renderSameDayYears() {
+        String dateLabel = sameDayDay + " " + monthName(sameDayMonth);
+        TextView heading = text("Снимки на " + dateLabel + " из разных лет",
+                BuildConfig.IS_MOBILE ? 15 : 18, MUTED, true);
+        LinearLayout.LayoutParams headingLp = matchWrap();
+        headingLp.bottomMargin = dp(10);
+        content.addView(heading, headingLp);
+
+        Map<Integer, Long> yearCounts =
+                indexDatabase.getSameDayYearCounts(sameDayMonth, sameDayDay, filter);
+        ArrayList<View> cards = new ArrayList<>();
+        for (Map.Entry<Integer, Long> entry : yearCounts.entrySet()) {
+            final int year = entry.getKey();
+            long count = entry.getValue();
+            TextView card = calendarCard(
+                    sameDayDay + " " + monthName(sameDayMonth) + " " + year + " года",
+                    count + " файлов • открыть");
+            card.setOnClickListener(v -> {
+                selected.clear();
+                selectedYear = year;
+                selectedMonth = sameDayMonth;
+                selectedDay = sameDayDay;
+                sameDayYearsMode = true;
+                level = 3;
+                mediaPage = 0;
+                galleryFocusUrl = null;
+                galleryScrollY = 0;
+                showCalendar();
+            });
+            cards.add(card);
+        }
+
+        if (cards.isEmpty()) {
+            content.addView(text("На " + dateLabel +
+                    " в архиве нет фотографий или видео за другие годы.",
+                    17, MUTED, false));
+        } else {
+            addGrid(cards, BuildConfig.IS_MOBILE ? 2 : 3, false);
+        }
     }
 
     private void renderCloudFolderContents() {
@@ -1259,6 +1337,7 @@ public class MainActivity extends Activity {
 
     private void toggleNavigationMode() {
         if (client == null) return;
+        sameDayYearsMode = false;
         folderNavigationMode = !folderNavigationMode;
         getPreferences(Context.MODE_PRIVATE).edit()
                 .putBoolean("folder_navigation_mode", folderNavigationMode)
@@ -4058,6 +4137,23 @@ public class MainActivity extends Activity {
 
     private void navigateCalendarBack() {
         selected.clear();
+        if (!folderNavigationMode && level == 3 && sameDayYearsMode) {
+            selectedMonth = sameDayMonth;
+            selectedDay = sameDayDay;
+            level = 6;
+            mediaPage = 0;
+            galleryFocusUrl = null;
+            galleryScrollY = 0;
+            showCalendar();
+            return;
+        }
+        if (!folderNavigationMode && level == 6) {
+            sameDayYearsMode = false;
+            level = 0;
+            mediaPage = 0;
+            showCalendar();
+            return;
+        }
         if (folderNavigationMode) {
             cloudFolderRequestToken++;
             cloudFolderLoading = false;
@@ -4090,6 +4186,7 @@ public class MainActivity extends Activity {
         if (folderNavigationMode) {
             return level == 0 ? "Облако Mail.ru" : currentFolderName;
         }
+        if (level == 6) return "В этот день";
         if (level == 0) return "Облако Mail.ru";
         if (level == 4) return "Без даты";
         if (level == 1) return String.valueOf(selectedYear);
