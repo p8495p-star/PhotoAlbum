@@ -285,6 +285,10 @@ public class MainActivity extends Activity {
     private final ArrayList<String> folderNameHistory = new ArrayList<>();
     private final ArrayList<String> autoUploadPickerUrlHistory = new ArrayList<>();
     private final ArrayList<String> autoUploadPickerPathHistory = new ArrayList<>();
+    private String galleryFolderUrl = "";
+    private String galleryFolderName = "Все папки";
+    private final ArrayList<String> galleryFolderPickerUrlHistory = new ArrayList<>();
+    private final ArrayList<String> galleryFolderPickerPathHistory = new ArrayList<>();
     private final ArrayList<WebDavClient.CloudEntry> cloudFolderEntries = new ArrayList<>();
     private final ArrayList<WebDavClient.MediaFile> cloudFolderMedia = new ArrayList<>();
     private String loadedCloudFolderUrl;
@@ -343,6 +347,11 @@ public class MainActivity extends Activity {
                     View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         }
         indexDatabase = new MediaIndexDatabase(this);
+        galleryFolderUrl = getPreferences(Context.MODE_PRIVATE)
+                .getString("gallery_folder_url", "");
+        galleryFolderName = getPreferences(Context.MODE_PRIVATE)
+                .getString("gallery_folder_name", "Все папки");
+        indexDatabase.setFolderScope(galleryFolderUrl);
         folderNavigationMode = getPreferences(Context.MODE_PRIVATE)
                 .getBoolean("folder_navigation_mode", false);
         radioStationIndex = getPreferences(Context.MODE_PRIVATE).getInt("radio_index", 0);
@@ -1000,7 +1009,8 @@ public class MainActivity extends Activity {
             back.setOnClickListener(v -> navigateCalendarBack());
         }
 
-        TextView title = text(level == 0 ? "Облако Mail.ru" : levelTitle(),
+        TextView title = text(level == 0 && !folderNavigationMode
+                        ? galleryFolderName : levelTitle(),
                 18, TEXT, true);
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -2037,7 +2047,10 @@ public class MainActivity extends Activity {
     private void renderYears(Map<Integer, Long> counts) {
         if (counts.isEmpty()) {
             if (indexDatabase.countUndatedFiles(filter) <= 0L) {
-                content.addView(text("В облаке пока нет медиафайлов.", 18, MUTED, false));
+                String emptyMessage = galleryFolderUrl.isEmpty()
+                        ? "В облаке пока нет медиафайлов."
+                        : "В папке «" + galleryFolderName + "» нет медиафайлов.";
+                content.addView(text(emptyMessage, 18, MUTED, false));
             }
             return;
         }
@@ -3474,13 +3487,14 @@ public class MainActivity extends Activity {
         actions.add("Поиск дублей");
         actions.add("Проверить обновления приложения");
         actions.add("Обновить список");
+        actions.add("Папка галереи");
         if (BuildConfig.IS_MOBILE) actions.add("Автозагрузка файлов");
 
         // Date tools stay available in both calendar and cloud-folder modes.
         // When nothing is selected, an opened viewer item is used as the target.
         actions.add("Установить дату съёмки из даты создания файла");
         actions.add("Изменить год, месяц и день вручную");
-        final int dateToolsStartIndex = BuildConfig.IS_MOBILE ? 4 : 3;
+        final int dateToolsStartIndex = BuildConfig.IS_MOBILE ? 5 : 4;
 
         new AlertDialog.Builder(this)
                 .setTitle("Настройки")
@@ -3498,7 +3512,11 @@ public class MainActivity extends Activity {
                         else startRefresh();
                         return;
                     }
-                    if (BuildConfig.IS_MOBILE && which == 3) {
+                    if (which == 3) {
+                        beginGalleryFolderPicker();
+                        return;
+                    }
+                    if (BuildConfig.IS_MOBILE && which == 4) {
                         showAutoUploadSettingsDialog();
                         return;
                     }
@@ -3514,6 +3532,133 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("Закрыть", null)
                 .show();
+    }
+
+    private void beginGalleryFolderPicker() {
+        if (client == null) {
+            Toast.makeText(this, "Сначала подключи облако Mail.ru.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        galleryFolderPickerUrlHistory.clear();
+        galleryFolderPickerPathHistory.clear();
+        showGalleryFolderPicker(client.rootUrl(), "Все папки");
+    }
+
+    private void showGalleryFolderPicker(String folderUrl, String folderPath) {
+        if (client == null) return;
+        showProgress("Получаю список папок…");
+        worker.execute(() -> {
+            ArrayList<WebDavClient.CloudEntry> entries;
+            try {
+                entries = client.listFolder(folderUrl);
+            } catch (Exception exception) {
+                String message = exception.getMessage();
+                runOnUiThread(() -> {
+                    if (!isFinishing()) {
+                        showCalendar();
+                        Toast.makeText(this, "Не удалось получить список папок: "
+                                + (message == null ? "ошибка WebDAV" : message),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+                return;
+            }
+
+            ArrayList<WebDavClient.CloudEntry> directories = new ArrayList<>();
+            for (WebDavClient.CloudEntry entry : entries) {
+                if (entry.directory) directories.add(entry);
+            }
+
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                ArrayList<String> labels = new ArrayList<>();
+                labels.add(folderUrl.equals(client.rootUrl())
+                        ? "Использовать все папки облака"
+                        : "Использовать только «" + folderPath + "»");
+                boolean canGoUp = !galleryFolderPickerUrlHistory.isEmpty();
+                if (canGoUp) labels.add("⬆ Назад");
+                for (WebDavClient.CloudEntry directory : directories) {
+                    labels.add("📁 " + directory.name);
+                }
+
+                final int directoryStart = canGoUp ? 2 : 1;
+                AlertDialog dialog = new AlertDialog.Builder(this)
+                        .setTitle("Папка для календарной галереи")
+                        .setItems(labels.toArray(new String[0]), (dialogInterface, which) -> {
+                            if (which == 0) {
+                                applyGalleryFolderScope(
+                                        folderUrl.equals(client.rootUrl()) ? "" : folderUrl,
+                                        folderUrl.equals(client.rootUrl()) ? "Все папки" : folderPath);
+                                return;
+                            }
+                            if (which == 1 && canGoUp) {
+                                int last = galleryFolderPickerUrlHistory.size() - 1;
+                                String parentUrl = galleryFolderPickerUrlHistory.remove(last);
+                                String parentPath = galleryFolderPickerPathHistory.remove(last);
+                                showGalleryFolderPicker(parentUrl, parentPath);
+                                return;
+                            }
+                            int index = which - directoryStart;
+                            if (index >= 0 && index < directories.size()) {
+                                WebDavClient.CloudEntry selectedFolder = directories.get(index);
+                                galleryFolderPickerUrlHistory.add(folderUrl);
+                                galleryFolderPickerPathHistory.add(folderPath);
+                                showGalleryFolderPicker(
+                                        selectedFolder.url,
+                                        "Все папки".equals(folderPath)
+                                                ? selectedFolder.name
+                                                : folderPath + " / " + selectedFolder.name);
+                            }
+                        })
+                        .setNegativeButton("Отмена", (dialogInterface, which) -> showCalendar())
+                        .create();
+                dialog.setOnCancelListener(ignored -> showCalendar());
+                dialog.show();
+            });
+        });
+    }
+
+    private void applyGalleryFolderScope(String folderUrl, String folderName) {
+        String normalizedUrl = folderUrl == null ? "" : folderUrl.trim();
+        if (!normalizedUrl.isEmpty() && !normalizedUrl.endsWith("/")) {
+            normalizedUrl += "/";
+        }
+        galleryFolderUrl = normalizedUrl;
+        galleryFolderName = folderName == null || folderName.trim().isEmpty()
+                ? "Все папки" : folderName.trim();
+        indexDatabase.setFolderScope(galleryFolderUrl);
+        folderNavigationMode = false;
+        currentFolderUrl = null;
+        folderUrlHistory.clear();
+        folderNameHistory.clear();
+        cloudFolderEntries.clear();
+        cloudFolderMedia.clear();
+        loadedCloudFolderUrl = null;
+        cloudFolderLoading = false;
+        cloudFolderRequestToken++;
+        getPreferences(Context.MODE_PRIVATE).edit()
+                .putBoolean("folder_navigation_mode", false)
+                .putString("gallery_folder_url", galleryFolderUrl)
+                .putString("gallery_folder_name", galleryFolderName)
+                // A remembered day from another folder must not be restored.
+                .putInt("last_gallery_year", 0)
+                .remove("last_gallery_focus_url")
+                .putInt("last_gallery_page", 0)
+                .putInt("last_gallery_scroll_y", 0)
+                .apply();
+
+        selected.clear();
+        filter = "all";
+        sameDayYearsMode = false;
+        level = 0;
+        mediaPage = 0;
+        galleryFocusUrl = null;
+        galleryScrollY = 0;
+        showLatestDay();
+        Toast.makeText(this,
+                "Галерея: " + galleryFolderName,
+                Toast.LENGTH_SHORT).show();
     }
 
     private void showAutoUploadSettingsDialog() {
@@ -5359,7 +5504,7 @@ public class MainActivity extends Activity {
             return level == 0 ? "Облако Mail.ru" : currentFolderName;
         }
         if (level == 6) return "В этот день";
-        if (level == 0) return "Облако Mail.ru";
+        if (level == 0) return galleryFolderName;
         if (level == 4) return "Без даты";
         if (level == 1) return String.valueOf(selectedYear);
         if (level == 2) return selectedYear + " • " + monthName(selectedMonth);
@@ -5673,7 +5818,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.33" : "MailCloud-TV/1.5.42";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.34" : "MailCloud-TV/1.5.42";
     }
 
     private LinearLayout newRoot() {

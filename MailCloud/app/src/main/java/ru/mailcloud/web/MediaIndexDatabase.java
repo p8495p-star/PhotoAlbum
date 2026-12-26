@@ -22,9 +22,42 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             "strftime('%Y-%m-%d', (" + DATE_EXPRESSION +
                     ") / 1000, 'unixepoch', 'localtime')";
 
+    // Empty means the complete archive. A non-empty value scopes calendar
+    // queries to one WebDAV folder and all folders below it.
+    private String folderScopeUrl;
+
     MediaIndexDatabase(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
         setWriteAheadLoggingEnabled(true);
+    }
+
+    synchronized void setFolderScope(String folderUrl) {
+        String normalized = folderUrl == null ? "" : folderUrl.trim();
+        if (normalized.isEmpty()) {
+            folderScopeUrl = null;
+            return;
+        }
+        folderScopeUrl = normalized.endsWith("/") ? normalized : normalized + "/";
+    }
+
+    private String folderScopeWhere() {
+        return folderScopeUrl == null ? "" : " AND substr(url, 1, ?) = ?";
+    }
+
+    private String[] withFolderScopeArgs(String[] args) {
+        return withFolderScopeArgs(args, 1);
+    }
+
+    private String[] withFolderScopeArgs(String[] args, int repetitions) {
+        if (folderScopeUrl == null || repetitions <= 0) return args;
+        int originalLength = args == null ? 0 : args.length;
+        String[] result = new String[originalLength + repetitions * 2];
+        if (originalLength > 0) System.arraycopy(args, 0, result, 0, originalLength);
+        for (int i = 0; i < repetitions; i++) {
+            result[originalLength + i * 2] = String.valueOf(folderScopeUrl.length());
+            result[originalLength + i * 2 + 1] = folderScopeUrl;
+        }
+        return result;
     }
 
     @Override
@@ -299,7 +332,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     synchronized long countUndatedFiles(String filter) {
         return queryLong(getReadableDatabase(),
                 "SELECT COUNT(*) FROM " + TABLE_MEDIA + " WHERE " +
-                        filterWhere(filter) + " AND " + DATE_EXPRESSION + " <= 0", null);
+                        filterWhere(filter) + " AND " + DATE_EXPRESSION + " <= 0"
+                        + folderScopeWhere(), withFolderScopeArgs(null));
     }
 
     synchronized ArrayList<WebDavClient.MediaFile> loadUndatedFiles(
@@ -307,9 +341,10 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
         String sql = "SELECT url, name, is_video, size, modified_at, date_taken, created_at, date_source FROM " +
                 TABLE_MEDIA + " WHERE " + filterWhere(filter) + " AND " + DATE_EXPRESSION +
-                " <= 0 ORDER BY name COLLATE NOCASE ASC, url ASC LIMIT ? OFFSET ?";
+                " <= 0" + folderScopeWhere()
+                + " ORDER BY name COLLATE NOCASE ASC, url ASC LIMIT ? OFFSET ?";
         try (Cursor cursor = getReadableDatabase().rawQuery(sql,
-                new String[]{String.valueOf(limit), String.valueOf(offset)})) {
+                withFolderScopeArgs(new String[]{String.valueOf(limit), String.valueOf(offset)}))) {
             while (cursor.moveToNext()) items.add(mediaFileFromCursor(cursor));
         }
         return items;
@@ -318,7 +353,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     synchronized long getLatestTimestamp(String filter) {
         return queryLong(getReadableDatabase(),
                 "SELECT COALESCE(MAX(" + DATE_EXPRESSION + "), 0) FROM " + TABLE_MEDIA +
-                        " WHERE " + filterWhere(filter), null);
+                        " WHERE " + filterWhere(filter) + folderScopeWhere(),
+                withFolderScopeArgs(null));
     }
 
     synchronized long getLatestModifiedTimestamp(String filter) {
@@ -330,7 +366,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     synchronized long getEarliestTimestamp(String filter) {
         return queryLong(getReadableDatabase(),
                 "SELECT COALESCE(MIN(" + DATE_EXPRESSION + "), 0) FROM " + TABLE_MEDIA +
-                        " WHERE " + filterWhere(filter) + " AND " + DATE_EXPRESSION + " > 0", null);
+                        " WHERE " + filterWhere(filter) + " AND " + DATE_EXPRESSION + " > 0"
+                        + folderScopeWhere(), withFolderScopeArgs(null));
     }
 
     synchronized LinkedHashMap<Integer, Long> getYearCounts(String filter) {
@@ -383,7 +420,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         String aggregate = older ? "MAX" : "MIN";
         String where = filterWhere(filter) + " AND " + DATE_EXPRESSION + " > 0 AND "
                 + monthExpression + " = ? AND " + dayExpression + " = ? AND "
-                + yearExpression + " " + comparison + " ?";
+                + yearExpression + " " + comparison + " ?" + folderScopeWhere();
         String sql = "SELECT COALESCE(" + aggregate + "(" + yearExpression + "), 0) FROM "
                 + TABLE_MEDIA + " WHERE " + where;
         String[] args = new String[]{
@@ -391,7 +428,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 String.format(java.util.Locale.US, "%02d", day),
                 String.valueOf(year)
         };
-        return (int) queryLong(getReadableDatabase(), sql, args);
+        return (int) queryLong(getReadableDatabase(), sql, withFolderScopeArgs(args));
     }
 
     synchronized long getAdjacentDayTimestamp(int year, int month, int day,
@@ -408,8 +445,10 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 DATE_EXPRESSION + " > 0 AND " + DATE_KEY_EXPRESSION + " = (" +
                 "SELECT " + dayAggregate + "(" + DATE_KEY_EXPRESSION + ") FROM " + TABLE_MEDIA +
                 " WHERE " + filterWhere(filter) + " AND " + DATE_EXPRESSION + " > 0 AND " +
-                DATE_KEY_EXPRESSION + " " + comparison + " ?)";
-        return queryLong(getReadableDatabase(), sql, new String[]{currentDate});
+                DATE_KEY_EXPRESSION + " " + comparison + " ?"
+                + folderScopeWhere() + ")" + folderScopeWhere();
+        return queryLong(getReadableDatabase(), sql,
+                withFolderScopeArgs(new String[]{currentDate}, 2));
     }
 
     private static String dateKey(int year, int month, int day) {
@@ -418,19 +457,19 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
 
     synchronized long countFilesForDay(int year, int month, int day, String filter) {
         String where = filterWhere(filter) + " AND " + DATE_EXPRESSION +
-                " > 0 AND " + DATE_KEY_EXPRESSION + " = ?";
+                " > 0 AND " + DATE_KEY_EXPRESSION + " = ?" + folderScopeWhere();
         return queryLong(getReadableDatabase(),
                 "SELECT COUNT(*) FROM " + TABLE_MEDIA + " WHERE " + where,
-                new String[]{dateKey(year, month, day)});
+                withFolderScopeArgs(new String[]{dateKey(year, month, day)}));
     }
 
     synchronized ArrayList<WebDavClient.MediaFile> loadFilesForDay(
             int year, int month, int day, String filter, int limit, long offset) {
         ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
         String where = filterWhere(filter) + " AND " + DATE_EXPRESSION +
-                " > 0 AND " + DATE_KEY_EXPRESSION + " = ?";
-        String[] args = new String[]{dateKey(year, month, day),
-                String.valueOf(limit), String.valueOf(offset)};
+                " > 0 AND " + DATE_KEY_EXPRESSION + " = ?" + folderScopeWhere();
+        String[] args = withFolderScopeArgs(new String[]{dateKey(year, month, day),
+                String.valueOf(limit), String.valueOf(offset)});
         String sql = "SELECT url, name, is_video, size, modified_at, date_taken, created_at, date_source FROM " +
                 TABLE_MEDIA + " WHERE " + where + " ORDER BY " + DATE_EXPRESSION +
                 " ASC, name COLLATE NOCASE ASC, url ASC LIMIT ? OFFSET ?";
@@ -442,19 +481,19 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
 
     synchronized long countFiles(long from, long to, String filter) {
         String where = filterWhere(filter) + " AND " + DATE_EXPRESSION + " >= ? AND " +
-                DATE_EXPRESSION + " < ?";
+                DATE_EXPRESSION + " < ?" + folderScopeWhere();
         return queryLong(getReadableDatabase(),
                 "SELECT COUNT(*) FROM " + TABLE_MEDIA + " WHERE " + where,
-                new String[]{String.valueOf(from), String.valueOf(to)});
+                withFolderScopeArgs(new String[]{String.valueOf(from), String.valueOf(to)}));
     }
 
     synchronized ArrayList<WebDavClient.MediaFile> loadFiles(long from, long to, String filter,
                                                               int limit, long offset) {
         ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
         String where = filterWhere(filter) + " AND " + DATE_EXPRESSION + " >= ? AND " +
-                DATE_EXPRESSION + " < ?";
-        String[] args = new String[]{String.valueOf(from), String.valueOf(to),
-                String.valueOf(limit), String.valueOf(offset)};
+                DATE_EXPRESSION + " < ?" + folderScopeWhere();
+        String[] args = withFolderScopeArgs(new String[]{String.valueOf(from), String.valueOf(to),
+                String.valueOf(limit), String.valueOf(offset)});
         String sql = "SELECT url, name, is_video, size, modified_at, date_taken, created_at, date_source FROM " + TABLE_MEDIA +
                 " WHERE " + where + " ORDER BY " + DATE_EXPRESSION +
                 " ASC, name COLLATE NOCASE ASC, url ASC LIMIT ? OFFSET ?";
@@ -471,8 +510,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         for (String url : urls) {
             try (Cursor cursor = db.rawQuery(
                     "SELECT url, name, is_video, size, modified_at, date_taken, created_at, date_source FROM " +
-                            TABLE_MEDIA + " WHERE url = ?",
-                    new String[]{url})) {
+                            TABLE_MEDIA + " WHERE url = ?" + folderScopeWhere(),
+                    withFolderScopeArgs(new String[]{url}))) {
                 if (cursor.moveToFirst()) items.add(mediaFileFromCursor(cursor));
             }
         }
@@ -552,9 +591,9 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                                                        String[] args, String direction) {
         LinkedHashMap<Integer, Long> counts = new LinkedHashMap<>();
         String sql = "SELECT " + expression + " AS bucket, COUNT(*) FROM " + TABLE_MEDIA +
-                " WHERE " + where + " AND " + DATE_EXPRESSION + " > 0" +
+                " WHERE " + where + folderScopeWhere() + " AND " + DATE_EXPRESSION + " > 0" +
                 " GROUP BY bucket ORDER BY bucket " + direction;
-        try (Cursor cursor = getReadableDatabase().rawQuery(sql, args)) {
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, withFolderScopeArgs(args))) {
             while (cursor.moveToNext()) {
                 int bucket = cursor.getInt(0);
                 long count = cursor.getLong(1);
