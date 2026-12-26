@@ -2607,9 +2607,7 @@ public class MainActivity extends Activity {
             page.addView(bar);
         }
 
-        viewerMediaContainer = BuildConfig.IS_MOBILE
-                ? new ViewerGestureFrameLayout(this)
-                : new FrameLayout(this);
+        viewerMediaContainer = new FrameLayout(this);
         viewerMediaContainer.setBackgroundColor(Color.BLACK);
         page.addView(viewerMediaContainer, new LinearLayout.LayoutParams(-1, 0, 1));
 
@@ -2674,6 +2672,14 @@ public class MainActivity extends Activity {
 
         if (previousFrame != null && !previousFrame.isRecycled()) {
             showViewerTransitionOverlay(previousFrame);
+        }
+        if (BuildConfig.IS_MOBILE) {
+            // Put a dedicated touch layer above PlayerView/TextureView. PlayerView can
+            // request that its parent not intercept motion events, so the container
+            // itself is not a reliable place to implement swipe and pinch gestures.
+            ViewerGestureOverlay gestureOverlay = new ViewerGestureOverlay(this);
+            viewerMediaContainer.addView(gestureOverlay,
+                    new FrameLayout.LayoutParams(-1, -1));
         }
         root.addView(page, new LinearLayout.LayoutParams(-1, -1));
         if (viewerMediaContainer != null) {
@@ -5444,139 +5450,225 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Mobile viewer gestures: one finger changes the current item; two fingers
-     * zoom the photo or video. TV remote input remains unchanged.
+     * Dedicated touch surface above the media renderer.
+     *
+     * At 1x, a horizontal one-finger swipe navigates between media items.
+     * A pinch zooms the image/video; while zoomed, one finger pans the media.
+     * Navigation stays disabled for the entire multi-touch gesture and for all
+     * later one-finger drags until the scale has returned to 1x.
      */
-    private final class ViewerGestureFrameLayout extends FrameLayout {
+    private final class ViewerGestureOverlay extends View {
         private static final int AXIS_NONE = 0;
         private static final int AXIS_HORIZONTAL = 1;
         private static final int AXIS_VERTICAL = 2;
-        private static final int AXIS_PINCH = 3;
 
+        private final float touchSlop;
         private final float minimumSwipeDistance;
         private final ScaleGestureDetector scaleDetector;
+
         private float startX;
         private float startY;
-        private int gestureAxis = AXIS_NONE;
+        private float lastX;
+        private float lastY;
         private float viewerScale = 1f;
+        private float translationX;
+        private float translationY;
+        private int gestureAxis = AXIS_NONE;
+        private boolean multiTouchGesture;
+        private boolean moved;
 
-        ViewerGestureFrameLayout(Context context) {
+        ViewerGestureOverlay(Context context) {
             super(context);
-            float touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
-            minimumSwipeDistance = Math.max(dp(52), touchSlop * 3f);
+            setClickable(true);
+            setFocusable(false);
+            setBackgroundColor(Color.TRANSPARENT);
+
+            ViewConfiguration configuration = ViewConfiguration.get(context);
+            touchSlop = configuration.getScaledTouchSlop();
+            minimumSwipeDistance = Math.max(dp(48), touchSlop * 4f);
+
             scaleDetector = new ScaleGestureDetector(context,
                     new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                         @Override
                         public boolean onScale(ScaleGestureDetector detector) {
-                            if (!showingViewer || viewerContent == null) return false;
-                            viewerScale = Math.max(1f, Math.min(5f,
-                                    viewerScale * detector.getScaleFactor()));
-                            viewerContent.setScaleX(viewerScale);
-                            viewerContent.setScaleY(viewerScale);
+                            if (!showingViewer || viewerContent == null
+                                    || viewerContent.getWidth() <= 0
+                                    || viewerContent.getHeight() <= 0) return false;
+
+                            float oldScale = viewerScale;
+                            float requestedScale = oldScale * detector.getScaleFactor();
+                            float newScale = Math.max(1f, Math.min(5f, requestedScale));
+                            if (Math.abs(newScale - oldScale) < 0.0001f) return true;
+
+                            float factor = newScale / oldScale;
+                            float focusX = detector.getFocusX() - viewerContent.getLeft();
+                            float focusY = detector.getFocusY() - viewerContent.getTop();
+                            float centerX = viewerContent.getWidth() / 2f;
+                            float centerY = viewerContent.getHeight() / 2f;
+
+                            // Keep the content point under the fingers stationary while zooming.
+                            translationX = focusX - centerX
+                                    - (focusX - centerX - translationX) * factor;
+                            translationY = focusY - centerY
+                                    - (focusY - centerY - translationY) * factor;
+                            viewerScale = newScale;
+
+                            if (viewerScale <= 1.02f) {
+                                resetContentTransform();
+                            } else {
+                                applyContentTransform();
+                            }
+                            moved = true;
                             return true;
                         }
 
                         @Override
                         public void onScaleEnd(ScaleGestureDetector detector) {
-                            if (viewerScale < 1.03f) {
-                                viewerScale = 1f;
-                                if (viewerContent != null) {
-                                    viewerContent.setScaleX(1f);
-                                    viewerContent.setScaleY(1f);
-                                }
-                            }
+                            if (viewerScale <= 1.02f) resetContentTransform();
                         }
                     });
-        }
-
-        @Override
-        public boolean dispatchTouchEvent(MotionEvent event) {
-            if (BuildConfig.IS_MOBILE && showingViewer) scaleDetector.onTouchEvent(event);
-            return super.dispatchTouchEvent(event);
-        }
-
-        @Override
-        public boolean onInterceptTouchEvent(MotionEvent event) {
-            if (!BuildConfig.IS_MOBILE || !showingViewer) return false;
-
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    startX = event.getX();
-                    startY = event.getY();
-                    gestureAxis = AXIS_NONE;
-                    return false;
-                case MotionEvent.ACTION_POINTER_DOWN:
-                    if (event.getPointerCount() >= 2) {
-                        gestureAxis = AXIS_PINCH;
-                        return true;
-                    }
-                    return false;
-                case MotionEvent.ACTION_MOVE:
-                    if (event.getPointerCount() >= 2) {
-                        gestureAxis = AXIS_PINCH;
-                        return true;
-                    }
-                    if (gestureAxis == AXIS_NONE) {
-                        float dx = event.getX() - startX;
-                        float dy = event.getY() - startY;
-                        float absX = Math.abs(dx);
-                        float absY = Math.abs(dy);
-                        if (absX >= minimumSwipeDistance && absX > absY * 1.2f) {
-                            gestureAxis = AXIS_HORIZONTAL;
-                        } else if (absY >= minimumSwipeDistance && absY > absX * 1.2f) {
-                            gestureAxis = AXIS_VERTICAL;
-                        }
-                    }
-                    return gestureAxis != AXIS_NONE;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    return gestureAxis != AXIS_NONE;
-                default:
-                    return gestureAxis != AXIS_NONE;
-            }
+            scaleDetector.setQuickScaleEnabled(false);
         }
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
-            if (!BuildConfig.IS_MOBILE) return super.onTouchEvent(event);
-            if (gestureAxis == AXIS_PINCH) {
-                if (event.getActionMasked() == MotionEvent.ACTION_UP
-                        || event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
-                    resetGesture();
-                }
-                return true;
+            if (!BuildConfig.IS_MOBILE || !showingViewer || viewerContent == null) {
+                return false;
             }
+
+            // The overlay is the actual touch target, so the player cannot steal
+            // events or disallow the parent from seeing them.
+            scaleDetector.onTouchEvent(event);
+
             switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    startX = lastX = event.getX();
+                    startY = lastY = event.getY();
+                    gestureAxis = AXIS_NONE;
+                    multiTouchGesture = false;
+                    moved = false;
+                    return true;
+
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    multiTouchGesture = true;
+                    gestureAxis = AXIS_NONE;
+                    moved = true;
+                    return true;
+
                 case MotionEvent.ACTION_MOVE:
-                    return gestureAxis != AXIS_NONE;
-                case MotionEvent.ACTION_UP:
-                    if (gestureAxis != AXIS_NONE) {
-                        float dx = event.getX() - startX;
-                        float dy = event.getY() - startY;
-                        int axis = gestureAxis;
-                        resetGesture();
-                        if (axis == AXIS_HORIZONTAL) {
-                            navigateViewer(dx < 0 ? 1 : -1);
-                        } else if (dy > 0) {
-                            setViewerToolbarVisible(true);
-                        } else {
-                            confirmDeleteViewerItem();
-                        }
+                    if (event.getPointerCount() > 1 || multiTouchGesture) {
+                        multiTouchGesture = true;
                         return true;
                     }
-                    return false;
-                case MotionEvent.ACTION_CANCEL:
-                    resetGesture();
+
+                    if (viewerScale > 1.02f) {
+                        // At any zoom level above 1x, a one-finger drag pans.
+                        // It must never be interpreted as previous/next navigation.
+                        float dx = event.getX() - lastX;
+                        float dy = event.getY() - lastY;
+                        if (Math.abs(dx) > 0.1f || Math.abs(dy) > 0.1f) moved = true;
+                        translationX += dx;
+                        translationY += dy;
+                        lastX = event.getX();
+                        lastY = event.getY();
+                        applyContentTransform();
+                        return true;
+                    }
+
+                    float dx = event.getX() - startX;
+                    float dy = event.getY() - startY;
+                    if (gestureAxis == AXIS_NONE) {
+                        float absX = Math.abs(dx);
+                        float absY = Math.abs(dy);
+                        if (absX > touchSlop && absX > absY * 1.15f) {
+                            gestureAxis = AXIS_HORIZONTAL;
+                            moved = true;
+                        } else if (absY > touchSlop && absY > absX * 1.15f) {
+                            gestureAxis = AXIS_VERTICAL;
+                            moved = true;
+                        }
+                    }
                     return true;
+
+                case MotionEvent.ACTION_POINTER_UP:
+                    // Keep the gesture marked multi-touch until every finger is lifted.
+                    // This prevents the remaining finger from accidentally swiping a file.
+                    multiTouchGesture = true;
+                    return true;
+
+                case MotionEvent.ACTION_UP:
+                    if (!multiTouchGesture && viewerScale <= 1.02f) {
+                        float dx = event.getX() - startX;
+                        float dy = event.getY() - startY;
+                        if (gestureAxis == AXIS_HORIZONTAL
+                                && Math.abs(dx) >= minimumSwipeDistance) {
+                            navigateViewer(dx < 0f ? 1 : -1);
+                        } else if (gestureAxis == AXIS_VERTICAL
+                                && Math.abs(dy) >= minimumSwipeDistance) {
+                            if (dy > 0f) {
+                                setViewerToolbarVisible(true);
+                            } else {
+                                confirmDeleteViewerItem();
+                            }
+                        } else if (!moved && Math.abs(dx) < touchSlop
+                                && Math.abs(dy) < touchSlop) {
+                            setViewerToolbarVisible(true);
+                        }
+                    }
+                    finishGesture();
+                    return true;
+
+                case MotionEvent.ACTION_CANCEL:
+                    finishGesture();
+                    return true;
+
                 default:
-                    return gestureAxis != AXIS_NONE;
+                    return true;
             }
         }
 
-        private void resetGesture() {
-            gestureAxis = AXIS_NONE;
+        private void applyContentTransform() {
+            if (viewerContent == null) return;
+            int width = viewerContent.getWidth();
+            int height = viewerContent.getHeight();
+            if (width <= 0 || height <= 0) return;
+
+            viewerContent.setPivotX(width / 2f);
+            viewerContent.setPivotY(height / 2f);
+
+            float maxX = width * (viewerScale - 1f) / 2f;
+            float maxY = height * (viewerScale - 1f) / 2f;
+            translationX = Math.max(-maxX, Math.min(maxX, translationX));
+            translationY = Math.max(-maxY, Math.min(maxY, translationY));
+
+            viewerContent.setScaleX(viewerScale);
+            viewerContent.setScaleY(viewerScale);
+            viewerContent.setTranslationX(translationX);
+            viewerContent.setTranslationY(translationY);
+        }
+
+        private void resetContentTransform() {
+            viewerScale = 1f;
+            translationX = 0f;
+            translationY = 0f;
+            if (viewerContent != null) {
+                viewerContent.setScaleX(1f);
+                viewerContent.setScaleY(1f);
+                viewerContent.setTranslationX(0f);
+                viewerContent.setTranslationY(0f);
+                viewerContent.setPivotX(viewerContent.getWidth() / 2f);
+                viewerContent.setPivotY(viewerContent.getHeight() / 2f);
+            }
+        }
+
+        private void finishGesture() {
             startX = 0f;
             startY = 0f;
+            lastX = 0f;
+            lastY = 0f;
+            gestureAxis = AXIS_NONE;
+            multiTouchGesture = false;
+            moved = false;
         }
     }
 
