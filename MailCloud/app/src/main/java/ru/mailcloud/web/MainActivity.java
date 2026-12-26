@@ -283,6 +283,8 @@ public class MainActivity extends Activity {
     private String currentFolderName = "Облако Mail.ru";
     private final ArrayList<String> folderUrlHistory = new ArrayList<>();
     private final ArrayList<String> folderNameHistory = new ArrayList<>();
+    private final ArrayList<String> autoUploadPickerUrlHistory = new ArrayList<>();
+    private final ArrayList<String> autoUploadPickerPathHistory = new ArrayList<>();
     private final ArrayList<WebDavClient.CloudEntry> cloudFolderEntries = new ArrayList<>();
     private final ArrayList<WebDavClient.MediaFile> cloudFolderMedia = new ArrayList<>();
     private String loadedCloudFolderUrl;
@@ -3544,6 +3546,8 @@ public class MainActivity extends Activity {
 
     private void beginAutoUploadSetup() {
         if (!BuildConfig.IS_MOBILE) return;
+        autoUploadPickerUrlHistory.clear();
+        autoUploadPickerPathHistory.clear();
         if (client == null) {
             Toast.makeText(this, "Сначала подключи облако Mail.ru.", Toast.LENGTH_LONG).show();
             return;
@@ -3560,8 +3564,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void showAutoUploadRemoteFolderPicker(
-            String folderUrl, String folderPath, String parentUrl, String parentPath) {
+    private void showAutoUploadRemoteFolderPicker(String folderUrl, String folderPath) {
         if (!BuildConfig.IS_MOBILE || client == null) return;
         showProgress("Получаю список папок облака…");
         worker.execute(() -> {
@@ -3588,12 +3591,12 @@ public class MainActivity extends Activity {
                 if (isFinishing()) return;
                 ArrayList<String> labels = new ArrayList<>();
                 labels.add("Выбрать эту папку — " + folderPath);
-                if (parentUrl != null) labels.add("⬆ Назад");
+                if (!autoUploadPickerUrlHistory.isEmpty()) labels.add("⬆ Назад");
                 for (WebDavClient.CloudEntry directory : directories) {
                     labels.add("📁 " + directory.name);
                 }
-                final int parentIndex = parentUrl == null ? -1 : 1;
-                final int directoryStart = parentUrl == null ? 1 : 2;
+                final boolean canGoUp = !autoUploadPickerUrlHistory.isEmpty();
+                final int directoryStart = canGoUp ? 2 : 1;
                 new AlertDialog.Builder(this)
                         .setTitle("Куда загружать в облаке?")
                         .setItems(labels.toArray(new String[0]), (dialog, which) -> {
@@ -3609,19 +3612,21 @@ public class MainActivity extends Activity {
                                 scheduleAutoUploadNow();
                                 return;
                             }
-                            if (which == parentIndex && parentIndex >= 0) {
-                                showAutoUploadRemoteFolderPicker(parentUrl, parentPath,
-                                        null, null);
+                            if (which == 1 && canGoUp) {
+                                int last = autoUploadPickerUrlHistory.size() - 1;
+                                String previousUrl = autoUploadPickerUrlHistory.remove(last);
+                                String previousPath = autoUploadPickerPathHistory.remove(last);
+                                showAutoUploadRemoteFolderPicker(previousUrl, previousPath);
                                 return;
                             }
                             int index = which - directoryStart;
                             if (index >= 0 && index < directories.size()) {
                                 WebDavClient.CloudEntry selectedFolder = directories.get(index);
+                                autoUploadPickerUrlHistory.add(folderUrl);
+                                autoUploadPickerPathHistory.add(folderPath);
                                 showAutoUploadRemoteFolderPicker(
                                         selectedFolder.url,
-                                        folderPath + " / " + selectedFolder.name,
-                                        folderUrl,
-                                        folderPath);
+                                        folderPath + " / " + selectedFolder.name);
                             }
                         })
                         .setNegativeButton("Отмена", (dialog, which) -> showCalendar())
@@ -5213,7 +5218,7 @@ public class MainActivity extends Activity {
                         .remove("auto_upload_destination_name")
                         .putBoolean("auto_upload_enabled", false)
                         .apply();
-                showAutoUploadRemoteFolderPicker(client.rootUrl(), "Облако Mail.ru", null, null);
+                showAutoUploadRemoteFolderPicker(client.rootUrl(), "Облако Mail.ru");
             }
             return;
         }
