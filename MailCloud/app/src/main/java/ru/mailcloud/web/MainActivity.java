@@ -5,10 +5,12 @@ import android.app.AlertDialog;
 import android.app.DatePickerDialog;
 import android.app.ProgressDialog;
 import android.content.Context;
+import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Rect;
@@ -26,6 +28,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.text.InputType;
@@ -75,6 +78,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -121,6 +125,7 @@ public class MainActivity extends Activity {
     private static final int THUMBNAIL_CACHE_BYTES = 12 * 1024 * 1024;
     private static final long VIDEO_THUMBNAIL_IDLE_DELAY_MS = 1800L;
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
+    private static final int FOLDER_UPLOAD_REQUEST = 9302;
 
     private static final class DuplicateGroup {
         final long size;
@@ -919,6 +924,20 @@ public class MainActivity extends Activity {
         bar.addView(navigationMode, modeLp);
         navigationMode.setOnClickListener(v -> toggleNavigationMode());
 
+        if (folderNavigationMode) {
+            TextView createFolder = toolbarIconAction("＋", "Создать папку", 20, false);
+            LinearLayout.LayoutParams createLp = new LinearLayout.LayoutParams(dp(42), dp(40));
+            createLp.leftMargin = dp(4);
+            bar.addView(createFolder, createLp);
+            createFolder.setOnClickListener(v -> showCreateFolderDialog());
+
+            TextView uploadFiles = toolbarIconAction("↑", "Загрузить фото и видео", 20, false);
+            LinearLayout.LayoutParams uploadLp = new LinearLayout.LayoutParams(dp(42), dp(40));
+            uploadLp.leftMargin = dp(4);
+            bar.addView(uploadFiles, uploadLp);
+            uploadFiles.setOnClickListener(v -> chooseFilesForUpload());
+        }
+
         if (!folderNavigationMode) {
             TextView sameDay = toolbarIconAction("📅", "В этот день", 18, false);
             LinearLayout.LayoutParams sameDayLp = new LinearLayout.LayoutParams(dp(42), dp(40));
@@ -980,6 +999,16 @@ public class MainActivity extends Activity {
                 folderNavigationMode ? "Перейти к годам" : "Перейти к папкам", false);
         addMobileToolbarIcon(actions, navigationMode, false);
         navigationMode.setOnClickListener(v -> toggleNavigationMode());
+
+        if (folderNavigationMode) {
+            TextView createFolder = mobileToolbarIcon("＋", "Создать папку", false);
+            addMobileToolbarIcon(actions, createFolder, false);
+            createFolder.setOnClickListener(v -> showCreateFolderDialog());
+
+            TextView uploadFiles = mobileToolbarIcon("↑", "Загрузить фото и видео", false);
+            addMobileToolbarIcon(actions, uploadFiles, false);
+            uploadFiles.setOnClickListener(v -> chooseFilesForUpload());
+        }
 
         if (!folderNavigationMode) {
             TextView sameDay = mobileToolbarIcon("📅", "В этот день", false);
@@ -1202,9 +1231,7 @@ public class MainActivity extends Activity {
         ArrayList<View> folders = new ArrayList<>();
         for (WebDavClient.CloudEntry entry : cloudFolderEntries) {
             if (!entry.directory) continue;
-            TextView card = calendarCard("📁 " + entry.name, "Открыть папку");
-            card.setOnClickListener(v -> openCloudFolder(entry));
-            folders.add(card);
+            folders.add(cloudFolderCard(entry));
         }
         if (!folders.isEmpty()) {
             TextView heading = text("Папки (" + folders.size() + ")", 14, MUTED, true);
@@ -1253,6 +1280,44 @@ public class MainActivity extends Activity {
         }
     }
 
+    private View cloudFolderCard(WebDavClient.CloudEntry entry) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(8), dp(10), dp(8), dp(10));
+        card.setBackground(round(PANEL, 14));
+        card.setFocusable(true);
+        card.setClickable(true);
+        applyFocusStyle(card, PANEL, 0xFF315783, 14);
+
+        LinearLayout details = new LinearLayout(this);
+        details.setOrientation(LinearLayout.VERTICAL);
+        details.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = text("📁 " + entry.name,
+                BuildConfig.IS_MOBILE ? 13 : 17, TEXT, true);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        TextView hint = text("Открыть папку",
+                BuildConfig.IS_MOBILE ? 10 : 12, MUTED, false);
+        details.addView(name, matchWrap());
+        LinearLayout.LayoutParams hintLp = matchWrap();
+        hintLp.topMargin = dp(3);
+        details.addView(hint, hintLp);
+        card.addView(details, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView rename = toolbarAction("✎");
+        rename.setTextSize(BuildConfig.IS_MOBILE ? 16 : 19);
+        rename.setContentDescription("Переименовать папку " + entry.name);
+        rename.setFocusable(true);
+        LinearLayout.LayoutParams renameLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        renameLp.leftMargin = dp(6);
+        card.addView(rename, renameLp);
+        card.setContentDescription("Папка " + entry.name + ". Открыть.");
+        card.setOnClickListener(v -> openCloudFolder(entry));
+        rename.setOnClickListener(v -> showRenameFolderDialog(entry));
+        return card;
+    }
+
     private void loadCurrentCloudFolder() {
         if (client == null || currentFolderUrl == null || cloudFolderLoading) return;
         final String requestedUrl = currentFolderUrl;
@@ -1296,6 +1361,265 @@ public class MainActivity extends Activity {
                     content.addView(retry, retryLp);
                 });
             }
+        });
+    }
+
+    private void showCreateFolderDialog() {
+        if (!folderNavigationMode || client == null || currentFolderUrl == null) return;
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("Название папки");
+        styleInput(input);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Создать папку")
+                .setView(input)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Создать", null)
+                .create();
+        dialog.setOnShowListener(ignored -> {
+            Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            positive.setOnClickListener(v -> {
+                String name = input.getText() == null ? "" : input.getText().toString().trim();
+                if (!isValidFolderName(name)) {
+                    input.setError("Укажи имя без символов / и \\");
+                    return;
+                }
+                dialog.dismiss();
+                final String parent = currentFolderUrl;
+                runFolderOperation("Создаю папку…", "Папка создана.",
+                        () -> client.createFolder(parent, name));
+            });
+            input.requestFocus();
+        });
+        dialog.show();
+    }
+
+    private void showRenameFolderDialog(WebDavClient.CloudEntry folder) {
+        if (folder == null || !folder.directory || !folderNavigationMode
+                || client == null || currentFolderUrl == null) return;
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setText(folder.name);
+        input.setSelection(input.length());
+        input.setHint("Новое название");
+        styleInput(input);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Переименовать папку")
+                .setView(input)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Сохранить", null)
+                .create();
+        dialog.setOnShowListener(ignored -> {
+            Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            positive.setOnClickListener(v -> {
+                String name = input.getText() == null ? "" : input.getText().toString().trim();
+                if (!isValidFolderName(name)) {
+                    input.setError("Укажи имя без символов / и \\");
+                    return;
+                }
+                dialog.dismiss();
+                final String parent = currentFolderUrl;
+                runFolderOperation("Переименовываю папку…", "Название папки изменено.",
+                        () -> client.renameFolder(parent, folder.url, name));
+            });
+            input.requestFocus();
+        });
+        dialog.show();
+    }
+
+    private boolean isValidFolderName(String value) {
+        if (value == null) return false;
+        String name = value.trim();
+        if (name.isEmpty() || ".".equals(name) || "..".equals(name)
+                || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0) return false;
+        for (int i = 0; i < name.length(); i++) {
+            if (Character.isISOControl(name.charAt(i))) return false;
+        }
+        return true;
+    }
+
+    private interface FolderOperation {
+        void execute() throws IOException;
+    }
+
+    private void runFolderOperation(String progressMessage, String successMessage,
+                                    FolderOperation operation) {
+        if (!folderNavigationMode || client == null || currentFolderUrl == null) return;
+        final String parent = currentFolderUrl;
+        showProgress(progressMessage);
+        worker.execute(() -> {
+            String error = null;
+            try {
+                operation.execute();
+            } catch (Exception exception) {
+                error = exception.getMessage();
+                if (error == null || error.trim().isEmpty()) error = "ошибка WebDAV";
+            }
+            final String failure = error;
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                selected.clear();
+                mediaPage = 0;
+                loadedCloudFolderUrl = null;
+                cloudFolderEntries.clear();
+                cloudFolderMedia.clear();
+                showCalendar();
+                if (failure == null) {
+                    Toast.makeText(this, successMessage, Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, "Операция не выполнена: " + failure,
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        });
+    }
+
+    private void chooseFilesForUpload() {
+        if (!folderNavigationMode || client == null || currentFolderUrl == null) return;
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        picker.setType("*/*");
+        picker.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"});
+        picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(picker, FOLDER_UPLOAD_REQUEST);
+        } catch (Exception exception) {
+            Toast.makeText(this,
+                    "На устройстве нет доступного приложения для выбора файлов.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private ArrayList<Uri> collectPickedFiles(Intent data) {
+        ArrayList<Uri> result = new ArrayList<>();
+        HashSet<String> seen = new HashSet<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null && seen.add(uri.toString())) result.add(uri);
+            }
+        }
+        Uri single = data.getData();
+        if (single != null && seen.add(single.toString())) result.add(single);
+        return result;
+    }
+
+    private String getPickedFileName(Uri uri) {
+        String name = null;
+        try (Cursor cursor = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (column >= 0) name = cursor.getString(column);
+            }
+        } catch (Exception ignored) { }
+        if (name == null || name.trim().isEmpty()) name = uri.getLastPathSegment();
+        if (name == null || name.trim().isEmpty()) name = "MailCloud-media";
+        return name.trim().replace('/', '_').replace('\\', '_');
+    }
+
+    private void copyPickedFileToCache(Uri uri, File destination) throws IOException {
+        InputStream input = getContentResolver().openInputStream(uri);
+        if (input == null) throw new IOException("Не удалось открыть выбранный файл.");
+        try (InputStream source = input;
+             FileOutputStream output = new FileOutputStream(destination, false)) {
+            byte[] buffer = new byte[64 * 1024];
+            int count;
+            while ((count = source.read(buffer)) != -1) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IOException("Подготовка загрузки прервана.");
+                }
+                output.write(buffer, 0, count);
+            }
+            output.flush();
+        }
+    }
+
+    private void uploadPickedFiles(ArrayList<Uri> uris) {
+        if (uris == null || uris.isEmpty() || !folderNavigationMode
+                || client == null || currentFolderUrl == null) return;
+        final ArrayList<Uri> files = new ArrayList<>(uris);
+        final String destinationFolder = currentFolderUrl;
+        showProgress("Подготавливаю загрузку…");
+        worker.execute(() -> {
+            int uploaded = 0;
+            ArrayList<String> errors = new ArrayList<>();
+            for (int index = 0; index < files.size(); index++) {
+                Uri uri = files.get(index);
+                File temporaryFile = null;
+                String fileName = getPickedFileName(uri);
+                try {
+                    String mimeType = getContentResolver().getType(uri);
+                    if (!WebDavClient.isSupportedMediaFile(fileName)) {
+                        if (fileName.lastIndexOf('.') < 0 && mimeType != null
+                                && (mimeType.startsWith("image/") || mimeType.startsWith("video/"))) {
+                            String extension = MimeTypeMap.getSingleton()
+                                    .getExtensionFromMimeType(mimeType);
+                            if (extension != null && !extension.trim().isEmpty()) {
+                                fileName += "." + extension.trim();
+                            }
+                        }
+                    }
+                    if (!WebDavClient.isSupportedMediaFile(fileName)) {
+                        throw new IOException("Поддерживаются фото и видео поддерживаемых форматов.");
+                    }
+
+                    temporaryFile = File.createTempFile(
+                            "mailcloud-upload-", ".tmp", getCacheDir());
+                    final int fileNumber = index + 1;
+                    final String labelName = fileName;
+                    runOnUiThread(() -> setProgressLabel(
+                            "Подготавливаю файл " + fileNumber + " из " + files.size()
+                                    + ": " + labelName));
+                    copyPickedFileToCache(uri, temporaryFile);
+
+                    final int[] lastPercent = {-1};
+                    client.uploadFile(destinationFolder, fileName, temporaryFile, mimeType,
+                            (sentBytes, totalBytes) -> {
+                                int percent = totalBytes <= 0L ? 100
+                                        : (int) Math.min(100L, sentBytes * 100L / totalBytes);
+                                if (percent == lastPercent[0]) return;
+                                lastPercent[0] = percent;
+                                runOnUiThread(() -> setProgressLabel(
+                                        "Загружаю " + fileNumber + " из " + files.size()
+                                                + ": " + labelName + " • " + percent + "%"));
+                            });
+                    uploaded++;
+                } catch (Exception exception) {
+                    String message = exception.getMessage();
+                    errors.add(fileName + ": "
+                            + (message == null || message.trim().isEmpty()
+                            ? "ошибка загрузки" : message));
+                } finally {
+                    if (temporaryFile != null && temporaryFile.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        temporaryFile.delete();
+                    }
+                }
+            }
+
+            final int uploadedCount = uploaded;
+            final int totalCount = files.size();
+            final ArrayList<String> failures = errors;
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                selected.clear();
+                mediaPage = 0;
+                loadedCloudFolderUrl = null;
+                cloudFolderEntries.clear();
+                cloudFolderMedia.clear();
+                showCalendar();
+                String message = "Загружено: " + uploadedCount + " из " + totalCount;
+                if (!failures.isEmpty()) {
+                    message += ". Ошибок: " + failures.size() + " — " + failures.get(0);
+                }
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            });
         });
     }
 
@@ -4125,6 +4449,23 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == FOLDER_UPLOAD_REQUEST) {
+            if (resultCode == RESULT_OK && data != null) {
+                ArrayList<Uri> uris = collectPickedFiles(data);
+                if (!uris.isEmpty()) {
+                    for (Uri uri : uris) {
+                        try {
+                            getContentResolver().takePersistableUriPermission(
+                                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        } catch (Exception ignored) {
+                            // Temporary read permission is sufficient for this immediate upload.
+                        }
+                    }
+                    uploadPickedFiles(uris);
+                }
+            }
+            return;
+        }
         if (requestCode == UPDATE_PERMISSION_REQUEST) {
             if (pendingUpdateFile != null && getPackageManager().canRequestPackageInstalls()) {
                 File apk = pendingUpdateFile;
@@ -4418,7 +4759,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.27" : "MailCloud-TV/1.5.38";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.30" : "MailCloud-TV/1.5.41";
     }
 
     private LinearLayout newRoot() {
