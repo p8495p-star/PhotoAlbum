@@ -5846,7 +5846,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.36" : "MailCloud-TV/1.5.44";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.37" : "MailCloud-TV/1.5.45";
     }
 
     private LinearLayout newRoot() {
@@ -6086,6 +6086,24 @@ public class MainActivity extends Activity {
     public void onUserInteraction() {
         super.onUserInteraction();
         userInteractionVersion++;
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+
+        // Radio must never keep playing after the user leaves the app.
+        // onUserLeaveHint() is used instead of onPause(), which also runs for
+        // transient system UI and dialogs.
+        stopRadioPlayback();
+
+        // TV should also stop slideshow scheduling and the active video on HOME.
+        if (!BuildConfig.IS_MOBILE) {
+            stopSlideshow();
+            if (videoPlayer != null) {
+                videoPlayer.pause();
+            }
+        }
     }
 
     @Override
