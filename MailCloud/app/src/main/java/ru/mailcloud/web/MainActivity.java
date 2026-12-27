@@ -242,6 +242,7 @@ public class MainActivity extends Activity {
     private final Runnable slideshowAdvanceRunnable = this::advanceSlideshow;
     private final Runnable radioLongPressRunnable = this::handleRadioLongPress;
     private final Runnable slideshowLongPressRunnable = this::handleSlideshowLongPress;
+    private final Runnable downLongPressRunnable = this::handleDownLongPress;
     private final Runnable delayedVideoThumbnailRunnable = this::loadNextVisibleVideoThumbnail;
     private final OkHttpClient radioHttpClient = new OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -264,8 +265,11 @@ public class MainActivity extends Activity {
     private boolean currentViewerNeedsTransition;
     private boolean radioPlayRequested;
     private boolean radioLoading;
+    private boolean radioPaused;
     private boolean radioStationsLoaded;
     private boolean radioKeyPressed;
+    private boolean downKeyPressed;
+    private boolean downLongPressTriggered;
     private boolean radioLongPressTriggered;
     private boolean slideshowKeyPressed;
     private boolean slideshowLongPressTriggered;
@@ -3056,6 +3060,17 @@ public class MainActivity extends Activity {
                 || keyCode == KeyEvent.KEYCODE_ENTER
                 || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
 
+        if (showingViewer && downKeyPressed && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                uiHandler.removeCallbacks(downLongPressRunnable);
+                boolean wasLongPress = downLongPressTriggered;
+                downKeyPressed = false;
+                downLongPressTriggered = false;
+                if (!wasLongPress) handleViewerRemoteAction(KeyEvent.KEYCODE_DPAD_DOWN);
+            }
+            return true;
+        }
+
         if (showingViewer && slideshowKeyPressed && radioPlayKey) {
             if (event.getAction() == KeyEvent.ACTION_UP) {
                 uiHandler.removeCallbacks(slideshowLongPressRunnable);
@@ -3086,6 +3101,18 @@ public class MainActivity extends Activity {
         }
         if (showingViewer && viewerDeleteDialog != null && viewerDeleteDialog.isShowing()) {
             return super.dispatchKeyEvent(event);
+        }
+
+        if (!BuildConfig.IS_MOBILE && showingViewer && slideshowActive
+                && keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                && event.getAction() == KeyEvent.ACTION_DOWN
+                && event.getRepeatCount() == 0
+                && !downKeyPressed) {
+            downKeyPressed = true;
+            downLongPressTriggered = false;
+            uiHandler.removeCallbacks(downLongPressRunnable);
+            uiHandler.postDelayed(downLongPressRunnable, RADIO_LONG_PRESS_MS);
+            return true;
         }
 
         if (showingViewer && viewerToolbarVisible
@@ -4824,6 +4851,7 @@ public class MainActivity extends Activity {
             public void onPlayerError(PlaybackException error) {
                 radioLoading = false;
                 radioPlayRequested = false;
+                radioPaused = false;
                 updateViewerToolbarActions();
                 String message = error.getMessage();
                 Toast.makeText(MainActivity.this,
@@ -4856,6 +4884,7 @@ public class MainActivity extends Activity {
         long requestToken = ++radioRequestToken;
         radioPlayRequested = true;
         radioLoading = true;
+        radioPaused = false;
         updateViewerToolbarActions();
 
         radioWorker.execute(() -> {
@@ -4873,6 +4902,7 @@ public class MainActivity extends Activity {
                 radioLoading = false;
                 if (resultUrl == null || resultUrl.trim().isEmpty()) {
                     radioPlayRequested = false;
+                    radioPaused = false;
                     updateViewerToolbarActions();
                     Toast.makeText(this,
                             "Не удалось открыть «" + station.name + "»: " + resultError,
@@ -4952,6 +4982,36 @@ public class MainActivity extends Activity {
                 || viewerSlideshowAction == null || !viewerSlideshowAction.isFocused()) return;
         slideshowLongPressTriggered = true;
         showSlideshowSpeedDialog();
+    }
+
+    private void handleDownLongPress() {
+        if (!downKeyPressed || !showingViewer || BuildConfig.IS_MOBILE || !slideshowActive) return;
+        downLongPressTriggered = true;
+        toggleRadioPauseDuringSlideshow();
+    }
+
+    private void toggleRadioPauseDuringSlideshow() {
+        if (radioLoading) {
+            Toast.makeText(this, "Радио ещё подключается.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!radioPlayRequested || radioPlayer == null
+                || radioPlayer.getPlaybackState() == Player.STATE_IDLE
+                || radioPlayer.getPlaybackState() == Player.STATE_ENDED) {
+            Toast.makeText(this, "Радио сейчас не воспроизводится.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        if (radioPaused) {
+            radioPlayer.play();
+            radioPaused = false;
+            Toast.makeText(this, "Радио продолжает играть.", Toast.LENGTH_SHORT).show();
+        } else {
+            radioPlayer.pause();
+            radioPaused = true;
+            Toast.makeText(this, "Радио на паузе.", Toast.LENGTH_SHORT).show();
+        }
+        updateViewerToolbarActions();
     }
 
     private int getSlideshowIntervalSeconds() {
@@ -5066,6 +5126,7 @@ public class MainActivity extends Activity {
         radioRequestToken++;
         radioLoading = false;
         radioPlayRequested = false;
+        radioPaused = false;
         if (radioPlayer != null) {
             radioPlayer.pause();
             radioPlayer.stop();
@@ -5074,9 +5135,17 @@ public class MainActivity extends Activity {
     }
 
     private void toggleRadioPlayback() {
-        if (radioPlayRequested || radioLoading || (radioPlayer != null && radioPlayer.isPlaying())) {
-            // Radio audio and slideshow navigation are independent controls.
+        if (radioLoading) {
             stopRadioPlayback();
+        } else if (radioPlayRequested || (radioPlayer != null && radioPlayer.isPlaying())) {
+            if (radioPaused && radioPlayer != null) {
+                radioPlayer.play();
+                radioPaused = false;
+                updateViewerToolbarActions();
+            } else {
+                // Radio audio and slideshow navigation are independent controls.
+                stopRadioPlayback();
+            }
         } else {
             startRadioPlayback();
         }
@@ -5087,7 +5156,8 @@ public class MainActivity extends Activity {
             viewerSlideshowAction.setText(slideshowActive ? "Ⅱ Слайд" : "▶ Слайд");
         }
         if (viewerRadioToggleAction != null) {
-            viewerRadioToggleAction.setText(radioPlayRequested || radioLoading ? "Ⅱ Радио" : "▶ Радио");
+            viewerRadioToggleAction.setText(
+                    radioPlayRequested && !radioPaused || radioLoading ? "Ⅱ Радио" : "▶ Радио");
         }
     }
 
@@ -5846,7 +5916,7 @@ public class MainActivity extends Activity {
     }
 
     private String getMailCloudUserAgent() {
-        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.37" : "MailCloud-TV/1.5.45";
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.38" : "MailCloud-TV/1.5.46";
     }
 
     private LinearLayout newRoot() {
@@ -6130,6 +6200,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         persistGalleryPosition();
         uiHandler.removeCallbacks(radioLongPressRunnable);
+        uiHandler.removeCallbacks(downLongPressRunnable);
         if (radioStationDialog != null && radioStationDialog.isShowing()) {
             radioStationDialog.dismiss();
         }
