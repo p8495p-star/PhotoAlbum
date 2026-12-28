@@ -26,6 +26,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
@@ -1851,6 +1852,93 @@ public class MainActivity extends Activity {
         return name.trim().replace('/', '_').replace('\\', '_');
     }
 
+    private long getPickedFileSize(Uri uri) {
+        try (Cursor cursor = getContentResolver().query(
+                uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int column = cursor.getColumnIndex(OpenableColumns.SIZE);
+                if (column >= 0 && !cursor.isNull(column)) {
+                    long size = cursor.getLong(column);
+                    if (size >= 0L) return size;
+                }
+            }
+        } catch (Exception ignored) {
+            // Some document providers do not publish a file size. The caller
+            // falls back to a temporary file only for those providers.
+        }
+        return -1L;
+    }
+
+    private WebDavClient.UploadSource createUriUploadSource(Uri uri, long size) {
+        return new WebDavClient.UploadSource() {
+            @Override
+            public InputStream openStream() throws IOException {
+                InputStream input = getContentResolver().openInputStream(uri);
+                if (input == null) throw new IOException("Не удалось открыть выбранный файл.");
+                return input;
+            }
+
+            @Override
+            public long length() {
+                return size;
+            }
+        };
+    }
+
+    private WebDavClient.UploadSource createDocumentUploadSource(
+            DocumentFile document, long size) {
+        return new WebDavClient.UploadSource() {
+            @Override
+            public InputStream openStream() throws IOException {
+                InputStream input = getContentResolver().openInputStream(document.getUri());
+                if (input == null) throw new IOException("Не удалось открыть файл телефона.");
+                return input;
+            }
+
+            @Override
+            public long length() {
+                return size;
+            }
+        };
+    }
+
+    private WebDavClient.UploadSource createFileUploadSource(File file) {
+        return new WebDavClient.UploadSource() {
+            @Override
+            public InputStream openStream() throws IOException {
+                return new FileInputStream(file);
+            }
+
+            @Override
+            public long length() {
+                return file.length();
+            }
+        };
+    }
+
+    private void reportUploadProgress(
+            int fileNumber, int fileCount, String fileName,
+            long sentBytes, long totalBytes, long startedAt,
+            long[] lastUiUpdateAt, int[] lastPercent) {
+        long now = SystemClock.elapsedRealtime();
+        int percent = totalBytes > 0L
+                ? (int) Math.min(100L, sentBytes * 100L / totalBytes) : -1;
+        if (percent == lastPercent[0] && now - lastUiUpdateAt[0] < 500L) return;
+        lastPercent[0] = percent;
+        lastUiUpdateAt[0] = now;
+
+        long elapsed = Math.max(1L, now - startedAt);
+        long bytesPerSecond = UploadProgressFormatter.bytesPerSecond(sentBytes, elapsed);
+        String progress = percent >= 0 ? percent + "%" : readableSize(sentBytes);
+        String label = "Загружаю " + fileNumber + " из " + fileCount + ": " + fileName
+                + " • " + progress + " • "
+                + UploadProgressFormatter.formatRate(bytesPerSecond);
+        long remaining = UploadProgressFormatter.remainingSeconds(
+                sentBytes, totalBytes, bytesPerSecond);
+        if (remaining >= 0L) label += " • осталось " + UploadProgressFormatter.formatEta(remaining);
+        runOnUiThread(() -> setProgressLabel(label));
+    }
+
     private void copyPickedFileToCache(Uri uri, File destination) throws IOException {
         InputStream input = getContentResolver().openInputStream(uri);
         if (input == null) throw new IOException("Не удалось открыть выбранный файл.");
@@ -1897,26 +1985,35 @@ public class MainActivity extends Activity {
                         throw new IOException("Поддерживаются фото и видео поддерживаемых форматов.");
                     }
 
-                    temporaryFile = File.createTempFile(
-                            "mailcloud-upload-", ".tmp", getCacheDir());
+                    long sourceSize = getPickedFileSize(uri);
+                    WebDavClient.UploadSource uploadSource;
+                    if (sourceSize >= 0L) {
+                        uploadSource = createUriUploadSource(uri, sourceSize);
+                    } else {
+                        // Fallback for providers that cannot report content length:
+                        // WebDAV PUT is sent with a known Content-Length instead of chunked transfer.
+                        temporaryFile = File.createTempFile(
+                                "mailcloud-upload-", ".tmp", getCacheDir());
+                        final int fileNumber = index + 1;
+                        final String labelName = fileName;
+                        runOnUiThread(() -> setProgressLabel(
+                                "Подготавливаю файл " + fileNumber + " из " + files.size()
+                                        + ": " + labelName));
+                        copyPickedFileToCache(uri, temporaryFile);
+                        uploadSource = createFileUploadSource(temporaryFile);
+                    }
+
                     final int fileNumber = index + 1;
                     final String labelName = fileName;
+                    final long startedAt = SystemClock.elapsedRealtime();
+                    final long[] lastUiUpdateAt = {0L};
+                    final int[] lastPercent = {-2};
                     runOnUiThread(() -> setProgressLabel(
-                            "Подготавливаю файл " + fileNumber + " из " + files.size()
-                                    + ": " + labelName));
-                    copyPickedFileToCache(uri, temporaryFile);
-
-                    final int[] lastPercent = {-1};
-                    client.uploadFile(destinationFolder, fileName, temporaryFile, mimeType,
-                            (sentBytes, totalBytes) -> {
-                                int percent = totalBytes <= 0L ? 100
-                                        : (int) Math.min(100L, sentBytes * 100L / totalBytes);
-                                if (percent == lastPercent[0]) return;
-                                lastPercent[0] = percent;
-                                runOnUiThread(() -> setProgressLabel(
-                                        "Загружаю " + fileNumber + " из " + files.size()
-                                                + ": " + labelName + " • " + percent + "%"));
-                            });
+                            "Загружаю " + fileNumber + " из " + files.size() + ": " + labelName));
+                    client.uploadFile(destinationFolder, fileName, uploadSource, mimeType,
+                            (sentBytes, totalBytes) -> reportUploadProgress(
+                                    fileNumber, files.size(), labelName, sentBytes, totalBytes,
+                                    startedAt, lastUiUpdateAt, lastPercent));
                     uploaded++;
                 } catch (Exception exception) {
                     String message = exception.getMessage();
@@ -3955,10 +4052,19 @@ public class MainActivity extends Activity {
 
             File temporaryFile = null;
             try {
-                temporaryFile = File.createTempFile("mailcloud-autoupload-", ".tmp", getCacheDir());
-                copyDocumentFileToCache(localEntry, temporaryFile);
-                long fileSize = temporaryFile.length();
-                String localHash = sha256File(temporaryFile);
+                long fileSize = localEntry.length();
+                WebDavClient.UploadSource uploadSource;
+                if (fileSize > 0L) {
+                    uploadSource = createDocumentUploadSource(localEntry, fileSize);
+                } else {
+                    // Unknown-length providers use the legacy disk-backed path so
+                    // the WebDAV request always has a reliable Content-Length.
+                    temporaryFile = File.createTempFile(
+                            "mailcloud-autoupload-", ".tmp", getCacheDir());
+                    copyDocumentFileToCache(localEntry, temporaryFile);
+                    fileSize = temporaryFile.length();
+                    uploadSource = createFileUploadSource(temporaryFile);
+                }
                 WebDavClient.CloudEntry sameName = null;
                 for (WebDavClient.CloudEntry remote : remoteEntries) {
                     if (!remote.directory && remote.name.equalsIgnoreCase(fileName)) {
@@ -3969,6 +4075,9 @@ public class MainActivity extends Activity {
 
                 if (sameName != null && sameName.size == fileSize) {
                     try {
+                        // Hash only when a same-name, same-size remote candidate exists.
+                        // New files no longer incur an extra complete local read.
+                        String localHash = sha256UploadSource(uploadSource);
                         String remoteHash = remoteHashCache.get(sameName.url);
                         if (remoteHash == null) {
                             remoteHash = client.sha256(sameName.url, null);
@@ -3986,10 +4095,16 @@ public class MainActivity extends Activity {
                 }
 
                 String uploadName = uniqueAutoUploadFileName(fileName, remoteEntries);
+                final long startedAt = SystemClock.elapsedRealtime();
+                final long[] lastUiUpdateAt = {0L};
+                final int[] lastPercent = {-2};
                 runOnUiThread(() -> setProgressLabel("Загружаю: " + uploadName));
-                client.uploadFile(remoteFolderUrl, uploadName, temporaryFile,
+                client.uploadFile(remoteFolderUrl, uploadName, uploadSource,
                         mimeType == null ? getMediaMimeType(uploadName,
-                                isVideoName(uploadName)) : mimeType, null);
+                                isVideoName(uploadName)) : mimeType,
+                        (sentBytes, totalBytes) -> reportUploadProgress(
+                                1, 1, uploadName, sentBytes, totalBytes,
+                                startedAt, lastUiUpdateAt, lastPercent));
                 String uploadedUrl = buildAutoUploadFileUrl(remoteFolderUrl, uploadName);
                 if (!verifyAutoUploadedFile(uploadedUrl, fileSize)) {
                     throw new IOException("Сервер не подтвердил наличие полной копии в облаке.");
@@ -4033,17 +4148,24 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String sha256File(File source) throws IOException {
+    private String sha256UploadSource(WebDavClient.UploadSource source) throws IOException {
         final MessageDigest digest;
         try {
             digest = MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException exception) {
             throw new IOException("SHA-256 недоступен на устройстве.", exception);
         }
-        try (InputStream input = new java.io.FileInputStream(source)) {
-            byte[] buffer = new byte[64 * 1024];
+        InputStream opened = source.openStream();
+        if (opened == null) throw new IOException("Не удалось открыть файл для проверки дубликата.");
+        try (InputStream input = opened) {
+            byte[] buffer = new byte[256 * 1024];
             int count;
-            while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count);
+            while ((count = input.read(buffer)) != -1) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IOException("Проверка дубликата прервана.");
+                }
+                digest.update(buffer, 0, count);
+            }
         }
         StringBuilder result = new StringBuilder(64);
         for (byte value : digest.digest()) {
