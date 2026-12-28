@@ -24,15 +24,7 @@ final class DaySyncPlanner {
                 urls = new ArrayList<>();
                 groups.put(parent, urls);
             }
-            String normalized = normalizeResourceUrl(resourceUrl);
-            boolean duplicate = false;
-            for (String existing : urls) {
-                if (normalizeResourceUrl(existing).equals(normalized)) {
-                    duplicate = true;
-                    break;
-                }
-            }
-            if (!duplicate) urls.add(resourceUrl);
+            urls.add(resourceUrl);
         }
         return groups;
     }

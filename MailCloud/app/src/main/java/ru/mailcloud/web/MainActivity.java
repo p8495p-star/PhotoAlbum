@@ -2293,13 +2293,12 @@ public class MainActivity extends Activity {
         final int year = selectedYear;
         final int month = selectedMonth;
         final int day = selectedDay;
-        final String key = String.format(Locale.US, "%04d-%02d-%02d|%s",
-                year, month, day, filter);
+        final String key = String.format(Locale.US, "%04d-%02d-%02d",
+                year, month, day);
         if (key.equals(lastScheduledSelectedDaySyncKey)) return;
         lastScheduledSelectedDaySyncKey = key;
         if (!selectedDaySyncQueued.add(key)) return;
 
-        final String filterAtStart = filter;
         final long interactionVersionAtStart = userInteractionVersion;
         try {
             selectedDaySyncWorker.execute(() -> {
@@ -2319,7 +2318,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isFinishing() || folderNavigationMode || showingViewer
                             || level != 3 || selectedYear != year || selectedMonth != month
-                            || selectedDay != day || !filterAtStart.equals(filter)) return;
+                            || selectedDay != day) return;
 
                     if (syncFailure != null) {
                         Toast.makeText(this,
@@ -2327,15 +2326,16 @@ public class MainActivity extends Activity {
                                 Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    if (syncResult == null || !syncResult.changed()) return;
-
-                    if (galleryScrollView != null) {
-                        galleryScrollY = galleryScrollView.getScrollY();
+                    if (syncResult == null) return;
+                    if (syncResult.changed()) {
+                        if (galleryScrollView != null) {
+                            galleryScrollY = galleryScrollView.getScrollY();
+                        }
+                        selected.removeAll(syncResult.staleUrls);
+                        for (String url : syncResult.staleUrls) thumbnailCache.remove(url);
+                        for (String url : syncResult.changedUrls) thumbnailCache.remove(url);
+                        showCalendar();
                     }
-                    selected.removeAll(syncResult.staleUrls);
-                    for (String url : syncResult.staleUrls) thumbnailCache.remove(url);
-                    for (String url : syncResult.changedUrls) thumbnailCache.remove(url);
-                    showCalendar();
 
                     if (syncResult.failedFolders > 0) {
                         Toast.makeText(this,
