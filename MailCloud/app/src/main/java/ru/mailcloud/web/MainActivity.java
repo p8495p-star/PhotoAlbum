@@ -1937,7 +1937,8 @@ public class MainActivity extends Activity {
         long remaining = UploadProgressFormatter.remainingSeconds(
                 sentBytes, totalBytes, bytesPerSecond);
         if (remaining >= 0L) label += " • осталось " + UploadProgressFormatter.formatEta(remaining);
-        runOnUiThread(() -> setProgressLabel(label));
+        final String progressLabel = label;
+        runOnUiThread(() -> setProgressLabel(progressLabel));
     }
 
     private void copyPickedFileToCache(Uri uri, File destination) throws IOException {
