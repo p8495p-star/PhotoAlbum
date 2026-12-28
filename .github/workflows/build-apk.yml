@@ -42,6 +42,9 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Test MailCloud TV and Mobile
+        run: gradle -p MailCloud testTvDebugUnitTest testMobileDebugUnitTest
+
       - name: Build MailCloud TV and Mobile debug APKs
         run: gradle -p MailCloud assembleTvDebug assembleMobileDebug
 

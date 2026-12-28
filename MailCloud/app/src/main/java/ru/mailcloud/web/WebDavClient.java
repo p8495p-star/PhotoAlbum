@@ -52,6 +52,7 @@ final class WebDavClient {
     private final OkHttpClient http = new OkHttpClient.Builder()
             .connectTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .readTimeout(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .followRedirects(false)
             .build();
 
@@ -65,6 +66,11 @@ final class WebDavClient {
 
     interface TransferProgress {
         void onProgress(long downloadedBytes, long totalBytes);
+    }
+
+    interface UploadSource {
+        InputStream openStream() throws IOException;
+        long length();
     }
 
     static final class CancellationToken {
@@ -107,12 +113,15 @@ final class WebDavClient {
         void onEntry(Entry entry) throws IOException;
     }
 
-    private static final class ProgressFileRequestBody extends RequestBody {
-        private final File source;
+    private static final class ProgressUploadRequestBody extends RequestBody {
+        private static final int BUFFER_SIZE = 256 * 1024;
+
+        private final UploadSource source;
         private final MediaType mediaType;
         private final TransferProgress progress;
 
-        ProgressFileRequestBody(File source, MediaType mediaType, TransferProgress progress) {
+        ProgressUploadRequestBody(
+                UploadSource source, MediaType mediaType, TransferProgress progress) {
             this.source = source;
             this.mediaType = mediaType;
             this.progress = progress;
@@ -132,8 +141,10 @@ final class WebDavClient {
         public void writeTo(BufferedSink sink) throws IOException {
             long totalBytes = source.length();
             long sentBytes = 0L;
-            try (InputStream input = new FileInputStream(source)) {
-                byte[] buffer = new byte[64 * 1024];
+            InputStream opened = source.openStream();
+            if (opened == null) throw new IOException("Не удалось открыть источник загрузки.");
+            try (InputStream input = opened) {
+                byte[] buffer = new byte[BUFFER_SIZE];
                 int count;
                 while ((count = input.read(buffer)) != -1) {
                     if (Thread.currentThread().isInterrupted()) {
@@ -143,6 +154,9 @@ final class WebDavClient {
                     sentBytes += count;
                     if (progress != null) progress.onProgress(sentBytes, totalBytes);
                 }
+            }
+            if (totalBytes >= 0L && sentBytes != totalBytes) {
+                throw new IOException("Размер файла изменился во время загрузки.");
             }
         }
     }
@@ -357,6 +371,24 @@ final class WebDavClient {
         if (source == null || !source.isFile() || !source.canRead()) {
             throw new IOException("Выбранный файл недоступен для чтения.");
         }
+        uploadFile(parentFolderUrl, fileName, new UploadSource() {
+            @Override
+            public InputStream openStream() throws IOException {
+                return new FileInputStream(source);
+            }
+
+            @Override
+            public long length() {
+                return source.length();
+            }
+        }, mimeType, progress);
+    }
+
+    void uploadFile(String parentFolderUrl, String fileName, UploadSource source,
+                    String mimeType, TransferProgress progress) throws IOException {
+        if (source == null || source.length() < -1L) {
+            throw new IOException("Источник загрузки недоступен.");
+        }
         if (!isSupportedMediaFile(fileName)) {
             throw new IOException("Поддерживаются только фотографии и видео.");
         }
@@ -365,7 +397,7 @@ final class WebDavClient {
         MediaType type = MediaType.parse(
                 mimeType == null || mimeType.trim().isEmpty()
                         ? "application/octet-stream" : mimeType.trim());
-        RequestBody body = new ProgressFileRequestBody(source, type, progress);
+        RequestBody body = new ProgressUploadRequestBody(source, type, progress);
         Request request = request(destination)
                 .header("If-None-Match", "*")
                 .put(body)
