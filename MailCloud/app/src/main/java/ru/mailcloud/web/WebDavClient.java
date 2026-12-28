@@ -113,6 +113,12 @@ final class WebDavClient {
         void onEntry(Entry entry) throws IOException;
     }
 
+    static final class RemoteResourceNotFoundException extends IOException {
+        RemoteResourceNotFoundException(String resourceUrl) {
+            super("WebDAV-ресурс не найден (404): " + resourceUrl);
+        }
+    }
+
     private static final class ProgressUploadRequestBody extends RequestBody {
         private static final int BUFFER_SIZE = 256 * 1024;
 
@@ -244,6 +250,18 @@ final class WebDavClient {
 
     String rootUrl() {
         return baseUrl;
+    }
+
+    ArrayList<CloudEntry> listFolderIfExists(String folderUrl) throws IOException {
+        try {
+            return listFolder(folderUrl);
+        } catch (RemoteResourceNotFoundException missingFolder) {
+            return null;
+        }
+    }
+
+    String parentFolderUrl(String mediaUrl) throws IOException {
+        return DaySyncPlanner.parentFolderUrl(mediaUrl, baseUrl);
     }
 
     ArrayList<CloudEntry> listFolder(String folderUrl) throws IOException {
@@ -800,6 +818,7 @@ final class WebDavClient {
                 .build();
         try (Response response = http.newCall(request).execute()) {
             int code = response.code();
+            if (code == 404) throw new RemoteResourceNotFoundException(target);
             if (code != 207 && code != 200) throw new IOException(httpError(code));
             if (response.body() == null) throw new IOException("Пустой ответ WebDAV");
 

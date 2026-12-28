@@ -491,6 +491,21 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         return items;
     }
 
+    synchronized ArrayList<WebDavClient.MediaFile> loadAllFilesForDay(
+            int year, int month, int day, String filter) {
+        ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
+        String where = filterWhere(filter) + " AND " + DATE_EXPRESSION
+                + " > 0 AND " + DATE_KEY_EXPRESSION + " = ?" + folderScopeWhere();
+        String[] args = withFolderScopeArgs(new String[]{dateKey(year, month, day)}, 1);
+        String sql = "SELECT url, name, is_video, size, modified_at, date_taken, created_at, date_source FROM "
+                + TABLE_MEDIA + " WHERE " + where + " ORDER BY " + DATE_EXPRESSION
+                + " ASC, name COLLATE NOCASE ASC, url ASC";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, args)) {
+            while (cursor.moveToNext()) items.add(mediaFileFromCursor(cursor));
+        }
+        return items;
+    }
+
     synchronized long countFiles(long from, long to, String filter) {
         String where = filterWhere(filter) + " AND " + DATE_EXPRESSION + " >= ? AND " +
                 DATE_EXPRESSION + " < ?" + folderScopeWhere();
