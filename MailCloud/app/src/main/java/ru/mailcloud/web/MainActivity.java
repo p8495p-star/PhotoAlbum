@@ -3903,6 +3903,10 @@ public class MainActivity extends Activity {
             String localName = localEntry.getName();
             if (localName == null || localName.trim().isEmpty()) continue;
 
+            // MediaProvider may expose deleted Android media through SAF as
+            // ".trashed-<timestamp>-<original-name>". It must not be uploaded again.
+            if (AutoUploadFileFilter.isAndroidTrashedEntry(localName)) continue;
+
             if (localEntry.isDirectory()) {
                 if (!isValidFolderName(localName)) {
                     summary.failure("Пропущена папка с недопустимым именем: " + localName);
