@@ -4490,7 +4490,7 @@ public class MainActivity extends Activity {
 
     private void showSettingsDialog() {
         ArrayList<String> actions = new ArrayList<>();
-        actions.add("Поиск дублей (до 100 копий)");
+        actions.add("Поиск дублей (до 50 лишних копий)");
         actions.add("Поиск скриншотов (до 100)");
         actions.add("Проверить обновления приложения");
         actions.add("Обновить список");
@@ -5653,7 +5653,7 @@ public class MainActivity extends Activity {
                         ArrayList<DuplicateGroup> cachedDuplicates =
                                 duplicateGroupsFromHashes(cachedGroups);
                         finishMaintenanceOperation();
-                        showDuplicateResults(cachedDuplicates, 0, 0, 0);
+                        showDuplicateResults(cachedDuplicates, 0, 0, remaining);
                         return;
                     }
 
@@ -6082,7 +6082,7 @@ public class MainActivity extends Activity {
                 + "\nНовых SHA-256 проверок в этом запуске: " + checkedFiles
                 + "\nОсталось непроверенных кандидатов: " + remainingCandidates
                 + "\nОшибок чтения: " + errors
-                + "\n\nСамая ранняя копия каждой группы остаётся. "
+                + "\n\nВ галерее показаны только лишние копии. Например, из двух одинаковых файлов будет показан один — исходная копия остаётся. "
                 + "Хеши сохраняются, поэтому повторный запуск продолжит проверку без повторной загрузки уже проверенных файлов. "
                 + "Ничего не удаляется автоматически.";
         new AlertDialog.Builder(this)
