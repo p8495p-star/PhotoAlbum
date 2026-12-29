@@ -230,6 +230,7 @@ public class MainActivity extends Activity {
                 return thread;
             });
     private String lastCompletedSelectedDaySyncKey;
+    private String renderedGalleryDayKey;
     private final ExecutorService mediaMetadataIndexer = Executors.newFixedThreadPool(2, task -> {
         Thread thread = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
@@ -842,9 +843,14 @@ public class MainActivity extends Activity {
     }
 
     private void showCalendar() {
-        // Preserve the live gallery position before replacing its views, including
-        // when a background sync refreshes the same day.
-        persistGalleryPosition();
+        // Only persist the position when the current view actually belongs to the
+        // selected day. Date-selection handlers reset the position before changing
+        // selectedDay, so the previous day's scroll must not leak into a new date.
+        if (level == 3 && renderedGalleryDayKey != null
+                && renderedGalleryDayKey.equals(
+                        selectedDaySyncKey(selectedYear, selectedMonth, selectedDay))) {
+            persistGalleryPosition();
+        }
         viewerOpenRequestToken++;
         clearViewerTransitionOverlay();
         releaseVideoPlayer();
@@ -892,6 +898,8 @@ public class MainActivity extends Activity {
         renderCalendarLevel();
         restoreGalleryPosition();
         persistGalleryPosition();
+        renderedGalleryDayKey = level == 3
+                ? selectedDaySyncKey(selectedYear, selectedMonth, selectedDay) : null;
         scheduleVisibleThumbnailLoads();
         // The gallery is already visible from SQLite. Reconcile this day without
         // keeping the user on a synchronization/progress screen.
@@ -2396,7 +2404,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static final long SELECTED_DAY_SYNC_TIMEOUT_MS = 15_000L;
+    private static final long SELECTED_DAY_FOLDER_TIMEOUT_MS = 10_000L;
 
     private SelectedDaySyncResult synchronizeSelectedDay(
             int year, int month, int day, long interactionVersionAtStart,
@@ -2424,35 +2432,31 @@ public class MainActivity extends Activity {
                 new ExecutorCompletionService<>(selectedDayFolderSyncWorker);
         ArrayList<Future<SelectedDayFolderSyncResult>> active = new ArrayList<>();
         ArrayList<WebDavClient.MediaFile> changedRemoteItems = new ArrayList<>();
-        long syncDeadline = SystemClock.elapsedRealtime() + SELECTED_DAY_SYNC_TIMEOUT_MS;
         int nextFolder = 0;
         int completedFolders = 0;
 
         // Keep only three listings in flight. LinkedHashMap order means folders
         // represented on the visible page are checked before the rest of the day.
+        // Each remote call has its own timeout; the full-day sweep continues in the
+        // background and never delays opening or using the gallery.
         while (completedFolders < folders.size()) {
             while (active.size() < MAX_PARALLEL_SELECTED_DAY_FOLDERS
-                    && nextFolder < folders.size()
-                    && SystemClock.elapsedRealtime() < syncDeadline) {
+                    && nextFolder < folders.size()) {
                 final Map.Entry<String, ArrayList<String>> folder = folders.get(nextFolder++);
                 final ArrayList<String> folderUrls = new ArrayList<>(folder.getValue());
                 active.add(completion.submit(() -> synchronizeSelectedDayFolder(
                         folder.getKey(), folderUrls, cachedByUrl,
-                        Math.max(1L, syncDeadline - SystemClock.elapsedRealtime()))));
+                        SELECTED_DAY_FOLDER_TIMEOUT_MS)));
             }
-
-            long remainingTimeout = syncDeadline - SystemClock.elapsedRealtime();
-            if (remainingTimeout <= 0L) break;
 
             final Future<SelectedDayFolderSyncResult> completed;
             try {
-                completed = completion.poll(remainingTimeout, TimeUnit.MILLISECONDS);
+                completed = completion.take();
             } catch (InterruptedException interrupted) {
                 for (Future<?> task : active) task.cancel(true);
                 Thread.currentThread().interrupt();
                 throw new IOException("Синхронизация дня прервана.", interrupted);
             }
-            if (completed == null) break;
             active.remove(completed);
             completedFolders++;
 
@@ -2473,11 +2477,6 @@ public class MainActivity extends Activity {
                 result.failedFolders++;
             }
         }
-
-        // A slow/unavailable folder must never hold the gallery open. Successful
-        // folder results are still applied; unfinished folders retain their cache.
-        for (Future<?> task : active) task.cancel(true);
-        result.failedFolders += folders.size() - completedFolders;
 
         if (!changedRemoteItems.isEmpty()) {
             ArrayList<WebDavClient.MediaFile> resolved = resolveDateBatch(changedRemoteItems);
