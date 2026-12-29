@@ -362,7 +362,10 @@ public final class DuplicateAutoCleanupWorker extends Worker {
                 }
             }
 
-            if (!unverified.isEmpty()) {
+            // Without one trusted cached hash, at least two files in this size
+            // group must remain eligible for hashing. A lone file cannot prove a duplicate.
+            if (!unverified.isEmpty()
+                    && (hasStrongCachedHash || unverified.size() >= 2)) {
                 candidatesBySize.add(unverified);
                 groupHasStrongHash.add(hasStrongCachedHash);
                 pendingCount += unverified.size();
