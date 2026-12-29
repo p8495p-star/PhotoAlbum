@@ -717,6 +717,8 @@ public class MainActivity extends Activity {
             });
         } catch (RuntimeException rejected) {
             sharedCatalogSyncScheduled.set(false);
+            AppErrorLog.record("SHARED_CATALOG_QUEUE_REJECTED",
+                    "Постановка синхронизации общего каталога в очередь", rejected);
         }
     }
 
@@ -912,8 +914,9 @@ public class MainActivity extends Activity {
 
             return indexDatabase.updateResolvedMetadataDate(
                     item, info.timestamp, info.source);
-        } catch (Exception ignored) {
+        } catch (Exception failure) {
             // Keep the RETRY_METADATA marker; a later refresh can retry this file.
+            AppErrorLog.record("MEDIA_METADATA_ENRICHMENT", item == null ? "unknown media" : item.name, failure);
             return false;
         }
     }
@@ -2561,6 +2564,7 @@ public class MainActivity extends Activity {
                     }
                     uploaded++;
                 } catch (Exception exception) {
+                    AppErrorLog.record("MANUAL_UPLOAD_FILE", fileName, exception);
                     String message = exception.getMessage();
                     errors.add(fileName + ": "
                             + (message == null || message.trim().isEmpty()
@@ -3276,7 +3280,9 @@ public class MainActivity extends Activity {
                         bitmap = decodeThumbnail(bytes, item.url);
                     }
                 }
-            } catch (Exception ignored) { }
+            } catch (Exception failure) {
+                AppErrorLog.record("THUMBNAIL_LOAD", item.name, failure);
+            }
 
             final Bitmap loadedBitmap = bitmap;
             runOnUiThread(() -> {
@@ -3918,11 +3924,13 @@ public class MainActivity extends Activity {
                             applyViewerRotation();
                         }
                     });
-                } catch (IOException ignored) {
+                } catch (IOException failure) {
+                    AppErrorLog.record("SHARED_ROTATION_READ", item.name, failure);
                     // Local rotation remains usable offline; the next open retries.
                 }
             });
-        } catch (RuntimeException ignored) {
+        } catch (RuntimeException rejected) {
+            AppErrorLog.record("SHARED_ROTATION_READ_QUEUE_REJECTED", item.name, rejected);
             // Activity is shutting down.
         }
     }
@@ -3936,6 +3944,7 @@ public class MainActivity extends Activity {
                 try {
                     activeClient.setSharedRotation(mediaUrl, normalized);
                 } catch (IOException exception) {
+                    AppErrorLog.record("SHARED_ROTATION_WRITE", mediaUrl, exception);
                     runOnUiThread(() -> {
                         if (!isFinishing() && showingViewer && currentViewer != null
                                 && mediaUrl.equals(currentViewer.url)) {
@@ -3946,7 +3955,8 @@ public class MainActivity extends Activity {
                     });
                 }
             });
-        } catch (RuntimeException ignored) {
+        } catch (RuntimeException rejected) {
+            AppErrorLog.record("SHARED_ROTATION_QUEUE_REJECTED", mediaUrl, rejected);
             // Local setting is already saved.
         }
     }
@@ -4929,6 +4939,7 @@ public class MainActivity extends Activity {
             HashMap<String, String> remoteHashCache = new HashMap<>();
             syncAutoUploadDirectory(sourceFolder, destinationUrl, 0, summary, remoteHashCache);
         } catch (Exception exception) {
+            AppErrorLog.record("AUTO_UPLOAD", "Фоновая автозагрузка", exception);
             summary.failure(exception.getMessage() == null ? "ошибка автозагрузки" : exception.getMessage());
         } finally {
             autoUploadInProgress.set(false);
@@ -5745,6 +5756,9 @@ public class MainActivity extends Activity {
             int metadataChecked = 0;
             int metadataErrors = 0;
             int networkErrors = 0;
+            // A DNS failure affects every queued WebDAV metadata request. Stop this
+            // scan after the first one instead of producing one identical log per file.
+            AtomicBoolean screenshotHostUnavailable = new AtomicBoolean(false);
             boolean cancelled = false;
             String fatalError = null;
 
@@ -5801,8 +5815,11 @@ public class MainActivity extends Activity {
                     int next = 0;
                     int active = 0;
 
-                    while (next < metadataCandidates.size() || active > 0) {
+                    while ((next < metadataCandidates.size()
+                            && !maintenanceCancelRequested
+                            && !screenshotHostUnavailable.get()) || active > 0) {
                         while (!maintenanceCancelRequested
+                                && !screenshotHostUnavailable.get()
                                 && next < metadataCandidates.size()
                                 && active < MAX_PARALLEL_SCREENSHOT_METADATA_CHECKS) {
                             final WebDavClient.MediaFile item = metadataCandidates.get(next++);
@@ -5834,6 +5851,22 @@ public class MainActivity extends Activity {
                                             || (maintenanceCancellation != null
                                                 && maintenanceCancellation.isCancelled())) {
                                         return new ScreenshotMetadataCheck(item, null, "CANCELLED", "Операция отменена.");
+                                    }
+                                    if (ScreenshotNetworkFailureClassifier.isNameResolutionFailure(networkFailure)) {
+                                        if (screenshotHostUnavailable.compareAndSet(false, true)) {
+                                            AppErrorLog.record("SCREENSHOT_DNS_UNAVAILABLE",
+                                                    "webdav.cloud.mail.ru", networkFailure);
+                                            WebDavClient.CancellationToken cancellation = maintenanceCancellation;
+                                            if (cancellation != null) cancellation.cancel();
+                                            return new ScreenshotMetadataCheck(item, null, "NETWORK",
+                                                    "Не удалось разрешить адрес webdav.cloud.mail.ru.");
+                                        }
+                                        return new ScreenshotMetadataCheck(item, null, "CANCELLED",
+                                                "Запрос остановлен после сбоя DNS.");
+                                    }
+                                    if (screenshotHostUnavailable.get()) {
+                                        return new ScreenshotMetadataCheck(item, null, "CANCELLED",
+                                                "Запрос остановлен после сбоя DNS.");
                                     }
                                     String category = classifyScreenshotNetworkFailure(networkFailure);
                                     AppErrorLog.record(category, item.name, networkFailure);
@@ -5893,8 +5926,9 @@ public class MainActivity extends Activity {
                                             + " • EXIF/формат: " + metadataErrors);
                         }
                     }
-                    cancelled = maintenanceCancelRequested
-                            || (maintenanceCancellation != null && maintenanceCancellation.isCancelled());
+                    // The shared token is also cancelled by the DNS circuit breaker.
+                    // Only the explicit user action should mark the operation as user-cancelled.
+                    cancelled = maintenanceCancelRequested;
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -5919,6 +5953,13 @@ public class MainActivity extends Activity {
             final int checkedMetadata = metadataChecked;
             final int unreadable = metadataErrors;
             final int networkFailed = networkErrors;
+            final boolean hostUnavailable = screenshotHostUnavailable.get();
+            if (unreadable + networkFailed > 0) {
+                AppErrorLog.recordMessage("SCREENSHOT_SEARCH_SUMMARY", "Поиск скриншотов",
+                        "Проверено: " + scanned + "; найдено: " + screenshots.size()
+                                + "; сетевых ошибок: " + networkFailed
+                                + "; ошибок EXIF/формата: " + unreadable);
+            }
             final boolean wasCancelled = cancelled || maintenanceCancelRequested;
             final String error = fatalError;
             runOnUiThread(() -> {
@@ -5937,6 +5978,22 @@ public class MainActivity extends Activity {
                     Toast.makeText(this, "Поиск остановлен. Его можно запустить снова.",
                             Toast.LENGTH_SHORT).show();
                     updateScreenshotSearchBanner();
+                    return;
+                }
+
+                if (hostUnavailable) {
+                    screenshotSearchFinished = false;
+                    screenshotSearchFailed = true;
+                    screenshotSearchError = "DNS: webdav.cloud.mail.ru";
+                    screenshotSearchResults.clear();
+                    screenshotSearchResults.addAll(finalResults);
+                    screenshotSearchStatus = "Поиск приостановлен: не удаётся определить адрес webdav.cloud.mail.ru. "
+                            + "Проверено: " + checkedFiles + ", найдено: " + found
+                            + ". Проверьте подключение и DNS, затем нажмите «Повторить».";
+                    updateScreenshotSearchBanner();
+                    Toast.makeText(this,
+                            "Нет доступа к серверу Mail.ru по DNS. Ошибка записана один раз; поиск можно повторить.",
+                            Toast.LENGTH_LONG).show();
                     return;
                 }
 
@@ -6021,6 +6078,11 @@ public class MainActivity extends Activity {
             if (processed > 0) requestSharedCatalogSync();
             final int checked = processed;
             final int failed = errors;
+            if (failed > 0) {
+                AppErrorLog.recordMessage("DUPLICATE_SCAN_SUMMARY", "Поиск дублей",
+                        "Проверено SHA-256: " + checked + "; ошибок чтения: " + failed
+                                + "; непроверенных кандидатов осталось: " + remainingCandidateCount);
+            }
             final boolean cancelled = maintenanceCancelRequested
                     || (maintenanceCancellation != null && maintenanceCancellation.isCancelled());
             runOnUiThread(() -> {
@@ -6066,10 +6128,17 @@ public class MainActivity extends Activity {
                     + "\nОшибок чтения: " + errors
                     + (remainingCandidates > 0
                     ? "\nОсталось непроверенных кандидатов: " + remainingCandidates
-                    + "\nЗапусти поиск ещё раз — проверится следующая партия по 50 файлов."
-                    : "\nВсе файлы одинакового размера проверены; точных совпадений нет.");
-            new AlertDialog.Builder(this).setTitle(title).setMessage(message)
-                    .setPositiveButton("ОК", null).show();
+                    + "\nЗа один запуск проверяется не больше 50 файлов. Можно перейти к следующей партии."
+                    : "\nВсе доступные группы одинакового размера проверены; точных совпадений нет.");
+            AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                    .setTitle(title).setMessage(message);
+            if (remainingCandidates > 0) {
+                builder.setNegativeButton("Закрыть", null)
+                        .setPositiveButton("Следующая партия", (dialog, which) -> startDuplicateSearch());
+            } else {
+                builder.setPositiveButton("ОК", null);
+            }
+            builder.show();
             return;
         }
 
@@ -6082,16 +6151,19 @@ public class MainActivity extends Activity {
                 + "\nНовых SHA-256 проверок в этом запуске: " + checkedFiles
                 + "\nОсталось непроверенных кандидатов: " + remainingCandidates
                 + "\nОшибок чтения: " + errors
-                + "\n\nВ галерее показаны только лишние копии. Например, из двух одинаковых файлов будет показан один — исходная копия остаётся. "
-                + "Хеши сохраняются, поэтому повторный запуск продолжит проверку без повторной загрузки уже проверенных файлов. "
-                + "Ничего не удаляется автоматически.";
-        new AlertDialog.Builder(this)
+                + "\n\nВажно: если одинаковых файла два, в галерею попадает одна лишняя копия, а исходник остаётся. "
+                + "Поэтому один элемент в галерее может означать пару одинаковых файлов. "
+                + "Хеши сохраняются, следующий запуск продолжит с непроверенных файлов. Ничего автоматически не удаляется.";
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle("Найдены одинаковые файлы")
                 .setMessage(message)
                 .setNegativeButton("Закрыть", null)
                 .setPositiveButton("Посмотреть в галерее",
-                        (dialog, which) -> openMaintenanceResultsGallery("Дубли", reviewItems))
-                .show();
+                        (dialog, which) -> openMaintenanceResultsGallery("Дубли", reviewItems));
+        if (remainingCandidates > 0) {
+            builder.setNeutralButton("Следующая партия", (dialog, which) -> startDuplicateSearch());
+        }
+        builder.show();
     }
 
     private ArrayList<WebDavClient.MediaFile> duplicateReviewItems(
@@ -6778,6 +6850,7 @@ public class MainActivity extends Activity {
                     showAvailableUpdateDialog(update);
                 });
             } catch (Exception exception) {
+                AppErrorLog.record("MANUAL_UPDATE_CHECK", "Проверка обновлений приложения", exception);
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
                         new AlertDialog.Builder(this)
@@ -6831,6 +6904,7 @@ public class MainActivity extends Activity {
                     if (!isFinishing()) requestApkInstall(apk);
                 });
             } catch (Exception exception) {
+                AppErrorLog.record("UPDATE_DOWNLOAD", "Скачивание APK обновления", exception);
                 runOnUiThread(() -> {
                     if (!isFinishing()) {
                         showCalendar();
@@ -6870,6 +6944,7 @@ public class MainActivity extends Activity {
             install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(install);
         } catch (Exception exception) {
+            AppErrorLog.record("APK_INSTALLER_OPEN", "Запуск установщика APK", exception);
             Toast.makeText(this,
                     "Не удалось открыть установщик: " + exception.getMessage(),
                     Toast.LENGTH_LONG).show();
