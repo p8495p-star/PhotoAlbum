@@ -230,9 +230,17 @@ final class SharedCatalogSync {
                 throw new IOException("Не удалось прочитать событие " + sequence
                         + " устройства " + remoteDeviceId + ".", exception);
             }
-            if (!remoteDeviceId.equals(event.deviceId) || event.sequence != sequence
-                    || !client.isInsideRootResource(event.url)) {
+            if (!remoteDeviceId.equals(event.deviceId) || event.sequence != sequence) {
                 throw new IOException("Событие общего каталога не прошло проверку источника или адреса.");
+            }
+            if (SharedCatalogEvent.SCREENSHOT_BATCH.equals(event.operation)) {
+                for (SharedCatalogEvent.ScreenshotResult item : event.screenshotResults) {
+                    if (!client.isInsideRootResource(item.url)) {
+                        throw new IOException("Пакет скриншотных метаданных содержит адрес вне облака.");
+                    }
+                }
+            } else if (!client.isInsideRootResource(event.url)) {
+                throw new IOException("Событие общего каталога содержит адрес вне облака.");
             }
 
             boolean resourceAvailable = true;
