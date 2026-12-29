@@ -168,6 +168,9 @@ final class SharedCatalogSync {
             String devicesRoot) throws IOException {
         String remoteDeviceFolder = childFolderUrl(devicesRoot, remoteDeviceId);
         String headUrl = childFileUrl(remoteDeviceFolder, "head.json");
+        // A device folder can be visible before its first head.json write.
+        // This is an incomplete registration, not a broken catalogue.
+        if (!client.resourceExists(headUrl)) return new PullResult(0, 0, false);
         final JSONObject head;
         try {
             head = new JSONObject(client.readTextFile(headUrl, MAX_HEAD_BYTES));
