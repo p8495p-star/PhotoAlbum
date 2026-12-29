@@ -3925,12 +3925,12 @@ public class MainActivity extends Activity {
                         }
                     });
                 } catch (IOException failure) {
-                    AppErrorLog.record("SHARED_ROTATION_READ", mediaUrl, failure);
+                    AppErrorLog.record("SHARED_ROTATION_READ", item.name, failure);
                     // Local rotation remains usable offline; the next open retries.
                 }
             });
         } catch (RuntimeException rejected) {
-            AppErrorLog.record("SHARED_ROTATION_READ_QUEUE_REJECTED", mediaUrl, rejected);
+            AppErrorLog.record("SHARED_ROTATION_READ_QUEUE_REJECTED", item.name, rejected);
             // Activity is shutting down.
         }
     }
