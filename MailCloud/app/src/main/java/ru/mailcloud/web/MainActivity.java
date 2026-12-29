@@ -5539,6 +5539,15 @@ public class MainActivity extends Activity {
         });
     }
 
+    private boolean flushScreenshotMetadataBatch(
+            ArrayList<SharedCatalogEvent.ScreenshotResult> batch) {
+        if (batch == null || batch.isEmpty()) return false;
+        indexDatabase.enqueueSharedCatalogEvent(SharedCatalogEvent.screenshotBatch(
+                indexDatabase.getSharedCatalogDeviceId(), batch));
+        batch.clear();
+        return true;
+    }
+
     private void startScreenshotSearch() {
         if (client == null || indexDatabase == null) {
             Toast.makeText(this, "Сначала подключись к облаку Mail.ru.", Toast.LENGTH_SHORT).show();
@@ -5567,6 +5576,8 @@ public class MainActivity extends Activity {
         mediaMaintenanceWorker.execute(() -> {
             ArrayList<WebDavClient.MediaFile> screenshots = new ArrayList<>();
             HashSet<String> screenshotUrls = new HashSet<>();
+            ArrayList<SharedCatalogEvent.ScreenshotResult> shareableMetadata = new ArrayList<>();
+            boolean shareableEventsQueued = false;
             int scanned = 0;
             int metadataChecked = 0;
             int metadataErrors = 0;
@@ -5586,17 +5597,29 @@ public class MainActivity extends Activity {
                     }
                     if (item.video) continue;
                     scanned++;
+                    Boolean knownScreenshot = null;
                     if (MediaSearchFilters.isScreenshot(item.name, item.url)) {
+                        knownScreenshot = true;
                         if (screenshotUrls.add(item.url)) screenshots.add(item);
                         indexDatabase.updateScreenshotMetadata(item, true);
                     } else {
                         Boolean cached = cachedMetadata.get(item.url);
                         if (cached != null) {
+                            knownScreenshot = cached;
                             if (cached && screenshotUrls.add(item.url)) screenshots.add(item);
                         } else {
                             metadataCandidates.add(item);
                         }
                     }
+
+                    if (knownScreenshot != null) {
+                        shareableMetadata.add(new SharedCatalogEvent.ScreenshotResult(
+                                item.url, item.size, item.modifiedAt, knownScreenshot));
+                        if (shareableMetadata.size() >= 50) {
+                            shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
+                        }
+                    }
+
                     if (scanned % 500 == 0) {
                         setScreenshotSearchProgress(scanned, Math.max(1, allFiles.size()),
                                 screenshots.size(), "Подготовка: " + scanned + " из "
@@ -5655,8 +5678,16 @@ public class MainActivity extends Activity {
                             ScreenshotMetadataCheck check = completed.get();
                             if (check.screenshot == null) {
                                 metadataErrors++;
-                            } else if (check.screenshot && screenshotUrls.add(check.item.url)) {
-                                screenshots.add(check.item);
+                            } else {
+                                if (check.screenshot && screenshotUrls.add(check.item.url)) {
+                                    screenshots.add(check.item);
+                                }
+                                shareableMetadata.add(new SharedCatalogEvent.ScreenshotResult(
+                                        check.item.url, check.item.size,
+                                        check.item.modifiedAt, check.screenshot));
+                                if (shareableMetadata.size() >= 50) {
+                                    shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
+                                }
                             }
                         } catch (ExecutionException | java.util.concurrent.CancellationException exception) {
                             if (!maintenanceCancelRequested) metadataErrors++;
@@ -5681,6 +5712,9 @@ public class MainActivity extends Activity {
                 fatalError = exception.getMessage();
             }
 
+            shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
+            if (shareableEventsQueued) requestSharedCatalogSync();
+
             ArrayList<WebDavClient.MediaFile> finalResults = new ArrayList<>();
             try {
                 finalResults.addAll(indexDatabase.loadScreenshotFiles(MAX_MAINTENANCE_REVIEW_ITEMS));
@@ -5689,7 +5723,6 @@ public class MainActivity extends Activity {
             }
 
             final int found = indexDatabase.countScreenshotFiles();
-            if (found > 0) requestSharedCatalogSync();
             final int checkedFiles = scanned;
             final int checkedMetadata = metadataChecked;
             final int unreadable = metadataErrors;
