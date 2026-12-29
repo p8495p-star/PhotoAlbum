@@ -1458,7 +1458,22 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     }
 
     synchronized void updateFileHash(WebDavClient.MediaFile item, String hash) {
-        updateFileHash(item, hash, "");
+        if (item == null || item.url == null || item.url.isEmpty()
+                || hash == null || hash.isEmpty()) return;
+        String previousHash = null;
+        String previousEtag = "";
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT sha256, etag FROM " + TABLE_HASH_CACHE
+                        + " WHERE url = ? AND size = ? AND modified_at = ?",
+                new String[]{item.url, String.valueOf(item.size), String.valueOf(item.modifiedAt)})) {
+            if (cursor.moveToFirst()) {
+                previousHash = cursor.getString(0);
+                previousEtag = cursor.getString(1);
+            }
+        }
+        // Shared-catalog hash events may arrive without an ETag. Preserve a local
+        // version token only when the imported SHA-256 is exactly the same.
+        updateFileHash(item, hash, hash.equals(previousHash) ? previousEtag : "");
     }
 
     synchronized void updateFileHash(WebDavClient.MediaFile item, String hash, String etag) {
