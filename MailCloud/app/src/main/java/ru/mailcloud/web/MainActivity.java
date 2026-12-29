@@ -216,7 +216,7 @@ public class MainActivity extends Activity {
         return thread;
     });
     private final Set<String> selectedDaySyncQueued = ConcurrentHashMap.newKeySet();
-    private String lastScheduledSelectedDaySyncKey;
+    private String lastCompletedSelectedDaySyncKey;
     private final ExecutorService mediaMetadataIndexer = Executors.newFixedThreadPool(2, task -> {
         Thread thread = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
@@ -822,6 +822,20 @@ public class MainActivity extends Activity {
     }
 
     private void showCalendar() {
+        if (!folderNavigationMode && level == 3 && client != null && indexDatabase != null) {
+            String dayKey = selectedDaySyncKey(selectedYear, selectedMonth, selectedDay);
+            boolean syncQueued = selectedDaySyncQueued.contains(dayKey);
+            if (SelectedDaySyncGate.shouldWait(
+                    level, folderNavigationMode, true,
+                    dayKey, lastCompletedSelectedDaySyncKey, syncQueued)) {
+                if (syncQueued) showSelectedDaySyncProgress();
+                else scheduleSelectedDaySync();
+                return;
+            }
+        } else if (folderNavigationMode || level != 3) {
+            if (selectedDaySyncQueued.isEmpty()) lastCompletedSelectedDaySyncKey = null;
+        }
+
         viewerOpenRequestToken++;
         clearViewerTransitionOverlay();
         releaseVideoPlayer();
@@ -867,11 +881,6 @@ public class MainActivity extends Activity {
         restoreGalleryPosition();
         persistGalleryPosition();
         scheduleVisibleThumbnailLoads();
-        if (folderNavigationMode || level != 3) {
-            lastScheduledSelectedDaySyncKey = null;
-        } else {
-            scheduleSelectedDaySync();
-        }
     }
 
     private boolean restoreSavedGalleryPosition() {
@@ -2286,6 +2295,15 @@ public class MainActivity extends Activity {
         return new long[]{from, end.getTimeInMillis()};
     }
 
+    private String selectedDaySyncKey(int year, int month, int day) {
+        return String.format(Locale.US, "%04d-%02d-%02d", year, month, day);
+    }
+
+    private void showSelectedDaySyncProgress() {
+        String dateLabel = selectedDay + " " + monthName(selectedMonth) + " " + selectedYear;
+        showProgress("Синхронизирую " + dateLabel + "…");
+    }
+
     private void scheduleSelectedDaySync() {
         if (folderNavigationMode || level != 3 || client == null || indexDatabase == null
                 || selectedYear <= 0 || selectedMonth <= 0 || selectedDay <= 0) return;
@@ -2293,12 +2311,17 @@ public class MainActivity extends Activity {
         final int year = selectedYear;
         final int month = selectedMonth;
         final int day = selectedDay;
-        final String key = String.format(Locale.US, "%04d-%02d-%02d",
-                year, month, day);
-        if (key.equals(lastScheduledSelectedDaySyncKey)) return;
-        lastScheduledSelectedDaySyncKey = key;
-        if (!selectedDaySyncQueued.add(key)) return;
+        final String key = selectedDaySyncKey(year, month, day);
+        if (selectedDaySyncQueued.contains(key)) {
+            showSelectedDaySyncProgress();
+            return;
+        }
+        if (!selectedDaySyncQueued.add(key)) {
+            showSelectedDaySyncProgress();
+            return;
+        }
 
+        showSelectedDaySyncProgress();
         final long interactionVersionAtStart = userInteractionVersion;
         try {
             selectedDaySyncWorker.execute(() -> {
@@ -2309,39 +2332,43 @@ public class MainActivity extends Activity {
                             year, month, day, interactionVersionAtStart);
                 } catch (Exception exception) {
                     failure = exception;
-                } finally {
-                    selectedDaySyncQueued.remove(key);
                 }
 
                 final SelectedDaySyncResult syncResult = result;
                 final Exception syncFailure = failure;
                 runOnUiThread(() -> {
-                    if (isFinishing() || folderNavigationMode || showingViewer
-                            || level != 3 || selectedYear != year || selectedMonth != month
-                            || selectedDay != day) return;
+                    selectedDaySyncQueued.remove(key);
+                    if (isFinishing()) return;
+
+                    boolean stillOnRequestedDay = !folderNavigationMode && !showingViewer
+                            && level == 3 && selectedYear == year
+                            && selectedMonth == month && selectedDay == day;
+                    if (!stillOnRequestedDay) return;
+
+                    // Mark this date complete only on the UI thread, immediately
+                    // before rendering. Re-entering while the worker is active
+                    // continues to show the progress screen.
+                    lastCompletedSelectedDaySyncKey = key;
+
+                    if (syncResult != null && syncResult.changed()) {
+                        selected.removeAll(syncResult.staleUrls);
+                        for (String url : syncResult.staleUrls) thumbnailCache.remove(url);
+                        for (String url : syncResult.changedUrls) thumbnailCache.remove(url);
+                    }
+
+                    // The gallery is built only after the WebDAV reconciliation
+                    // has finished (or failed and we deliberately fall back to cache).
+                    showCalendar();
 
                     if (syncFailure != null) {
                         Toast.makeText(this,
                                 "Не удалось полностью обновить этот день. Показаны сохранённые данные.",
                                 Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    if (syncResult == null) return;
-                    if (syncResult.changed()) {
-                        if (galleryScrollView != null) {
-                            galleryScrollY = galleryScrollView.getScrollY();
-                        }
-                        selected.removeAll(syncResult.staleUrls);
-                        for (String url : syncResult.staleUrls) thumbnailCache.remove(url);
-                        for (String url : syncResult.changedUrls) thumbnailCache.remove(url);
-                        showCalendar();
-                    }
-
-                    if (syncResult.failedFolders > 0) {
+                    } else if (syncResult != null && syncResult.failedFolders > 0) {
                         Toast.makeText(this,
                                 "Обновлены не все папки дня. Остальные данные сохранены.",
                                 Toast.LENGTH_SHORT).show();
-                    } else if (syncResult.removed > 0) {
+                    } else if (syncResult != null && syncResult.removed > 0) {
                         Toast.makeText(this,
                                 "Список дня обновлён. Устаревших файлов: " + syncResult.removed,
                                 Toast.LENGTH_SHORT).show();
@@ -2350,6 +2377,16 @@ public class MainActivity extends Activity {
             });
         } catch (RuntimeException rejected) {
             selectedDaySyncQueued.remove(key);
+            lastCompletedSelectedDaySyncKey = key;
+            runOnUiThread(() -> {
+                if (!isFinishing() && !folderNavigationMode && level == 3
+                        && selectedYear == year && selectedMonth == month && selectedDay == day) {
+                    showCalendar();
+                    Toast.makeText(this,
+                            "Синхронизация не запустилась. Показаны сохранённые данные.",
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
         }
     }
 
