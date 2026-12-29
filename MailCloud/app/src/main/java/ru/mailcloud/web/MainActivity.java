@@ -5173,21 +5173,31 @@ public class MainActivity extends Activity {
 
                 Map<String, String> cachedHashes = indexDatabase.loadCachedFileHashes();
                 HashMap<String, ArrayList<WebDavClient.MediaFile>> cachedGroups = new HashMap<>();
-                ArrayList<WebDavClient.MediaFile> unverifiedCandidates = new ArrayList<>();
+                ArrayList<ArrayList<WebDavClient.MediaFile>> unverifiedBySize = new ArrayList<>();
+                ArrayList<Boolean> groupHasCachedHash = new ArrayList<>();
                 int totalCandidateFiles = 0;
+                int totalUnverifiedCandidates = 0;
 
                 for (ArrayList<WebDavClient.MediaFile> group : bySize.values()) {
                     if (group.size() < 2) continue;
                     ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group);
                     totalCandidateFiles += sorted.size();
+                    ArrayList<WebDavClient.MediaFile> unverifiedGroup = new ArrayList<>();
+                    boolean hasCachedHash = false;
                     for (WebDavClient.MediaFile item : sorted) {
                         String cachedHash = cachedHashes.get(item.url);
                         if (cachedHash == null || cachedHash.isEmpty()) {
-                            unverifiedCandidates.add(item);
+                            unverifiedGroup.add(item);
                         } else {
+                            hasCachedHash = true;
                             String key = item.size + ":" + cachedHash;
                             cachedGroups.computeIfAbsent(key, ignored -> new ArrayList<>()).add(item);
                         }
+                    }
+                    if (!unverifiedGroup.isEmpty()) {
+                        unverifiedBySize.add(unverifiedGroup);
+                        groupHasCachedHash.add(hasCachedHash);
+                        totalUnverifiedCandidates += unverifiedGroup.size();
                     }
                 }
 
@@ -5210,10 +5220,10 @@ public class MainActivity extends Activity {
                 }
 
                 ArrayList<WebDavClient.MediaFile> batch =
-                        DuplicateScanBatchPlanner.firstBatch(
-                                unverifiedCandidates, MAX_DUPLICATE_HASH_FILES);
+                        DuplicateScanBatchPlanner.firstBatchBySizeGroup(
+                                unverifiedBySize, groupHasCachedHash, MAX_DUPLICATE_HASH_FILES);
                 int batchCount = batch.size();
-                int remainingCount = Math.max(0, unverifiedCandidates.size() - batchCount);
+                int remainingCount = Math.max(0, totalUnverifiedCandidates - batchCount);
                 long batchBytes = 0L;
                 for (WebDavClient.MediaFile item : batch) {
                     if (Long.MAX_VALUE - batchBytes < item.size) batchBytes = Long.MAX_VALUE;

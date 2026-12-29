@@ -3,6 +3,7 @@ package ru.mailcloud.web;
 import org.junit.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
@@ -11,37 +12,61 @@ import static org.junit.Assert.assertTrue;
 public class DuplicateScanBatchPlannerTest {
     @Test
     public void takesAtMostFiftyFilesForOneHashBatch() {
-        List<WebDavClient.MediaFile> candidates = new ArrayList<>();
-        for (int i = 0; i < 1300; i++) {
-            candidates.add(new WebDavClient.MediaFile(
-                    "https://cloud.example/" + i + ".jpg", "IMG_" + i + ".jpg",
-                    false, 1024, 1000L + i, 1000L + i));
+        List<List<String>> groups = new ArrayList<>();
+        List<Boolean> cached = new ArrayList<>();
+        for (int i = 0; i < 1300; i += 2) {
+            groups.add(Arrays.asList("file-" + i, "file-" + (i + 1)));
+            cached.add(false);
         }
 
-        ArrayList<WebDavClient.MediaFile> first =
-                DuplicateScanBatchPlanner.firstBatch(candidates, 50);
+        ArrayList<String> first = DuplicateScanBatchPlanner.firstBatchBySizeGroup(groups, cached, 50);
 
         assertEquals(50, first.size());
-        assertTrue(candidates.size() - first.size() > 0);
+        assertTrue(first.size() <= 50);
     }
 
     @Test
-    public void doesNotChangeSourceListWhenTakingBatch() {
-        List<String> values = new ArrayList<>();
-        for (int i = 0; i < 80; i++) values.add("file-" + i);
+    public void keepsUncachedFilesTogetherInPairs() {
+        List<List<String>> groups = Arrays.asList(
+                Arrays.asList("a1", "a2", "a3", "a4"),
+                Arrays.asList("b1", "b2", "b3"));
+        List<Boolean> cached = Arrays.asList(false, false);
 
-        ArrayList<String> batch = DuplicateScanBatchPlanner.firstBatch(values, 50);
+        ArrayList<String> first = DuplicateScanBatchPlanner.firstBatchBySizeGroup(groups, cached, 4);
 
-        assertEquals(50, batch.size());
-        assertEquals(80, values.size());
-        assertEquals("file-0", batch.get(0));
-        assertEquals("file-49", batch.get(49));
+        assertEquals(Arrays.asList("a1", "a2", "a3", "a4"), first);
+    }
+
+    @Test
+    public void comparesSingleUnknownFileAgainstExistingCachedHash() {
+        List<List<String>> groups = Arrays.asList(
+                Arrays.asList("new-1", "new-2", "new-3"));
+        List<Boolean> cached = Arrays.asList(true);
+
+        ArrayList<String> first = DuplicateScanBatchPlanner.firstBatchBySizeGroup(groups, cached, 2);
+
+        assertEquals(Arrays.asList("new-1", "new-2"), first);
+    }
+
+    @Test
+    public void doesNotSplitPairWhenOnlyOneSlotRemains() {
+        List<List<String>> groups = Arrays.asList(
+                Arrays.asList("known-a"),
+                Arrays.asList("new-b1", "new-b2"));
+        List<Boolean> cached = Arrays.asList(true, false);
+
+        ArrayList<String> first = DuplicateScanBatchPlanner.firstBatchBySizeGroup(groups, cached, 2);
+
+        assertEquals(1, first.size());
+        assertEquals("known-a", first.get(0));
     }
 
     @Test
     public void emptyOrNonPositiveLimitsReturnEmptyBatch() {
-        assertTrue(DuplicateScanBatchPlanner.firstBatch(null, 50).isEmpty());
-        assertTrue(DuplicateScanBatchPlanner.firstBatch(new ArrayList<String>(), 50).isEmpty());
-        assertTrue(DuplicateScanBatchPlanner.firstBatch(java.util.Arrays.asList("a", "b"), 0).isEmpty());
+        assertTrue(DuplicateScanBatchPlanner.firstBatchBySizeGroup(null, null, 50).isEmpty());
+        assertTrue(DuplicateScanBatchPlanner.firstBatchBySizeGroup(
+                new ArrayList<List<String>>(), null, 50).isEmpty());
+        assertTrue(DuplicateScanBatchPlanner.firstBatchBySizeGroup(
+                Arrays.asList(Arrays.asList("a", "b")), Arrays.asList(false), 0).isEmpty());
     }
 }
