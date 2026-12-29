@@ -980,9 +980,9 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         SQLiteDatabase db = getWritableDatabase();
         db.insertWithOnConflict(
                 TABLE_SCREENSHOT_METADATA, null, values, SQLiteDatabase.CONFLICT_REPLACE);
-        if (isCatalogSeeded(db)) {
+        if (isScreenshot && isCatalogSeeded(db)) {
             queueSharedCatalogEvent(db, SharedCatalogEvent.screenshot(
-                    catalogDeviceId(db), item.url, isScreenshot, item.size, item.modifiedAt));
+                    catalogDeviceId(db), item.url, true, item.size, item.modifiedAt));
         }
     }
 
@@ -1006,9 +1006,15 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         values.put("modified_at", item.modifiedAt);
         values.put("sha256", hash);
         SQLiteDatabase db = getWritableDatabase();
+        String previousHash = null;
+        try (Cursor cursor = db.rawQuery(
+                "SELECT sha256 FROM " + TABLE_HASH_CACHE + " WHERE url = ? AND size = ? AND modified_at = ?",
+                new String[]{item.url, String.valueOf(item.size), String.valueOf(item.modifiedAt)})) {
+            if (cursor.moveToFirst()) previousHash = cursor.getString(0);
+        }
         db.insertWithOnConflict(
                 TABLE_HASH_CACHE, null, values, SQLiteDatabase.CONFLICT_REPLACE);
-        if (isCatalogSeeded(db)) {
+        if (!hash.equals(previousHash) && isCatalogSeeded(db)) {
             queueSharedCatalogEvent(db, SharedCatalogEvent.hash(
                     catalogDeviceId(db), item.url, hash, item.size, item.modifiedAt));
         }
@@ -1057,11 +1063,9 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                         " AND date_source LIKE 'RETRY_METADATA%'",
                 new String[]{item.url, String.valueOf(item.size),
                         String.valueOf(item.modifiedAt), String.valueOf(item.modifiedAt)});
-        if (updated > 0 && isCatalogSeeded(getWritableDatabase())) {
-            queueSharedCatalogEvent(getWritableDatabase(),
-                    SharedCatalogEvent.date(catalogDeviceId(getWritableDatabase()),
-                            item.withDate(dateTaken, source)));
-        }
+        // EXIF dates can be independently resolved by the other device from
+        // the same media file. Only explicit user date edits are journaled by
+        // updateCaptureMetadata(), avoiding tens of thousands of one-time events.
         return updated > 0;
     }
 

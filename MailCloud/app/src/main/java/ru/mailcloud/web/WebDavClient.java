@@ -1157,6 +1157,19 @@ final class WebDavClient {
         return isInsideRoot(value);
     }
 
+    boolean collectionExists(String collectionUrl) throws IOException {
+        if (!isInsideRoot(collectionUrl)) {
+            throw new IOException("Отклонён адрес коллекции WebDAV.");
+        }
+        final boolean[] found = {false};
+        try {
+            propfind(collectionUrl, "0", entry -> found[0] = true);
+        } catch (RemoteResourceNotFoundException missing) {
+            return false;
+        }
+        return found[0];
+    }
+
     private boolean isInsideRoot(String value) {
         try {
             URL url = new URL(value);
