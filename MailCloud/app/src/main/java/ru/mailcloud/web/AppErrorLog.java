@@ -11,7 +11,6 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
-import java.io.StringReader;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
@@ -101,6 +100,12 @@ final class AppErrorLog {
             try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(
                     new FileOutputStream(file), StandardCharsets.UTF_8))) {
                 writer.write("MailCloud — журнал ошибок приложения");
+                writer.newLine();
+                writer.write("Версия: " + BuildConfig.VERSION_NAME + " • "
+                        + (BuildConfig.IS_MOBILE ? "Mobile" : "TV"));
+                writer.newLine();
+                writer.write("Устройство: " + android.os.Build.MANUFACTURER + " "
+                        + android.os.Build.MODEL + " • Android API " + android.os.Build.VERSION.SDK_INT);
                 writer.newLine();
                 writer.write("Файл содержит диагностические сведения. Не содержит пароль Mail.ru.");
                 writer.newLine();
