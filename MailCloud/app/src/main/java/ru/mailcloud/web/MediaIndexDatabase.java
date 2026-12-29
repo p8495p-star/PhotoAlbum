@@ -7,15 +7,18 @@ import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
-    private static final int DATABASE_VERSION = 10;
+    private static final int DATABASE_VERSION = 11;
     private static final String TABLE_MEDIA = "media";
     private static final String TABLE_META = "index_meta";
     private static final String TABLE_ROTATION = "media_rotation";
+    private static final String TABLE_SCREENSHOT_METADATA = "media_screenshot_metadata";
+    private static final String TABLE_HASH_CACHE = "media_hash_cache";
     private static final String DATE_EXPRESSION =
             "COALESCE(NULLIF(date_taken, 0), modified_at)";
     private static final String DATE_KEY_EXPRESSION =
@@ -97,6 +100,12 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 "(COALESCE(NULLIF(date_taken, 0), modified_at) ASC, name COLLATE NOCASE ASC, url ASC)");
         db.execSQL("CREATE TABLE " + TABLE_META + " (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)");
         db.execSQL("CREATE TABLE " + TABLE_ROTATION + " (url TEXT PRIMARY KEY NOT NULL, rotation_degrees INTEGER NOT NULL)");
+        db.execSQL("CREATE TABLE " + TABLE_SCREENSHOT_METADATA + " ("
+                + "url TEXT PRIMARY KEY NOT NULL, size INTEGER NOT NULL, modified_at INTEGER NOT NULL, "
+                + "is_screenshot INTEGER NOT NULL)");
+        db.execSQL("CREATE TABLE " + TABLE_HASH_CACHE + " ("
+                + "url TEXT PRIMARY KEY NOT NULL, size INTEGER NOT NULL, modified_at INTEGER NOT NULL, "
+                + "sha256 TEXT NOT NULL)");
         setMeta(db, "index_complete", "0");
         setMeta(db, "last_sync_at", "0");
         setMeta(db, "last_full_scan_at", "0");
@@ -174,6 +183,14 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             // Force a background full scan after the upgrade; incremental scans
             // also remove trashed cloud entries as they traverse each folder.
             setMeta(db, "last_full_scan_at", "0");
+        }
+        if (oldVersion < 11) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_SCREENSHOT_METADATA + " ("
+                    + "url TEXT PRIMARY KEY NOT NULL, size INTEGER NOT NULL, modified_at INTEGER NOT NULL, "
+                    + "is_screenshot INTEGER NOT NULL)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_HASH_CACHE + " ("
+                    + "url TEXT PRIMARY KEY NOT NULL, size INTEGER NOT NULL, modified_at INTEGER NOT NULL, "
+                    + "sha256 TEXT NOT NULL)");
         }
     }
 
@@ -576,6 +593,51 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         return items;
     }
 
+    synchronized HashMap<String, Boolean> loadScreenshotMetadataStates() {
+        HashMap<String, Boolean> states = new HashMap<>();
+        String sql = "SELECT s.url, s.is_screenshot FROM " + TABLE_SCREENSHOT_METADATA + " s"
+                + " INNER JOIN " + TABLE_MEDIA + " m ON m.url = s.url"
+                + " AND m.size = s.size AND m.modified_at = s.modified_at";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, null)) {
+            while (cursor.moveToNext()) states.put(cursor.getString(0), cursor.getInt(1) != 0);
+        }
+        return states;
+    }
+
+    synchronized void updateScreenshotMetadata(WebDavClient.MediaFile item, boolean isScreenshot) {
+        if (item == null || item.url == null || item.url.isEmpty()) return;
+        ContentValues values = new ContentValues();
+        values.put("url", item.url);
+        values.put("size", item.size);
+        values.put("modified_at", item.modifiedAt);
+        values.put("is_screenshot", isScreenshot ? 1 : 0);
+        getWritableDatabase().insertWithOnConflict(
+                TABLE_SCREENSHOT_METADATA, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    synchronized HashMap<String, String> loadCachedFileHashes() {
+        HashMap<String, String> hashes = new HashMap<>();
+        String sql = "SELECT h.url, h.sha256 FROM " + TABLE_HASH_CACHE + " h"
+                + " INNER JOIN " + TABLE_MEDIA + " m ON m.url = h.url"
+                + " AND m.size = h.size AND m.modified_at = h.modified_at";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, null)) {
+            while (cursor.moveToNext()) hashes.put(cursor.getString(0), cursor.getString(1));
+        }
+        return hashes;
+    }
+
+    synchronized void updateFileHash(WebDavClient.MediaFile item, String hash) {
+        if (item == null || item.url == null || item.url.isEmpty()
+                || hash == null || hash.isEmpty()) return;
+        ContentValues values = new ContentValues();
+        values.put("url", item.url);
+        values.put("size", item.size);
+        values.put("modified_at", item.modifiedAt);
+        values.put("sha256", hash);
+        getWritableDatabase().insertWithOnConflict(
+                TABLE_HASH_CACHE, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
     synchronized void updateCaptureMetadata(String url, long dateTaken,
                                             long size, long modifiedAt) {
         ContentValues values = new ContentValues();
@@ -628,12 +690,16 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             for (String url : urls) {
                 db.delete(TABLE_MEDIA, "url = ?", new String[]{url});
                 db.delete(TABLE_ROTATION, "url = ?", new String[]{url});
+                db.delete(TABLE_SCREENSHOT_METADATA, "url = ?", new String[]{url});
+                db.delete(TABLE_HASH_CACHE, "url = ?", new String[]{url});
             }
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
         }
     }
+
+
 
     private LinkedHashMap<Integer, Long> groupedCounts(String expression, String where,
                                                        String[] args, String direction) {

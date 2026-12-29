@@ -26,6 +26,24 @@ public class MediaSearchFiltersTest {
     }
 
     @Test
+    public void detectsAppleScreenshotExifUserCommentAndImageDescription() {
+        assertTrue(MediaSearchFilters.isScreenshotMetadata("Screenshot", null, null));
+        String asciiUserComment = "ASCII" + (char) 0 + (char) 0 + (char) 0 + "Screenshot";
+        assertTrue(MediaSearchFilters.isScreenshotMetadata(asciiUserComment, null, null));
+        assertTrue(MediaSearchFilters.isScreenshotMetadata(null, "Screenshot", null));
+    }
+
+    @Test
+    public void detectsScreenshotLabelInXmpButNotOrdinaryComments() {
+        assertTrue(MediaSearchFilters.isScreenshotMetadata(null, null,
+                "<x:xmpmeta><dc:description>Screenshot</dc:description></x:xmpmeta>"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertFalse(MediaSearchFilters.isScreenshotMetadata(
+                "Photograph of the screenshot on a monitor", null, null));
+        assertFalse(MediaSearchFilters.isScreenshotMetadata("Camera image", "IMG_0021", null));
+    }
+
+    @Test
     public void doesNotMatchOrdinaryCameraPhotosOrSubstrings() {
         assertFalse(MediaSearchFilters.isScreenshot("IMG_20261229.jpg",
                 "https://cloud.example/DCIM/Camera/IMG_20261229.jpg"));
