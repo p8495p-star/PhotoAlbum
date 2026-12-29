@@ -132,6 +132,8 @@ public class MainActivity extends Activity {
     private static final int MAX_DUPLICATE_HASH_FILES = 50;
     private static final int MAX_DUPLICATE_REVIEW_ITEMS = 50;
     private static final int MAX_PARALLEL_SCREENSHOT_METADATA_CHECKS = 3;
+    private static final int SCREENSHOT_METADATA_BATCH_SIZE = 50;
+    private static final int SCREENSHOT_NETWORK_FAILURE_LIMIT = 3;
     private static final int MAX_FULL_HEIF_METADATA_BYTES = 12 * 1024 * 1024;
     private static final int MAX_MAINTENANCE_REVIEW_ITEMS = 100;
     private static final int METADATA_PREFIX_BYTES = 1024 * 1024;
@@ -239,13 +241,16 @@ public class MainActivity extends Activity {
     private int screenshotSearchProgress;
     private int screenshotSearchProgressMax;
     private int screenshotSearchFound;
+    private int screenshotSearchRemainingCandidates;
     private String screenshotSearchStatus = "";
     private String screenshotSearchError = "";
     private ArrayList<WebDavClient.MediaFile> screenshotSearchResults = new ArrayList<>();
     private TextView screenshotSearchStatusView;
     private ProgressBar screenshotSearchProgressBar;
     private TextView screenshotSearchAction;
+    private TextView screenshotSearchNextAction;
     private TextView screenshotSearchDismissAction;
+    private final AtomicBoolean screenshotDeferredMediaMetadata = new AtomicBoolean(false);
     private final AtomicBoolean automaticAppUpdateCheckStarted = new AtomicBoolean(false);
     private AlertDialog availableUpdateDialog;
     private final Object sharedCatalogSyncLock = new Object();
@@ -926,6 +931,13 @@ public class MainActivity extends Activity {
     }
 
     private boolean enrichMediaDate(WebDavClient.MediaFile item) {
+        // Screenshot scanning performs its own bounded metadata reads. Pause
+        // opportunistic date enrichment so both workers do not download the same
+        // cloud files at the same time.
+        if (screenshotSearchRunning) {
+            screenshotDeferredMediaMetadata.set(true);
+            return false;
+        }
         try {
             MediaDateResolver.DateInfo info;
             if (item.video) {
@@ -1128,19 +1140,22 @@ public class MainActivity extends Activity {
         } else {
             LinearLayout actions = new LinearLayout(this);
             actions.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
-            if (screenshotSearchFinished && !screenshotSearchResults.isEmpty()) {
+            if (!screenshotSearchResults.isEmpty()) {
                 screenshotSearchAction = toolbarAction(
                         "Открыть найденные (" + screenshotSearchResults.size() + ")");
                 screenshotSearchAction.setTextSize(12);
                 actions.addView(screenshotSearchAction,
                         new LinearLayout.LayoutParams(-2, dp(32)));
                 screenshotSearchAction.setOnClickListener(v -> openScreenshotSearchResults());
-            } else if (screenshotSearchFailed) {
-                screenshotSearchAction = toolbarAction("Повторить");
-                screenshotSearchAction.setTextSize(12);
-                actions.addView(screenshotSearchAction,
-                        new LinearLayout.LayoutParams(-2, dp(32)));
-                screenshotSearchAction.setOnClickListener(v -> startScreenshotSearch());
+            }
+            if (screenshotSearchRemainingCandidates > 0 || screenshotSearchFailed) {
+                screenshotSearchNextAction = toolbarAction(
+                        screenshotSearchFailed ? "Повторить" : "Следующая партия");
+                screenshotSearchNextAction.setTextSize(12);
+                LinearLayout.LayoutParams nextLp = new LinearLayout.LayoutParams(-2, dp(32));
+                nextLp.leftMargin = dp(8);
+                actions.addView(screenshotSearchNextAction, nextLp);
+                screenshotSearchNextAction.setOnClickListener(v -> startScreenshotSearch());
             }
             screenshotSearchDismissAction = toolbarAction("Скрыть");
             screenshotSearchDismissAction.setTextSize(12);
@@ -1164,18 +1179,20 @@ public class MainActivity extends Activity {
             screenshotSearchProgressBar.setProgress(Math.min(
                     screenshotSearchProgress, Math.max(1, screenshotSearchProgressMax)));
         }
-        if (screenshotSearchAction != null) {
-            if (screenshotSearchRunning) {
-                screenshotSearchAction.setText("Отмена");
-                screenshotSearchAction.setOnClickListener(v -> cancelScreenshotSearch());
-            } else if (screenshotSearchFinished && !screenshotSearchResults.isEmpty()) {
+        if (screenshotSearchAction != null && !screenshotSearchRunning) {
+            if (!screenshotSearchResults.isEmpty()) {
                 screenshotSearchAction.setText(
                         "Открыть найденные (" + screenshotSearchResults.size() + ")");
                 screenshotSearchAction.setOnClickListener(v -> openScreenshotSearchResults());
-            } else if (screenshotSearchFailed) {
-                screenshotSearchAction.setText("Повторить");
-                screenshotSearchAction.setOnClickListener(v -> startScreenshotSearch());
             }
+        }
+        if (screenshotSearchNextAction != null && !screenshotSearchRunning) {
+            screenshotSearchNextAction.setVisibility(
+                    screenshotSearchRemainingCandidates > 0 || screenshotSearchFailed
+                            ? View.VISIBLE : View.GONE);
+            screenshotSearchNextAction.setText(
+                    screenshotSearchFailed ? "Повторить" : "Следующая партия");
+            screenshotSearchNextAction.setOnClickListener(v -> startScreenshotSearch());
         }
     }
 
@@ -1202,6 +1219,7 @@ public class MainActivity extends Activity {
         screenshotSearchRunning = false;
         screenshotSearchFinished = false;
         screenshotSearchFailed = false;
+        screenshotSearchRemainingCandidates = 0;
         screenshotSearchResults.clear();
         screenshotSearchStatus = "";
         screenshotSearchError = "";
