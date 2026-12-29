@@ -619,7 +619,6 @@ public class MainActivity extends Activity {
                                     }
                                 }));
                 indexDatabase.finishSync(syncToken, scannedCount);
-                syncSharedCatalogWithLog(false);
                 foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> {
                     if (!isFinishing()) {
@@ -633,6 +632,9 @@ public class MainActivity extends Activity {
                         }
                     }
                 });
+                // Snapshot creation can upload hundreds of compact chunks. Start
+                // it only after the first gallery is visible.
+                requestSharedCatalogSync();
             } catch (Exception exception) {
                 foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> {
