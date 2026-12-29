@@ -35,6 +35,7 @@ final class AppErrorLog {
     private static final Object LOCK = new Object();
     private static final long MAX_LOG_BYTES = 2L * 1024L * 1024L;
     private static final AtomicBoolean HANDLER_INSTALLED = new AtomicBoolean(false);
+    private static final AtomicBoolean PROCESS_SESSION_RECORDED = new AtomicBoolean(false);
     private static volatile Context appContext;
     private static volatile Thread.UncaughtExceptionHandler previousHandler;
 
@@ -45,6 +46,17 @@ final class AppErrorLog {
         if (context == null) return;
         appContext = context.getApplicationContext();
         ensureLogFile();
+        if (PROCESS_SESSION_RECORDED.compareAndSet(false, true)) {
+            append("INFO", "APP_SESSION_START", "process startup",
+                    "version=" + BuildConfig.VERSION_NAME
+                            + "; version_code=" + BuildConfig.VERSION_CODE
+                            + "; flavor=" + (BuildConfig.IS_MOBILE ? "Mobile" : "TV")
+                            + "; package=" + BuildConfig.APPLICATION_ID
+                            + "; device=" + Build.MANUFACTURER + " " + Build.MODEL
+                            + "; android=" + Build.VERSION.RELEASE
+                            + "; api=" + Build.VERSION.SDK_INT
+                            + "; pid=" + android.os.Process.myPid(), false);
+        }
         if (HANDLER_INSTALLED.compareAndSet(false, true)) {
             previousHandler = Thread.getDefaultUncaughtExceptionHandler();
             Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
