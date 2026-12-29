@@ -373,7 +373,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             }
 
             boolean applied = false;
-            if (SharedCatalogEvent.UPSERT.equals(event.operation)) {
+            if (SharedCatalogEvent.UPSERT.equals(event.operation)
+                    || SharedCatalogEvent.DATE.equals(event.operation)) {
                 long localModifiedAt = queryLong(db,
                         "SELECT COALESCE(modified_at, 0) FROM " + TABLE_MEDIA + " WHERE url = ?",
                         new String[]{event.url});
@@ -446,13 +447,6 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                     values.put("sha256", event.sha256);
                     db.insertWithOnConflict(TABLE_HASH_CACHE, null, values, SQLiteDatabase.CONFLICT_REPLACE);
                     applied = true;
-                } else if (SharedCatalogEvent.DATE.equals(event.operation)) {
-                    ContentValues values = new ContentValues();
-                    values.put("date_taken", event.dateTaken);
-                    values.put("date_source", event.dateSource);
-                    applied = db.update(TABLE_MEDIA, values, "url = ? AND size = ? AND modified_at = ?",
-                            new String[]{event.url, String.valueOf(event.size),
-                                    String.valueOf(event.modifiedAt)}) > 0;
                 }
             }
 

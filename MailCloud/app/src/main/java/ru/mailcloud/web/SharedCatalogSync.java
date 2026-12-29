@@ -236,7 +236,8 @@ final class SharedCatalogSync {
             }
 
             boolean resourceAvailable = true;
-            if (SharedCatalogEvent.UPSERT.equals(event.operation)) {
+            if (SharedCatalogEvent.UPSERT.equals(event.operation)
+                    || SharedCatalogEvent.DATE.equals(event.operation)) {
                 // The journal can contain a delayed observation from just before
                 // another device deleted the original file. Never resurrect it
                 // solely from an old metadata record.
