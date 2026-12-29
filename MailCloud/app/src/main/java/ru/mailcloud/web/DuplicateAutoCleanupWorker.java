@@ -541,6 +541,22 @@ public final class DuplicateAutoCleanupWorker extends Worker {
                     continue;
                 }
 
+                // Recheck the kept original immediately before deleting the extra copy.
+                final WebDavClient.RemoteMetadata keeperRecheck;
+                try {
+                    keeperRecheck = client.getRemoteMetadata(keeper.url);
+                } catch (WebDavClient.RemoteResourceNotFoundException missingKeeper) {
+                    database.removeUrls(Collections.singletonList(keeper.url));
+                    summary.missing++;
+                    break;
+                }
+                if (!DuplicateDeletionSafety.matchesHashedVersion(
+                        keeper, group.hash, keeperEtag, keeperRecheck)) {
+                    refreshRemoteVersion(database, keeper, keeperRecheck);
+                    summary.refreshed++;
+                    break;
+                }
+
                 try {
                     // DELETE is conditional on the strong ETag just verified above.
                     client.deleteIfUnchanged(duplicate.url, duplicateRemote);
