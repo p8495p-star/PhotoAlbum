@@ -22,7 +22,7 @@ public class MediaMetadataRetryGateTest {
         assertFalse(gate.shouldAttempt(1_101L, false));
         assertFalse(gate.shouldAttempt(300_000L, false));
         assertFalse(gate.recordTransportFailure(300_000L));
-        assertEquals(301_100L, gate.remainingCooldownMs(1_100L) + 1_100L);
+        assertEquals(601_100L, gate.remainingCooldownMs(1_100L) + 1_100L);
     }
 
     @Test
