@@ -411,7 +411,10 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         if (limit <= 0) return records;
         String sql = "SELECT m.url, m.name, m.is_video, m.size, m.modified_at, "
                 + "m.date_taken, m.created_at, m.date_source, "
-                + "COALESCE(r.rotation_degrees, 0), s.is_screenshot, h.sha256 "
+                + "COALESCE(r.rotation_degrees, 0), s.is_screenshot, h.sha256, "
+                + "COALESCE(c.occurred_at, 0) AS catalog_occurred_at, "
+                + "c.device_id AS catalog_device_id, "
+                + "COALESCE(c.sequence, 0) AS catalog_sequence "
                 + "FROM " + TABLE_MEDIA + " m "
                 + "LEFT JOIN " + TABLE_ROTATION + " r ON r.url = m.url "
                 + "LEFT JOIN " + TABLE_SCREENSHOT_METADATA + " s ON s.url = m.url "
@@ -422,12 +425,17 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 + "WHERE m.url > ? ORDER BY m.url ASC LIMIT ?";
         try (Cursor cursor = getReadableDatabase().rawQuery(
                 sql, new String[]{afterUrl == null ? "" : afterUrl, String.valueOf(limit)})) {
+            int catalogOccurredAtColumn = cursor.getColumnIndexOrThrow("catalog_occurred_at");
+            int catalogDeviceIdColumn = cursor.getColumnIndexOrThrow("catalog_device_id");
+            int catalogSequenceColumn = cursor.getColumnIndexOrThrow("catalog_sequence");
             while (cursor.moveToNext()) {
                 WebDavClient.MediaFile media = mediaFileFromCursor(cursor);
                 Boolean screenshot = cursor.isNull(9) ? null : cursor.getInt(9) != 0;
                 records.add(new CatalogSnapshotRecord(
                         media, cursor.getInt(8), screenshot, cursor.getString(10),
-                        cursor.getLong(11), cursor.getString(12), cursor.getLong(13)));
+                        cursor.getLong(catalogOccurredAtColumn),
+                        cursor.getString(catalogDeviceIdColumn),
+                        cursor.getLong(catalogSequenceColumn)));
             }
         }
         return records;
