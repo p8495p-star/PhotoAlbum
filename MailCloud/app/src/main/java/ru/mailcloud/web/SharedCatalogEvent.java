@@ -100,6 +100,12 @@ final class SharedCatalogEvent {
                 null, null, null);
     }
 
+    SharedCatalogEvent withDeviceId(String value) {
+        return new SharedCatalogEvent(value, sequence, occurredAt, operation, url, name,
+                video, size, modifiedAt, createdAt, dateTaken, dateSource,
+                rotationDegrees, screenshot, sha256);
+    }
+
     SharedCatalogEvent withSequence(long value) {
         return new SharedCatalogEvent(deviceId, value, occurredAt, operation, url, name,
                 video, size, modifiedAt, createdAt, dateTaken, dateSource,
