@@ -481,7 +481,7 @@ public class MainActivity extends Activity {
         radioStationIndex = getPreferences(Context.MODE_PRIVATE).getInt("radio_index", 0);
         loadRadioStations();
         email = getPreferences(Context.MODE_PRIVATE).getString("email", "");
-        password = decrypt(getPreferences(Context.MODE_PRIVATE).getString("password", ""));
+        password = decryptCredential(getPreferences(Context.MODE_PRIVATE).getString("password", ""));
         scheduleAutomaticAppUpdateCheck();
 
         if (!email.isEmpty() && !password.isEmpty()) {
@@ -657,6 +657,7 @@ public class MainActivity extends Activity {
                 // Snapshot creation can upload hundreds of compact chunks. Start
                 // it only after the first gallery is visible.
                 requestSharedCatalogSync();
+                scheduleAutomaticScreenshotCleanup();
             } catch (Exception exception) {
                 foregroundIndexScanInProgress = false;
                 AppErrorLog.record("CONNECT_AND_SCAN", "Подключение и первичное сканирование", exception);
@@ -750,6 +751,23 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * Starts the persistent screenshot worker only after the current index pass
+     * has finished, so it cannot race the WebDAV indexer.
+     */
+    private boolean scheduleAutomaticScreenshotCleanup() {
+        if (client == null || email == null || email.trim().isEmpty()
+                || automaticIndexSyncScheduled.get() || foregroundIndexScanInProgress) {
+            return false;
+        }
+        String encryptedPassword = getPreferences(Context.MODE_PRIVATE)
+                .getString("password", "");
+        if (encryptedPassword == null || encryptedPassword.trim().isEmpty()) return false;
+        ScreenshotAutoCleanupWorker.enqueue(
+                getApplicationContext(), email, encryptedPassword);
+        return true;
+    }
+
     private void scheduleAutomaticIndexSync(long previousLatestTimestamp) {
         if (!automaticIndexSyncScheduled.compareAndSet(false, true)) return;
         final long interactionVersionAtStart = userInteractionVersion;
@@ -829,6 +847,7 @@ public class MainActivity extends Activity {
                     deletedUrlsDuringBackgroundSync.clear();
                 }
                 automaticIndexSyncScheduled.set(false);
+                if (incrementalCompleted) scheduleAutomaticScreenshotCleanup();
             }
         });
     }
@@ -4621,7 +4640,7 @@ public class MainActivity extends Activity {
     private void showSettingsDialog() {
         ArrayList<String> actions = new ArrayList<>();
         actions.add("Поиск дублей (до 50 лишних копий)");
-        actions.add("Поиск скриншотов (до 100)");
+        actions.add("Фоновый поиск и удаление скриншотов");
         actions.add("Проверить обновления приложения");
         actions.add("Обновить список");
         actions.add("Папка галереи");
@@ -5855,475 +5874,20 @@ public class MainActivity extends Activity {
     }
 
     private void startScreenshotSearch() {
-        if (client == null || indexDatabase == null) {
-            Toast.makeText(this, "Сначала подключись к облаку Mail.ru.", Toast.LENGTH_SHORT).show();
+        if (client == null || email == null || email.trim().isEmpty()) {
+            Toast.makeText(this, "Сначала подключись к облаку Mail.ru.",
+                    Toast.LENGTH_SHORT).show();
             return;
         }
-        if (!maintenanceActive.compareAndSet(false, true)) {
-            Toast.makeText(this, "Другая операция с файлами уже выполняется.", Toast.LENGTH_SHORT).show();
+        if (!scheduleAutomaticScreenshotCleanup()) {
+            Toast.makeText(this,
+                    "Фоновая очистка запустится после завершения текущей синхронизации облака.",
+                    Toast.LENGTH_LONG).show();
             return;
         }
-
-        maintenanceCancelRequested = false;
-        maintenanceCancellation = new WebDavClient.CancellationToken();
-        screenshotSearchRunning = true;
-        screenshotSearchFinished = false;
-        screenshotSearchFailed = false;
-        screenshotSearchProgress = 0;
-        screenshotSearchProgressMax = 1;
-        screenshotSearchFound = indexDatabase.countScreenshotFiles();
-        screenshotSearchRemainingCandidates = 0;
-        screenshotSearchStatus = "Подготовка локального списка изображений…";
-        screenshotSearchError = "";
-        screenshotSearchResults.clear();
-
-        // Attach a small non-modal status strip; leave the calendar and viewer usable.
-        showCalendar();
-
-        mediaMaintenanceWorker.execute(() -> {
-            ArrayList<WebDavClient.MediaFile> screenshots = new ArrayList<>();
-            HashSet<String> screenshotUrls = new HashSet<>();
-            ArrayList<SharedCatalogEvent.ScreenshotResult> shareableMetadata = new ArrayList<>();
-            boolean shareableEventsQueued = false;
-            int scanned = 0;
-            int filenameMatches = 0;
-            int cacheHits = 0;
-            int metadataChecked = 0;
-            int processedInBatch = 0;
-            int metadataErrors = 0;
-            int networkErrors = 0;
-            int candidateCount = 0;
-            int zeroSizeCandidates = 0;
-            int batchCount = 0;
-            boolean cancelled = false;
-            boolean networkUnavailable = false;
-            String fatalError = null;
-            long startedAt = System.currentTimeMillis();
-            AtomicBoolean screenshotDnsErrorLogged = new AtomicBoolean(false);
-            java.util.concurrent.atomic.AtomicLong downloadedBytes =
-                    new java.util.concurrent.atomic.AtomicLong();
-
-            try {
-                List<WebDavClient.MediaFile> allFiles = indexDatabase.loadAllFiles();
-                Map<String, Boolean> cachedMetadata = indexDatabase.loadScreenshotMetadataStates();
-                ArrayList<WebDavClient.MediaFile> metadataCandidates = new ArrayList<>();
-
-                for (WebDavClient.MediaFile item : allFiles) {
-                    if (maintenanceCancelRequested
-                            || (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) {
-                        cancelled = true;
-                        break;
-                    }
-                    if (item.video) continue;
-                    scanned++;
-
-                    Boolean cached = cachedMetadata.get(item.url);
-                    if (MediaSearchFilters.isScreenshot(item.name, item.url)) {
-                        filenameMatches++;
-                        // Filename/path matches are authoritative. Publish only new
-                        // classifications; cached states have already been shared.
-                        if (!Boolean.TRUE.equals(cached)) {
-                            shareableMetadata.add(new SharedCatalogEvent.ScreenshotResult(
-                                    item.url, item.size, item.modifiedAt, true));
-                            if (shareableMetadata.size() >= 50) {
-                                shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
-                            }
-                        }
-                        indexDatabase.updateScreenshotMetadata(item, true);
-                        if (screenshotUrls.add(item.url)) screenshots.add(item);
-                    } else if (cached != null) {
-                        cacheHits++;
-                        if (cached && screenshotUrls.add(item.url)) screenshots.add(item);
-                    } else if (item.size <= 0L) {
-                        // An empty remote resource cannot contain image metadata. Cache
-                        // it as negative so every later pass does not repeat an empty
-                        // WebDAV range request for the same unchanged file.
-                        zeroSizeCandidates++;
-                        indexDatabase.updateScreenshotMetadata(item, false);
-                        shareableMetadata.add(new SharedCatalogEvent.ScreenshotResult(
-                                item.url, item.size, item.modifiedAt, false));
-                        if (shareableMetadata.size() >= 50) {
-                            shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
-                        }
-                    } else {
-                        metadataCandidates.add(item);
-                    }
-
-                    if (scanned % 500 == 0) {
-                        setScreenshotSearchProgress(scanned, Math.max(1, allFiles.size()),
-                                screenshots.size(), "Локальный проход: " + scanned + " из "
-                                        + allFiles.size() + " • найдено по имени/кешу: "
-                                        + screenshots.size());
-                    }
-                }
-
-                if (zeroSizeCandidates > 0) {
-                    AppErrorLog.note("SCREENSHOT_ZERO_SIZE_FILES_SKIPPED",
-                            "count=" + zeroSizeCandidates
-                                    + "; reason=zero_byte_file; result=cached_as_not_screenshot");
-                }
-                candidateCount = metadataCandidates.size();
-                if (cancelled) {
-                    // Preserve the saved cursor. No new EXIF work has been committed.
-                } else if (metadataCandidates.isEmpty()) {
-                    // There is nothing left to classify in this pass.
-                    indexDatabase.setScreenshotScanCursor("");
-                } else {
-                    ScreenshotScanBatchPlanner.Batch batch =
-                            ScreenshotScanBatchPlanner.nextBatch(metadataCandidates,
-                                    indexDatabase.getScreenshotScanCursor(),
-                                    SCREENSHOT_METADATA_BATCH_SIZE);
-                    batchCount = batch.files.size();
-                    if (batch.wrappedToStart) {
-                        // Start a new pass over items that previously failed transiently.
-                        indexDatabase.setScreenshotScanCursor("");
-                    }
-
-                    if (batchCount > 0) {
-                        setScreenshotSearchProgress(0, batchCount, screenshots.size(),
-                                "EXIF-проверка партии: 0 из " + batchCount
-                                        + " • всего неизвестно: " + candidateCount);
-
-                        CompletionService<ScreenshotMetadataCheck> completion =
-                                new ExecutorCompletionService<>(screenshotMetadataIndexer);
-                        HashMap<Future<ScreenshotMetadataCheck>, Integer> inFlightIndexes =
-                                new HashMap<>();
-                        boolean[] completedCandidates = new boolean[batchCount];
-                        int completionFrontier = 0;
-                        int next = 0;
-                        int active = 0;
-                        int consecutiveNetworkErrors = 0;
-                        AtomicBoolean screenshotNetworkUnavailable = new AtomicBoolean(false);
-
-                        while ((next < batchCount
-                                && !maintenanceCancelRequested
-                                && !screenshotNetworkUnavailable.get()) || active > 0) {
-                            while (!maintenanceCancelRequested
-                                    && !screenshotNetworkUnavailable.get()
-                                    && next < batchCount
-                                    && active < MAX_PARALLEL_SCREENSHOT_METADATA_CHECKS) {
-                                final int batchIndex = next++;
-                                final WebDavClient.MediaFile item = batch.files.get(batchIndex);
-                                Future<ScreenshotMetadataCheck> future = completion.submit(() -> {
-                                    try {
-                                        byte[] prefix = client.downloadMetadataPrefix(
-                                                item.url, SCREENSHOT_METADATA_PREFIX_BYTES,
-                                            maintenanceCancellation);
-                                        downloadedBytes.addAndGet(prefix.length);
-                                        MediaDateResolver.ScreenshotInspection inspection =
-                                                MediaDateResolver.inspectScreenshotImage(prefix);
-                                        int metadataBytesRead = prefix.length;
-                                        boolean fullHeifFallbackUsed = false;
-                                        if (!inspection.isReadable()
-                                                && MediaSearchFilters.isHeifName(item.name)
-                                                && item.size > 0L
-                                                && item.size <= MAX_FULL_HEIF_METADATA_BYTES) {
-                                            byte[] completeFile = client.download(item.url,
-                                                    (int) Math.min(item.size, MAX_FULL_HEIF_METADATA_BYTES),
-                                                    maintenanceCancellation);
-                                            metadataBytesRead = completeFile.length;
-                                            downloadedBytes.addAndGet(completeFile.length);
-                                            fullHeifFallbackUsed = true;
-                                            inspection = MediaDateResolver.inspectScreenshotImage(completeFile);
-                                        }
-                                        if (!inspection.isReadable()) {
-                                            String detail = inspection.errorCode + ": " + inspection.errorMessage
-                                                    + "; file_size_bytes=" + item.size
-                                                    + "; file_modified_at_ms=" + item.modifiedAt
-                                                    + "; metadata_bytes_read=" + metadataBytesRead
-                                                    + "; full_heif_fallback=" + fullHeifFallbackUsed;
-                                            AppErrorLog.recordMessage(
-                                                    "SCREENSHOT_" + inspection.errorCode, item.name, detail);
-                                            return new ScreenshotMetadataCheck(item, null, "EXIF", detail);
-                                        }
-                                        indexDatabase.updateScreenshotMetadata(item, inspection.screenshot);
-                                        return new ScreenshotMetadataCheck(item, inspection.screenshot);
-                                    } catch (IOException networkFailure) {
-                                        if (maintenanceCancelRequested
-                                                || (maintenanceCancellation != null
-                                                    && maintenanceCancellation.isCancelled())) {
-                                            return new ScreenshotMetadataCheck(
-                                                    item, null, "CANCELLED", "Операция отменена.");
-                                        }
-                                        if (ScreenshotNetworkFailureClassifier.isResourceMissingFailure(networkFailure)) {
-                                            indexDatabase.updateScreenshotMetadata(item, false);
-                                            AppErrorLog.note("SCREENSHOT_FILE_MISSING", item.name
-                                                    + "; size_bytes=" + item.size
-                                                    + "; modified_at_ms=" + item.modifiedAt
-                                                    + "; result=cached_as_not_screenshot");
-                                            return new ScreenshotMetadataCheck(item, false);
-                                        }
-                                        if (ScreenshotNetworkFailureClassifier.isNameResolutionFailure(networkFailure)) {
-                                            if (screenshotDnsErrorLogged.compareAndSet(false, true)) {
-                                                AppErrorLog.record("SCREENSHOT_DNS_UNAVAILABLE",
-                                                        "webdav.cloud.mail.ru", networkFailure);
-                                            }
-                                            WebDavClient.CancellationToken cancellation = maintenanceCancellation;
-                                            if (cancellation != null) cancellation.cancel();
-                                            screenshotNetworkUnavailable.set(true);
-                                            return new ScreenshotMetadataCheck(item, null, "NETWORK",
-                                                    "Не удалось разрешить адрес webdav.cloud.mail.ru.");
-                                        }
-                                        String category = classifyScreenshotNetworkFailure(networkFailure);
-                                        AppErrorLog.record(category, item.name, networkFailure);
-                                        String errorType =
-                                                ScreenshotNetworkFailureClassifier.isTransportUnavailableFailure(networkFailure)
-                                                        ? "TRANSPORT" : "NETWORK";
-                                        return new ScreenshotMetadataCheck(item, null, errorType,
-                                                category + ": " + String.valueOf(networkFailure.getMessage()));
-                                    } catch (Exception failure) {
-                                        AppErrorLog.record("SCREENSHOT_METADATA_TASK", item.name, failure);
-                                        return new ScreenshotMetadataCheck(item, null, "APP",
-                                                failure.getClass().getSimpleName() + ": "
-                                                        + String.valueOf(failure.getMessage()));
-                                    }
-                                });
-                                inFlightIndexes.put(future, batchIndex);
-                                active++;
-                            }
-
-                            if (active == 0) break;
-                            Future<ScreenshotMetadataCheck> completed = completion.take();
-                            Integer completedIndex = inFlightIndexes.remove(completed);
-                            active--;
-
-                            boolean shouldAdvanceCursor = false;
-                            try {
-                                ScreenshotMetadataCheck check = completed.get();
-                                if (check != null && !"CANCELLED".equals(check.errorType)) {
-                                    shouldAdvanceCursor = true;
-                                    processedInBatch++;
-                                }
-
-                                if (check == null || check.screenshot == null) {
-                                    if (check != null && ("NETWORK".equals(check.errorType)
-                                            || "TRANSPORT".equals(check.errorType))) {
-                                        networkErrors++;
-                                        consecutiveNetworkErrors++;
-                                        if (consecutiveNetworkErrors >= SCREENSHOT_NETWORK_FAILURE_LIMIT
-                                                && screenshotNetworkUnavailable.compareAndSet(false, true)) {
-                                            AppErrorLog.recordMessage(
-                                                    "SCREENSHOT_NETWORK_CIRCUIT_BREAKER",
-                                                    "Поиск скриншотов",
-                                                    "Поиск остановлен после " + consecutiveNetworkErrors
-                                                            + " последовательных сетевых ошибок. "
-                                                            + "Оставшиеся файлы будут продолжены позже.");
-                                            WebDavClient.CancellationToken cancellation = maintenanceCancellation;
-                                            if (cancellation != null) cancellation.cancel();
-                                        }
-                                    } else if (check != null
-                                            && !"CANCELLED".equals(check.errorType)) {
-                                        metadataErrors++;
-                                        consecutiveNetworkErrors = 0;
-                                    }
-                                } else {
-                                    consecutiveNetworkErrors = 0;
-                                    if (check.screenshot && screenshotUrls.add(check.item.url)) {
-                                        screenshots.add(check.item);
-                                    }
-                                    shareableMetadata.add(new SharedCatalogEvent.ScreenshotResult(
-                                            check.item.url, check.item.size,
-                                            check.item.modifiedAt, check.screenshot));
-                                    if (shareableMetadata.size() >= 50) {
-                                        shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
-                                    }
-                                }
-                            } catch (ExecutionException exception) {
-                                if (!maintenanceCancelRequested
-                                        && !screenshotNetworkUnavailable.get()) {
-                                    shouldAdvanceCursor = true;
-                                    processedInBatch++;
-                                    metadataErrors++;
-                                    Throwable cause = exception.getCause() == null
-                                            ? exception : exception.getCause();
-                                    AppErrorLog.record(
-                                            "SCREENSHOT_METADATA_EXECUTION", "Фоновая задача EXIF", cause);
-                                }
-                            } catch (java.util.concurrent.CancellationException exception) {
-                                // User/network cancellation is resumable and must not
-                                // advance past candidates that never completed.
-                            }
-
-                            if (shouldAdvanceCursor && completedIndex != null
-                                    && completedIndex >= 0 && completedIndex < batchCount) {
-                                completedCandidates[completedIndex] = true;
-                                while (completionFrontier < batchCount
-                                        && completedCandidates[completionFrontier]) {
-                                    indexDatabase.setScreenshotScanCursor(
-                                            ScreenshotScanBatchPlanner.cursorKey(
-                                                    batch.files.get(completionFrontier)));
-                                    completionFrontier++;
-                                }
-                            }
-
-                            metadataChecked++;
-                            if (metadataChecked % 5 == 0
-                                    || metadataChecked == batchCount
-                                    || active == 0) {
-                                setScreenshotSearchProgress(metadataChecked, batchCount,
-                                        screenshots.size(), "EXIF-проверка партии: "
-                                                + metadataChecked + " из " + batchCount
-                                                + " • найдено: " + screenshots.size()
-                                                + " • сетевых ошибок: " + networkErrors
-                                                + " • ошибок EXIF: " + metadataErrors);
-                            }
-                        }
-
-                        if (completionFrontier == batchCount
-                                && batch.endIndex >= metadataCandidates.size()) {
-                            // Complete one pass; any unreadable/transient failures
-                            // remain uncached and can be retried on the next pass.
-                            indexDatabase.setScreenshotScanCursor("");
-                        }
-                        cancelled = maintenanceCancelRequested;
-                        networkUnavailable = screenshotNetworkUnavailable.get();
-                    }
-                }
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                cancelled = true;
-            } catch (Exception exception) {
-                fatalError = exception.getMessage();
-                WebDavClient.CancellationToken cancellation = maintenanceCancellation;
-                if (cancellation != null) cancellation.cancel();
-                AppErrorLog.record("SCREENSHOT_SEARCH", "Общий поиск скриншотов", exception);
-            }
-
-            shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
-            if (shareableEventsQueued) {
-                // Publish only classifications created or changed by this pass.
-                // Cached rows are already represented in the shared snapshot/catalog.
-            }
-
-            int remainingCandidates = 0;
-            try {
-                remainingCandidates = indexDatabase.countUnclassifiedScreenshotCandidates();
-                if (remainingCandidates == 0) indexDatabase.setScreenshotScanCursor("");
-            } catch (Exception exception) {
-                if (fatalError == null) fatalError = exception.getMessage();
-            }
-
-            ArrayList<WebDavClient.MediaFile> finalResults = new ArrayList<>();
-            try {
-                finalResults.addAll(indexDatabase.loadScreenshotFiles(MAX_MAINTENANCE_REVIEW_ITEMS));
-            } catch (Exception exception) {
-                if (fatalError == null) fatalError = exception.getMessage();
-            }
-
-            final int found = indexDatabase.countScreenshotFiles();
-            final int checkedFiles = scanned;
-            final int checkedMetadata = metadataChecked;
-            final int checkedInBatch = processedInBatch;
-            final int unreadable = metadataErrors;
-            final int networkFailed = networkErrors;
-            final int pendingCandidates = remainingCandidates;
-            final int totalCandidates = candidateCount;
-            final int selectedBatchSize = batchCount;
-            final boolean hostUnavailable = networkUnavailable;
-            final boolean wasCancelled = cancelled || maintenanceCancelRequested;
-            final String error = fatalError;
-            long durationMs = Math.max(0L, System.currentTimeMillis() - startedAt);
-
-            AppErrorLog.note("SCREENSHOT_SEARCH_BATCH",
-                    "images_in_local_index=" + checkedFiles
-                            + "; filename_matches=" + filenameMatches
-                            + "; cached_classifications=" + cacheHits
-                            + "; unknown_candidates_before_batch=" + totalCandidates
-                            + "; batch_size=" + selectedBatchSize
-                            + "; metadata_attempts=" + checkedInBatch
-                            + "; metadata_completions=" + checkedMetadata
-                            + "; screenshots_total=" + found
-                            + "; unclassified_remaining=" + pendingCandidates
-                            + "; network_errors=" + networkFailed
-                            + "; metadata_errors=" + unreadable
-                            + "; downloaded_bytes=" + downloadedBytes.get()
-                            + "; duration_ms=" + durationMs
-                            + "; cancelled=" + wasCancelled
-                            + "; network_unavailable=" + hostUnavailable);
-
-            if (unreadable + networkFailed > 0) {
-                AppErrorLog.recordMessage("SCREENSHOT_SEARCH_SUMMARY", "Поиск скриншотов",
-                        "Проверено EXIF в партии: " + checkedInBatch
-                                + "; найдено всего: " + found
-                                + "; сетевых ошибок: " + networkFailed
-                                + "; ошибок EXIF/формата: " + unreadable
-                                + "; осталось без классификации: " + pendingCandidates);
-            }
-
-            final boolean publishSharedEvents = shareableEventsQueued;
-            runOnUiThread(() -> {
-                maintenanceCancellation = null;
-                maintenanceActive.set(false);
-                screenshotSearchRunning = false;
-                screenshotSearchProgress = checkedMetadata;
-                screenshotSearchProgressMax = Math.max(1, selectedBatchSize);
-                screenshotSearchFound = found;
-                screenshotSearchRemainingCandidates = pendingCandidates;
-                if (screenshotDeferredMediaMetadata.compareAndSet(true, false)) {
-                    requestMetadataCalendarRefresh(userInteractionVersion);
-                }
-                if (publishSharedEvents) requestSharedCatalogSync();
-                if (isFinishing() || isDestroyed()) return;
-
-                screenshotSearchResults.clear();
-                screenshotSearchResults.addAll(finalResults);
-
-                if (hostUnavailable) {
-                    screenshotSearchFinished = false;
-                    screenshotSearchFailed = true;
-                    screenshotSearchError = "WebDAV network unavailable";
-                    screenshotSearchStatus = "Проверка приостановлена: соединение с облаком нестабильно. "
-                            + "Проверено в партии: " + checkedInBatch + " из " + selectedBatchSize
-                            + "; найдено всего: " + found
-                            + "; осталось без проверки: " + pendingCandidates
-                            + ". После восстановления сети нажми «Повторить» — поиск продолжится с места остановки.";
-                    showCalendar();
-                    Toast.makeText(this,
-                            "Связь с облаком прервалась. Результаты сохранены; можно продолжить позже.",
-                            Toast.LENGTH_LONG).show();
-                    return;
-                }
-
-                if (error != null) {
-                    screenshotSearchFinished = false;
-                    screenshotSearchFailed = true;
-                    screenshotSearchError = error;
-                    screenshotSearchStatus = "Ошибка поиска. Проверено в партии: "
-                            + checkedInBatch + ". " + error;
-                    showCalendar();
-                    Toast.makeText(this, "Поиск скриншотов завершился с ошибкой.",
-                            Toast.LENGTH_LONG).show();
-                    return;
-                }
-
-                screenshotSearchFinished = true;
-                screenshotSearchFailed = false;
-                if (wasCancelled) {
-                    screenshotSearchStatus = "Поиск остановлен. Успешные проверки сохранены. "
-                            + "Найдено всего: " + found + "; осталось без классификации: "
-                            + pendingCandidates + ". Можно продолжить следующей партией.";
-                    Toast.makeText(this, "Партия остановлена. Проверенные результаты сохранены.",
-                            Toast.LENGTH_LONG).show();
-                } else if (selectedBatchSize == 0 || pendingCandidates == 0) {
-                    screenshotSearchRemainingCandidates = 0;
-                    screenshotSearchStatus = "Поиск завершён: все доступные изображения классифицированы. "
-                            + "Найдено скриншотов: " + found + ".";
-                    Toast.makeText(this, "Поиск скриншотов завершён. Найдено: " + found,
-                            Toast.LENGTH_LONG).show();
-                } else {
-                    screenshotSearchStatus = "Партия завершена: проверено " + checkedInBatch
-                            + " новых изображений (лимит " + SCREENSHOT_METADATA_BATCH_SIZE + "). "
-                            + "Найдено скриншотов всего: " + found
-                            + "; осталось без классификации: " + pendingCandidates
-                            + ". Результаты сохранены. Можно открыть найденное или запустить следующую партию.";
-                    Toast.makeText(this,
-                            "Партия завершена. Проверено: " + checkedInBatch
-                                    + "; осталось: " + pendingCandidates,
-                            Toast.LENGTH_LONG).show();
-                }
-                showCalendar();
-            });
-        });
+        Toast.makeText(this,
+                "Фоновый поиск и удаление скриншотов запущены. Задача продолжится после закрытия приложения.",
+                Toast.LENGTH_LONG).show();
     }
 
     private long maintenanceSortTimestamp(WebDavClient.MediaFile item) {
@@ -7379,6 +6943,7 @@ public class MainActivity extends Activity {
                     }
                 });
                 requestSharedCatalogSync();
+                scheduleAutomaticScreenshotCleanup();
             } catch (Exception exception) {
                 foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> showLogin("Не удалось обновить облако: " + exception.getMessage()));
@@ -7998,7 +7563,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String decrypt(String encoded) {
+    static String decryptCredential(String encoded) {
         if (encoded == null || encoded.isEmpty()) return "";
         try {
             String[] parts = encoded.split(":", 2);

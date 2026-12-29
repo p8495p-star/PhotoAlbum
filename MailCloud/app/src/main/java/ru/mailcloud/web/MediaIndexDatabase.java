@@ -14,7 +14,7 @@ import java.util.UUID;
 
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
-    private static final int DATABASE_VERSION = 12;
+    private static final int DATABASE_VERSION = 13;
     private static final String TABLE_MEDIA = "media";
     private static final String TABLE_META = "index_meta";
     private static final String TABLE_ROTATION = "media_rotation";
@@ -106,7 +106,9 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE " + TABLE_ROTATION + " (url TEXT PRIMARY KEY NOT NULL, rotation_degrees INTEGER NOT NULL)");
         db.execSQL("CREATE TABLE " + TABLE_SCREENSHOT_METADATA + " ("
                 + "url TEXT PRIMARY KEY NOT NULL, size INTEGER NOT NULL, modified_at INTEGER NOT NULL, "
-                + "is_screenshot INTEGER NOT NULL)");
+                + "is_screenshot INTEGER NOT NULL, auto_delete_deferred INTEGER NOT NULL DEFAULT 0)");
+        db.execSQL("CREATE INDEX idx_media_screenshot_scan ON " + TABLE_MEDIA
+                + "(is_video, size, url)");
         db.execSQL("CREATE TABLE " + TABLE_HASH_CACHE + " ("
                 + "url TEXT PRIMARY KEY NOT NULL, size INTEGER NOT NULL, modified_at INTEGER NOT NULL, "
                 + "sha256 TEXT NOT NULL)");
@@ -210,6 +212,12 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             setMeta(db, "shared_catalog_published_sequence", "0");
             setMeta(db, "shared_catalog_snapshot_published", "0");
             setMeta(db, "shared_catalog_snapshot_imported", "0");
+        }
+        if (oldVersion < 13) {
+            db.execSQL("ALTER TABLE " + TABLE_SCREENSHOT_METADATA
+                    + " ADD COLUMN auto_delete_deferred INTEGER NOT NULL DEFAULT 0");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_screenshot_scan ON " + TABLE_MEDIA
+                    + "(is_video, size, url)");
         }
     }
 
@@ -1286,6 +1294,118 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         return items;
     }
 
+    /** Returns the next stable page of images not yet classified for screenshot detection. */
+    synchronized ArrayList<WebDavClient.MediaFile> loadUnclassifiedScreenshotBatch(
+            int limit, String cursorKey) {
+        ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
+        if (limit <= 0) return items;
+        String sql = "SELECT m.url, m.name, m.is_video, m.size, m.modified_at, "
+                + "m.date_taken, m.created_at, m.date_source FROM " + TABLE_MEDIA + " m"
+                + " LEFT JOIN " + TABLE_SCREENSHOT_METADATA + " s ON s.url = m.url"
+                + " AND s.size = m.size AND s.modified_at = m.modified_at"
+                + " WHERE m.is_video = 0 AND s.url IS NULL";
+        ArrayList<String> args = new ArrayList<>();
+        if (cursorKey != null && !cursorKey.isEmpty()) {
+            int separator = cursorKey.indexOf('\t');
+            if (separator > 0 && separator < cursorKey.length() - 1) {
+                try {
+                    long cursorSize = Long.parseLong(cursorKey.substring(0, separator));
+                    String cursorUrl = cursorKey.substring(separator + 1);
+                    sql += " AND (m.size > ? OR (m.size = ? AND m.url > ?))";
+                    args.add(String.valueOf(cursorSize));
+                    args.add(String.valueOf(cursorSize));
+                    args.add(cursorUrl);
+                } catch (NumberFormatException ignored) {
+                    // A damaged cursor safely falls back to the beginning.
+                }
+            }
+        }
+        sql += " ORDER BY m.size ASC, m.url ASC LIMIT ?";
+        args.add(String.valueOf(limit));
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, args.toArray(new String[0]))) {
+            while (cursor.moveToNext()) items.add(mediaFileFromCursor(cursor));
+        }
+        return items;
+    }
+
+    synchronized int countAutoDeleteScreenshotFiles() {
+        return (int) Math.min(Integer.MAX_VALUE, queryLong(getReadableDatabase(),
+                "SELECT COUNT(*) FROM " + TABLE_SCREENSHOT_METADATA + " s"
+                        + " INNER JOIN " + TABLE_MEDIA + " m ON m.url = s.url"
+                        + " AND m.size = s.size AND m.modified_at = s.modified_at"
+                        + " WHERE m.is_video = 0 AND s.is_screenshot = 1"
+                        + " AND s.auto_delete_deferred = 0", null));
+    }
+
+    /** Only confirmed screenshots that have not been deferred are eligible for automatic deletion. */
+    synchronized ArrayList<WebDavClient.MediaFile> loadAutoDeleteScreenshotFiles(int limit) {
+        ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
+        if (limit <= 0) return items;
+        String sql = "SELECT m.url, m.name, m.is_video, m.size, m.modified_at, "
+                + "m.date_taken, m.created_at, m.date_source FROM " + TABLE_MEDIA + " m"
+                + " INNER JOIN " + TABLE_SCREENSHOT_METADATA + " s ON s.url = m.url"
+                + " AND s.size = m.size AND s.modified_at = m.modified_at"
+                + " WHERE m.is_video = 0 AND s.is_screenshot = 1"
+                + " AND s.auto_delete_deferred = 0"
+                + " ORDER BY COALESCE(NULLIF(m.date_taken, 0), m.modified_at) DESC, m.url ASC LIMIT ?";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, new String[]{String.valueOf(limit)})) {
+            while (cursor.moveToNext()) items.add(mediaFileFromCursor(cursor));
+        }
+        return items;
+    }
+
+    synchronized void markScreenshotAutoDeleteDeferred(WebDavClient.MediaFile item) {
+        if (item == null || item.url == null || item.url.isEmpty()) return;
+        ContentValues values = new ContentValues();
+        values.put("auto_delete_deferred", 1);
+        getWritableDatabase().update(TABLE_SCREENSHOT_METADATA, values,
+                "url = ? AND size = ? AND modified_at = ?",
+                new String[]{item.url, String.valueOf(item.size), String.valueOf(item.modifiedAt)});
+    }
+
+    /**
+     * Refreshes the indexed remote version after a concurrent cloud change and
+     * invalidates its screenshot/hash caches so the new bytes must be inspected.
+     */
+    synchronized void refreshMediaVersionAndInvalidateScreenshotMetadata(
+            WebDavClient.MediaFile refreshedItem) {
+        if (refreshedItem == null || refreshedItem.url == null || refreshedItem.url.isEmpty()) return;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            long previousSize = -1L;
+            long previousModifiedAt = -1L;
+            try (Cursor cursor = db.rawQuery(
+                    "SELECT size, modified_at FROM " + TABLE_MEDIA + " WHERE url = ?",
+                    new String[]{refreshedItem.url})) {
+                if (cursor.moveToFirst()) {
+                    previousSize = cursor.getLong(0);
+                    previousModifiedAt = cursor.getLong(1);
+                }
+            }
+            if (previousSize < 0L) {
+                db.setTransactionSuccessful();
+                return;
+            }
+            ContentValues values = new ContentValues();
+            values.put("size", refreshedItem.size);
+            values.put("modified_at", Math.max(0L, refreshedItem.modifiedAt));
+            values.put("created_at", Math.max(0L, refreshedItem.createdAt));
+            db.update(TABLE_MEDIA, values, "url = ?", new String[]{refreshedItem.url});
+            db.delete(TABLE_SCREENSHOT_METADATA, "url = ?", new String[]{refreshedItem.url});
+            db.delete(TABLE_HASH_CACHE, "url = ?", new String[]{refreshedItem.url});
+            if (isCatalogSeeded(db)
+                    && (previousSize != refreshedItem.size
+                        || previousModifiedAt != refreshedItem.modifiedAt)) {
+                queueSharedCatalogEvent(db, SharedCatalogEvent.upsert(
+                        catalogDeviceId(db), refreshedItem));
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
     synchronized HashMap<String, Boolean> loadScreenshotMetadataStates() {
         HashMap<String, Boolean> states = new HashMap<>();
         String sql = "SELECT s.url, s.is_screenshot FROM " + TABLE_SCREENSHOT_METADATA + " s"
@@ -1304,6 +1424,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         values.put("size", item.size);
         values.put("modified_at", item.modifiedAt);
         values.put("is_screenshot", isScreenshot ? 1 : 0);
+        values.put("auto_delete_deferred", 0);
         SQLiteDatabase db = getWritableDatabase();
         db.insertWithOnConflict(
                 TABLE_SCREENSHOT_METADATA, null, values, SQLiteDatabase.CONFLICT_REPLACE);
