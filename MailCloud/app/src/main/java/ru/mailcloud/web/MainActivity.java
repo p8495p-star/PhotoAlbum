@@ -2511,6 +2511,19 @@ public class MainActivity extends Activity {
                             (sentBytes, totalBytes) -> reportUploadProgress(
                                     fileNumber, files.size(), labelName, sentBytes, totalBytes,
                                     startedAt, lastUiUpdateAt, lastPercent));
+                    String uploadedUrl = buildAutoUploadFileUrl(destinationFolder, fileName);
+                    try {
+                        WebDavClient.RemoteMetadata metadata = client.getRemoteMetadata(uploadedUrl);
+                        WebDavClient.MediaFile uploadedItem = new WebDavClient.MediaFile(
+                                uploadedUrl, fileName, isVideoName(fileName), metadata.size,
+                                metadata.modifiedAt, 0L, metadata.createdAt, "");
+                        indexDatabase.upsertBatchPreservingScanToken(
+                                Collections.singletonList(uploadedItem));
+                        enqueueMediaDateEnrichment(
+                                Collections.singletonList(uploadedItem), userInteractionVersion);
+                    } catch (IOException metadataUnavailable) {
+                        // The normal incremental WebDAV scan will index this upload later.
+                    }
                     uploaded++;
                 } catch (Exception exception) {
                     String message = exception.getMessage();
@@ -2525,6 +2538,7 @@ public class MainActivity extends Activity {
                 }
             }
 
+            if (uploaded > 0) requestSharedCatalogSync();
             final int uploadedCount = uploaded;
             final int totalCount = files.size();
             final ArrayList<String> failures = errors;
@@ -4776,6 +4790,7 @@ public class MainActivity extends Activity {
             autoUploadInProgress.set(false);
         }
 
+        if (summary.uploaded > 0) requestSharedCatalogSync();
         final String message = "Автозагрузка: отправлено " + summary.uploaded
                 + ", уже было в облаке " + summary.alreadyPresent
                 + ", удалено с телефона " + summary.deletedFromPhone
@@ -4916,6 +4931,18 @@ public class MainActivity extends Activity {
                 String uploadedUrl = buildAutoUploadFileUrl(remoteFolderUrl, uploadName);
                 if (!verifyAutoUploadedFile(uploadedUrl, fileSize)) {
                     throw new IOException("Сервер не подтвердил наличие полной копии в облаке.");
+                }
+                try {
+                    WebDavClient.RemoteMetadata metadata = client.getRemoteMetadata(uploadedUrl);
+                    WebDavClient.MediaFile uploadedItem = new WebDavClient.MediaFile(
+                            uploadedUrl, uploadName, isVideoName(uploadName), metadata.size,
+                            metadata.modifiedAt, 0L, metadata.createdAt, "");
+                    indexDatabase.upsertBatchPreservingScanToken(
+                            Collections.singletonList(uploadedItem));
+                    enqueueMediaDateEnrichment(
+                            Collections.singletonList(uploadedItem), userInteractionVersion);
+                } catch (IOException metadataUnavailable) {
+                    // A later regular index scan remains the fallback.
                 }
                 summary.uploaded++;
                 boolean isVideo = isVideoName(uploadName);
@@ -5183,6 +5210,7 @@ public class MainActivity extends Activity {
                         "Изменено: " + changed + " • пропущено: " + skipped + " • ошибок: " + failed);
             }
 
+            if (changed > 0) requestSharedCatalogSync();
             final int changedCount = changed;
             final int skippedCount = skipped;
             final int failedCount = failed;
@@ -5267,8 +5295,9 @@ public class MainActivity extends Activity {
             }
 
             client.replaceFile(item.url, temp, remote);
+            WebDavClient.RemoteMetadata updatedRemote = client.getRemoteMetadata(item.url);
             indexDatabase.updateCaptureMetadata(item.url, targetTimestamp, temp.length(),
-                    System.currentTimeMillis());
+                    updatedRemote.modifiedAt);
             return new DateUpdateOutcome(true, false, null);
         } finally {
             // Upload only after the new EXIF has been saved and verified.
