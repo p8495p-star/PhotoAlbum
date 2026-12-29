@@ -253,8 +253,12 @@ final class WebDavClient {
     }
 
     ArrayList<CloudEntry> listFolderIfExists(String folderUrl) throws IOException {
+        return listFolderIfExists(folderUrl, 0L);
+    }
+
+    ArrayList<CloudEntry> listFolderIfExists(String folderUrl, long timeoutMs) throws IOException {
         try {
-            return listFolder(folderUrl);
+            return listFolder(folderUrl, timeoutMs);
         } catch (RemoteResourceNotFoundException missingFolder) {
             return null;
         }
@@ -265,6 +269,10 @@ final class WebDavClient {
     }
 
     ArrayList<CloudEntry> listFolder(String folderUrl) throws IOException {
+        return listFolder(folderUrl, 0L);
+    }
+
+    private ArrayList<CloudEntry> listFolder(String folderUrl, long timeoutMs) throws IOException {
         String target = folderUrl == null || folderUrl.trim().isEmpty()
                 ? baseUrl : folderUrl.trim();
         if (!isInsideRoot(target)) {
@@ -293,7 +301,7 @@ final class WebDavClient {
                 entries.add(new CloudEntry(entry.url, name, false, video,
                         entry.size, entry.modifiedAt, entry.createdAt));
             }
-        });
+        }, timeoutMs);
 
         entries.sort((left, right) -> {
             if (left.directory != right.directory) return left.directory ? -1 : 1;
@@ -805,6 +813,11 @@ final class WebDavClient {
     }
 
     private void propfind(String target, String depth, EntryConsumer consumer) throws IOException {
+        propfind(target, depth, consumer, 0L);
+    }
+
+    private void propfind(String target, String depth, EntryConsumer consumer,
+                          long timeoutMs) throws IOException {
         String body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
                 "<d:propfind xmlns:d=\"DAV:\"><d:prop>" +
                 "<d:displayname/><d:getcontentlength/><d:getlastmodified/>" +
@@ -816,7 +829,9 @@ final class WebDavClient {
                 .header("Content-Type", "application/xml; charset=utf-8")
                 .method("PROPFIND", RequestBody.create(XML, body))
                 .build();
-        try (Response response = http.newCall(request).execute()) {
+        Call call = http.newCall(request);
+        if (timeoutMs > 0L) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS);
+        try (Response response = call.execute()) {
             int code = response.code();
             if (code == 404) throw new RemoteResourceNotFoundException(target);
             if (code != 207 && code != 200) throw new IOException(httpError(code));

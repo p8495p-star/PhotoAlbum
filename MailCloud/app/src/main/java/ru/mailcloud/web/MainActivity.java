@@ -833,7 +833,7 @@ public class MainActivity extends Activity {
                 return;
             }
         } else if (folderNavigationMode || level != 3) {
-            if (selectedDaySyncQueued.isEmpty()) lastCompletedSelectedDaySyncKey = null;
+            lastCompletedSelectedDaySyncKey = null;
         }
 
         viewerOpenRequestToken++;
@@ -2377,10 +2377,10 @@ public class MainActivity extends Activity {
             });
         } catch (RuntimeException rejected) {
             selectedDaySyncQueued.remove(key);
-            lastCompletedSelectedDaySyncKey = key;
             runOnUiThread(() -> {
                 if (!isFinishing() && !folderNavigationMode && level == 3
                         && selectedYear == year && selectedMonth == month && selectedDay == day) {
+                    lastCompletedSelectedDaySyncKey = key;
                     showCalendar();
                     Toast.makeText(this,
                             "Синхронизация не запустилась. Показаны сохранённые данные.",
@@ -2389,6 +2389,8 @@ public class MainActivity extends Activity {
             });
         }
     }
+
+    private static final long SELECTED_DAY_SYNC_TIMEOUT_MS = 15_000L;
 
     private SelectedDaySyncResult synchronizeSelectedDay(
             int year, int month, int day, long interactionVersionAtStart) throws IOException {
@@ -2408,15 +2410,22 @@ public class MainActivity extends Activity {
         Map<String, ArrayList<String>> urlsByFolder =
                 DaySyncPlanner.groupUrlsByParent(cachedUrls, client.rootUrl());
         ArrayList<WebDavClient.MediaFile> changedRemoteItems = new ArrayList<>();
+        long syncDeadline = SystemClock.elapsedRealtime() + SELECTED_DAY_SYNC_TIMEOUT_MS;
 
         for (Map.Entry<String, ArrayList<String>> folder : urlsByFolder.entrySet()) {
             if (Thread.currentThread().isInterrupted()) {
                 throw new IOException("Синхронизация дня прервана.");
             }
 
+            long remainingTimeout = syncDeadline - SystemClock.elapsedRealtime();
+            if (remainingTimeout <= 0L) {
+                result.failedFolders++;
+                continue;
+            }
+
             ArrayList<WebDavClient.CloudEntry> remoteEntries;
             try {
-                remoteEntries = client.listFolderIfExists(folder.getKey());
+                remoteEntries = client.listFolderIfExists(folder.getKey(), remainingTimeout);
             } catch (IOException exception) {
                 result.failedFolders++;
                 continue;
