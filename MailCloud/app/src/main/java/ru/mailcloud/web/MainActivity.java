@@ -5856,6 +5856,7 @@ public class MainActivity extends Activity {
             int metadataErrors = 0;
             int networkErrors = 0;
             int candidateCount = 0;
+            int zeroSizeCandidates = 0;
             int batchCount = 0;
             boolean cancelled = false;
             boolean networkUnavailable = false;
@@ -5896,6 +5897,17 @@ public class MainActivity extends Activity {
                     } else if (cached != null) {
                         cacheHits++;
                         if (cached && screenshotUrls.add(item.url)) screenshots.add(item);
+                    } else if (item.size <= 0L) {
+                        // An empty remote resource cannot contain image metadata. Cache
+                        // it as negative so every later pass does not repeat an empty
+                        // WebDAV range request for the same unchanged file.
+                        zeroSizeCandidates++;
+                        indexDatabase.updateScreenshotMetadata(item, false);
+                        shareableMetadata.add(new SharedCatalogEvent.ScreenshotResult(
+                                item.url, item.size, item.modifiedAt, false));
+                        if (shareableMetadata.size() >= 50) {
+                            shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
+                        }
                     } else {
                         metadataCandidates.add(item);
                     }
@@ -5908,6 +5920,11 @@ public class MainActivity extends Activity {
                     }
                 }
 
+                if (zeroSizeCandidates > 0) {
+                    AppErrorLog.note("SCREENSHOT_ZERO_SIZE_FILES_SKIPPED",
+                            "count=" + zeroSizeCandidates
+                                    + "; reason=zero_byte_file; result=cached_as_not_screenshot");
+                }
                 candidateCount = metadataCandidates.size();
                 if (cancelled) {
                     // Preserve the saved cursor. No new EXIF work has been committed.
