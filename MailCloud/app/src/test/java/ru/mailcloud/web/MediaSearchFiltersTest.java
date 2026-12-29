@@ -26,8 +26,17 @@ public class MediaSearchFiltersTest {
     }
 
     @Test
+    public void detectsHeicAndHeifByExtension() {
+        assertTrue(MediaSearchFilters.isHeifName("IMG_001.HEIC"));
+        assertTrue(MediaSearchFilters.isHeifName("screenshot.heif"));
+        assertFalse(MediaSearchFilters.isHeifName("IMG_001.JPG"));
+        assertFalse(MediaSearchFilters.isHeifName(null));
+    }
+
+    @Test
     public void detectsAppleScreenshotExifUserCommentAndImageDescription() {
         assertTrue(MediaSearchFilters.isScreenshotMetadata("Screenshot", null, null));
+        assertTrue(MediaSearchFilters.isScreenshotMetadata("\uFEFFScreenshot", null, null));
         String asciiUserComment = "ASCII" + (char) 0 + (char) 0 + (char) 0 + "Screenshot";
         assertTrue(MediaSearchFilters.isScreenshotMetadata(asciiUserComment, null, null));
         assertTrue(MediaSearchFilters.isScreenshotMetadata(null, "Screenshot", null));

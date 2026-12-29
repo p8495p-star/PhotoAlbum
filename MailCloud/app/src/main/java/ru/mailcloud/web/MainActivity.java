@@ -132,6 +132,7 @@ public class MainActivity extends Activity {
     private static final int MAX_DUPLICATE_HASH_FILES = 50;
     private static final int MAX_DUPLICATE_REVIEW_ITEMS = 50;
     private static final int MAX_PARALLEL_SCREENSHOT_METADATA_CHECKS = 3;
+    private static final int MAX_FULL_HEIF_METADATA_BYTES = 12 * 1024 * 1024;
     private static final int MAX_MAINTENANCE_REVIEW_ITEMS = 100;
     private static final int METADATA_PREFIX_BYTES = 1024 * 1024;
     private static final int THUMBNAIL_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
@@ -5344,6 +5345,16 @@ public class MainActivity extends Activity {
                                 try {
                                     byte[] prefix = client.downloadMetadataPrefix(item.url, METADATA_PREFIX_BYTES);
                                     Boolean isScreenshot = MediaDateResolver.isScreenshotImage(prefix);
+                                    // Some HEIF containers place the EXIF item outside the first range.
+                                    // Retry with the complete file only for small HEIC/HEIF images.
+                                    if (isScreenshot == null
+                                            && MediaSearchFilters.isHeifName(item.name)
+                                            && item.size > 0L
+                                            && item.size <= MAX_FULL_HEIF_METADATA_BYTES) {
+                                        byte[] completeFile = client.download(item.url,
+                                                (int) Math.min(item.size, MAX_FULL_HEIF_METADATA_BYTES));
+                                        isScreenshot = MediaDateResolver.isScreenshotImage(completeFile);
+                                    }
                                     if (isScreenshot != null) {
                                         indexDatabase.updateScreenshotMetadata(item, isScreenshot);
                                     }

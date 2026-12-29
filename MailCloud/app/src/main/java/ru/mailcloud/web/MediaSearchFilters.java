@@ -30,6 +30,12 @@ final class MediaSearchFilters {
         return false;
     }
 
+    static boolean isHeifName(String displayName) {
+        if (displayName == null) return false;
+        String name = displayName.trim().toLowerCase(Locale.ROOT);
+        return name.endsWith(".heic") || name.endsWith(".heif");
+    }
+
     static boolean isScreenshotMetadata(
             String userComment, String imageDescription, byte[] xmp) {
         if (isScreenshotLabel(userComment) || isScreenshotLabel(imageDescription)) return true;
@@ -43,7 +49,10 @@ final class MediaSearchFilters {
 
     private static boolean isScreenshotLabel(String value) {
         if (value == null || value.trim().isEmpty()) return false;
-        String normalized = value.replace('\0', ' ').trim().toLowerCase(Locale.ROOT);
+        String normalized = value.replace('\0', ' ')
+                .replace("\uFEFF", "")
+                .trim()
+                .toLowerCase(Locale.ROOT);
         // EXIF UserComment may prefix the value with an encoding designator.
         for (String encoding : new String[]{"ascii", "unicode", "jis", "undefined"}) {
             if (normalized.startsWith(encoding)) {
