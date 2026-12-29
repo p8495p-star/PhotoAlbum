@@ -936,6 +936,7 @@ final class WebDavClient {
         try {
             try (Response response = call.execute()) {
                 int code = response.code();
+                if (code == 404) throw new RemoteResourceNotFoundException(fileUrl);
                 if (code != 200 && code != 206) throw new IOException(httpError(code));
                 if (response.body() == null) return new byte[0];
                 try (InputStream input = response.body().byteStream();
