@@ -10,15 +10,19 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.UUID;
 
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
-    private static final int DATABASE_VERSION = 11;
+    private static final int DATABASE_VERSION = 12;
     private static final String TABLE_MEDIA = "media";
     private static final String TABLE_META = "index_meta";
     private static final String TABLE_ROTATION = "media_rotation";
     private static final String TABLE_SCREENSHOT_METADATA = "media_screenshot_metadata";
     private static final String TABLE_HASH_CACHE = "media_hash_cache";
+    private static final String TABLE_CATALOG_OUTBOX = "shared_catalog_outbox";
+    private static final String TABLE_CATALOG_CURSORS = "shared_catalog_cursors";
+    private static final String TABLE_CATALOG_STATE = "shared_catalog_state";
     private static final String DATE_EXPRESSION =
             "COALESCE(NULLIF(date_taken, 0), modified_at)";
     private static final String DATE_KEY_EXPRESSION =
@@ -109,6 +113,11 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         setMeta(db, "index_complete", "0");
         setMeta(db, "last_sync_at", "0");
         setMeta(db, "last_full_scan_at", "0");
+        setMeta(db, "shared_catalog_seeded", "0");
+        setMeta(db, "shared_catalog_published_sequence", "0");
+        setMeta(db, "shared_catalog_snapshot_published", "0");
+        setMeta(db, "shared_catalog_snapshot_imported", "0");
+        createSharedCatalogTables(db);
     }
 
     @Override
@@ -192,6 +201,589 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                     + "url TEXT PRIMARY KEY NOT NULL, size INTEGER NOT NULL, modified_at INTEGER NOT NULL, "
                     + "sha256 TEXT NOT NULL)");
         }
+        if (oldVersion < 12) {
+            createSharedCatalogTables(db);
+            long existingRows = queryLong(db, "SELECT COUNT(*) FROM " + TABLE_MEDIA, null);
+            // Existing installations already hold a baseline inventory. A fresh
+            // installation seeds its own index first and only then publishes deltas.
+            setMeta(db, "shared_catalog_seeded", existingRows > 0L ? "1" : "0");
+            setMeta(db, "shared_catalog_published_sequence", "0");
+            setMeta(db, "shared_catalog_snapshot_published", "0");
+            setMeta(db, "shared_catalog_snapshot_imported", "0");
+        }
+    }
+
+    private static void createSharedCatalogTables(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_CATALOG_OUTBOX + " ("
+                + "sequence INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL, created_at INTEGER NOT NULL)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_CATALOG_CURSORS + " ("
+                + "device_id TEXT PRIMARY KEY NOT NULL, sequence INTEGER NOT NULL)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_CATALOG_STATE + " ("
+                + "url TEXT PRIMARY KEY NOT NULL, modified_at INTEGER NOT NULL, occurred_at INTEGER NOT NULL, "
+                + "device_id TEXT NOT NULL, sequence INTEGER NOT NULL, is_deleted INTEGER NOT NULL)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_shared_catalog_state_occurred "
+                + "ON " + TABLE_CATALOG_STATE + "(occurred_at)");
+    }
+
+    static final class CatalogOutboxRecord {
+        final long sequence;
+        final String payload;
+
+        CatalogOutboxRecord(long sequence, String payload) {
+            this.sequence = sequence;
+            this.payload = payload;
+        }
+    }
+
+    static final class CatalogSnapshotRecord {
+        final WebDavClient.MediaFile media;
+        final int rotationDegrees;
+        final Boolean screenshot;
+        final String sha256;
+        final long catalogOccurredAt;
+        final String catalogDeviceId;
+        final long catalogSequence;
+
+        CatalogSnapshotRecord(WebDavClient.MediaFile media, int rotationDegrees,
+                              Boolean screenshot, String sha256, long catalogOccurredAt,
+                              String catalogDeviceId, long catalogSequence) {
+            this.media = media;
+            this.rotationDegrees = SharedRotationMetadata.normalizeDegrees(rotationDegrees);
+            this.screenshot = screenshot;
+            this.sha256 = sha256;
+            this.catalogOccurredAt = Math.max(0L, catalogOccurredAt);
+            this.catalogDeviceId = catalogDeviceId == null ? "" : catalogDeviceId;
+            this.catalogSequence = Math.max(0L, catalogSequence);
+        }
+    }
+
+    synchronized String getSharedCatalogDeviceId() {
+        SQLiteDatabase db = getWritableDatabase();
+        String id = getMetaString(db, "shared_catalog_device_id");
+        if (id == null || id.trim().isEmpty()) {
+            id = UUID.randomUUID().toString().replace("-", "");
+            setMeta(db, "shared_catalog_device_id", id);
+        }
+        return id;
+    }
+
+    private static String getMetaString(SQLiteDatabase db, String key) {
+        try (Cursor cursor = db.query(TABLE_META, new String[]{"value"},
+                "key = ?", new String[]{key}, null, null, null)) {
+            return cursor.moveToFirst() ? cursor.getString(0) : null;
+        }
+    }
+
+    synchronized boolean isSharedCatalogSeeded() {
+        return "1".equals(getMetaString(getReadableDatabase(), "shared_catalog_seeded"));
+    }
+
+    synchronized boolean isSharedCatalogSnapshotPublished() {
+        return "1".equals(getMetaString(getReadableDatabase(), "shared_catalog_snapshot_published"));
+    }
+
+    synchronized boolean isSharedCatalogSnapshotImported() {
+        return "1".equals(getMetaString(getReadableDatabase(), "shared_catalog_snapshot_imported"));
+    }
+
+    synchronized String getSharedCatalogSnapshotId() {
+        return getMetaString(getReadableDatabase(), "shared_catalog_snapshot_id");
+    }
+
+    synchronized long getSharedCatalogSnapshotSequence() {
+        String value = getMetaString(getReadableDatabase(), "shared_catalog_snapshot_sequence");
+        try { return value == null ? 0L : Math.max(0L, Long.parseLong(value)); }
+        catch (NumberFormatException ignored) { return 0L; }
+    }
+
+    synchronized int getSharedCatalogSnapshotChunkCount() {
+        String value = getMetaString(getReadableDatabase(), "shared_catalog_snapshot_chunks");
+        try { return value == null ? 0 : Math.max(0, Integer.parseInt(value)); }
+        catch (NumberFormatException ignored) { return 0; }
+    }
+
+    synchronized long getSharedCatalogSnapshotItemCount() {
+        String value = getMetaString(getReadableDatabase(), "shared_catalog_snapshot_items");
+        try { return value == null ? 0L : Math.max(0L, Long.parseLong(value)); }
+        catch (NumberFormatException ignored) { return 0L; }
+    }
+
+    synchronized void markSharedCatalogSnapshotPublished(
+            String snapshotId, long sequence, int chunks, long items) {
+        SQLiteDatabase db = getWritableDatabase();
+        setMeta(db, "shared_catalog_snapshot_id", snapshotId);
+        setMeta(db, "shared_catalog_snapshot_sequence", String.valueOf(Math.max(0L, sequence)));
+        setMeta(db, "shared_catalog_snapshot_chunks", String.valueOf(Math.max(0, chunks)));
+        setMeta(db, "shared_catalog_snapshot_items", String.valueOf(Math.max(0L, items)));
+        setMeta(db, "shared_catalog_snapshot_published", "1");
+    }
+
+    synchronized HashMap<String, Long> loadSharedCatalogCursors() {
+        HashMap<String, Long> cursors = new HashMap<>();
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT device_id, sequence FROM " + TABLE_CATALOG_CURSORS, null)) {
+            while (cursor.moveToNext()) {
+                cursors.put(cursor.getString(0), Math.max(0L, cursor.getLong(1)));
+            }
+        }
+        return cursors;
+    }
+
+    synchronized void finishSharedCatalogSnapshotImport(
+            String sourceDeviceId, long sequence, HashMap<String, Long> knownCursors) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            setMeta(db, "shared_catalog_snapshot_imported", "1");
+            setMeta(db, "shared_catalog_seeded", "1");
+            setMeta(db, "index_complete", "1");
+            long now = System.currentTimeMillis();
+            setMeta(db, "last_sync_at", String.valueOf(now));
+            setMeta(db, "last_full_scan_at", String.valueOf(now));
+            ContentValues cursor = new ContentValues();
+            cursor.put("device_id", sourceDeviceId);
+            cursor.put("sequence", Math.max(0L, sequence));
+            db.insertWithOnConflict(
+                    TABLE_CATALOG_CURSORS, null, cursor, SQLiteDatabase.CONFLICT_REPLACE);
+            if (knownCursors != null) {
+                for (java.util.Map.Entry<String, Long> entry : knownCursors.entrySet()) {
+                    if (entry.getKey() == null || entry.getKey().trim().isEmpty()
+                            || entry.getValue() == null || entry.getValue() < 0L) continue;
+                    ContentValues remoteCursor = new ContentValues();
+                    remoteCursor.put("device_id", entry.getKey());
+                    remoteCursor.put("sequence", entry.getValue());
+                    db.insertWithOnConflict(
+                            TABLE_CATALOG_CURSORS, null, remoteCursor, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    synchronized void clearPartialSharedCatalogSnapshotImport() {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.delete(TABLE_MEDIA, null, null);
+            db.delete(TABLE_ROTATION, null, null);
+            db.delete(TABLE_SCREENSHOT_METADATA, null, null);
+            db.delete(TABLE_HASH_CACHE, null, null);
+            db.delete(TABLE_CATALOG_STATE, null, null);
+            db.delete(TABLE_CATALOG_CURSORS, null, null);
+            setMeta(db, "shared_catalog_snapshot_imported", "0");
+            setMeta(db, "shared_catalog_seeded", "0");
+            setMeta(db, "index_complete", "0");
+            setMeta(db, "last_sync_at", "0");
+            setMeta(db, "last_full_scan_at", "0");
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    synchronized long getSharedCatalogPublishedSequence() {
+        String value = getMetaString(getReadableDatabase(), "shared_catalog_published_sequence");
+        try { return value == null ? 0L : Math.max(0L, Long.parseLong(value)); }
+        catch (NumberFormatException ignored) { return 0L; }
+    }
+
+    synchronized ArrayList<CatalogSnapshotRecord> loadCatalogSnapshotPage(
+            String afterUrl, int limit) {
+        ArrayList<CatalogSnapshotRecord> records = new ArrayList<>();
+        if (limit <= 0) return records;
+        String sql = "SELECT m.url, m.name, m.is_video, m.size, m.modified_at, "
+                + "m.date_taken, m.created_at, m.date_source, "
+                + "COALESCE(r.rotation_degrees, 0), s.is_screenshot, h.sha256 "
+                + "FROM " + TABLE_MEDIA + " m "
+                + "LEFT JOIN " + TABLE_ROTATION + " r ON r.url = m.url "
+                + "LEFT JOIN " + TABLE_SCREENSHOT_METADATA + " s ON s.url = m.url "
+                + "AND s.size = m.size AND s.modified_at = m.modified_at "
+                + "LEFT JOIN " + TABLE_HASH_CACHE + " h ON h.url = m.url "
+                + "AND h.size = m.size AND h.modified_at = m.modified_at "
+                + "LEFT JOIN " + TABLE_CATALOG_STATE + " c ON c.url = m.url "
+                + "WHERE m.url > ? ORDER BY m.url ASC LIMIT ?";
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                sql, new String[]{afterUrl == null ? "" : afterUrl, String.valueOf(limit)})) {
+            while (cursor.moveToNext()) {
+                WebDavClient.MediaFile media = mediaFileFromCursor(cursor);
+                Boolean screenshot = cursor.isNull(9) ? null : cursor.getInt(9) != 0;
+                records.add(new CatalogSnapshotRecord(
+                        media, cursor.getInt(8), screenshot, cursor.getString(10),
+                        cursor.getLong(11), cursor.getString(12), cursor.getLong(13)));
+            }
+        }
+        return records;
+    }
+
+    synchronized void applySharedCatalogSnapshotBatch(List<CatalogSnapshotRecord> records) {
+        if (records == null || records.isEmpty()) return;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            for (CatalogSnapshotRecord record : records) {
+                if (record == null || record.media == null || record.media.url == null
+                        || record.media.url.trim().isEmpty()) continue;
+                long existingModifiedAt = queryLong(db,
+                        "SELECT COALESCE(modified_at, 0) FROM " + TABLE_MEDIA + " WHERE url = ?",
+                        new String[]{record.media.url});
+                if (existingModifiedAt > record.media.modifiedAt) continue;
+
+                ContentValues media = new ContentValues();
+                media.put("url", record.media.url);
+                media.put("name", record.media.name);
+                media.put("is_video", record.media.video ? 1 : 0);
+                media.put("size", record.media.size);
+                media.put("modified_at", record.media.modifiedAt);
+                media.put("created_at", record.media.createdAt);
+                media.put("date_taken", record.media.dateTaken);
+                media.put("date_source", record.media.dateSource);
+                media.put("scan_token", "");
+                db.insertWithOnConflict(TABLE_MEDIA, null, media, SQLiteDatabase.CONFLICT_REPLACE);
+
+                putRotation(db, record.media.url, record.rotationDegrees);
+
+                if (record.screenshot != null) {
+                    ContentValues screenshot = new ContentValues();
+                    screenshot.put("url", record.media.url);
+                    screenshot.put("size", record.media.size);
+                    screenshot.put("modified_at", record.media.modifiedAt);
+                    screenshot.put("is_screenshot", record.screenshot ? 1 : 0);
+                    db.insertWithOnConflict(
+                            TABLE_SCREENSHOT_METADATA, null, screenshot, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+                if (record.sha256 != null && !record.sha256.trim().isEmpty()) {
+                    ContentValues hash = new ContentValues();
+                    hash.put("url", record.media.url);
+                    hash.put("size", record.media.size);
+                    hash.put("modified_at", record.media.modifiedAt);
+                    hash.put("sha256", record.sha256);
+                    db.insertWithOnConflict(
+                            TABLE_HASH_CACHE, null, hash, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+                if (record.catalogOccurredAt > 0L && !record.catalogDeviceId.isEmpty()
+                        && record.catalogSequence > 0L) {
+                    ContentValues state = new ContentValues();
+                    state.put("url", record.media.url);
+                    state.put("modified_at", record.media.modifiedAt);
+                    state.put("occurred_at", record.catalogOccurredAt);
+                    state.put("device_id", record.catalogDeviceId);
+                    state.put("sequence", record.catalogSequence);
+                    state.put("is_deleted", 0);
+                    db.insertWithOnConflict(
+                            TABLE_CATALOG_STATE, null, state, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    synchronized ArrayList<CatalogOutboxRecord> loadSharedCatalogOutbox(int limit) {
+        ArrayList<CatalogOutboxRecord> records = new ArrayList<>();
+        if (limit <= 0) return records;
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT sequence, payload FROM " + TABLE_CATALOG_OUTBOX
+                        + " ORDER BY sequence ASC LIMIT ?",
+                new String[]{String.valueOf(limit)})) {
+            while (cursor.moveToNext()) {
+                records.add(new CatalogOutboxRecord(cursor.getLong(0), cursor.getString(1)));
+            }
+        }
+        return records;
+    }
+
+    synchronized void enqueueSharedCatalogEvent(SharedCatalogEvent event) {
+        if (event == null
+                || (!SharedCatalogEvent.SCREENSHOT_BATCH.equals(event.operation)
+                    && (event.url == null || event.url.trim().isEmpty()))) return;
+        SQLiteDatabase db = getWritableDatabase();
+        if (!isCatalogSeeded(db)) return;
+        queueSharedCatalogEvent(db, event);
+    }
+
+    private static long queueSharedCatalogEvent(SQLiteDatabase db, SharedCatalogEvent event) {
+        ContentValues placeholder = new ContentValues();
+        placeholder.put("payload", "");
+        placeholder.put("created_at", System.currentTimeMillis());
+        long sequence = db.insert(TABLE_CATALOG_OUTBOX, null, placeholder);
+        if (sequence <= 0L) {
+            throw new IllegalStateException("Не удалось поставить событие в очередь каталога.");
+        }
+        String deviceId = catalogDeviceId(db);
+        SharedCatalogEvent sequencedEvent = event.withDeviceId(deviceId).withSequence(sequence);
+        try {
+            String payload = sequencedEvent.toJson().toString();
+            ContentValues values = new ContentValues();
+            values.put("payload", payload);
+            db.update(TABLE_CATALOG_OUTBOX, values, "sequence = ?",
+                    new String[]{String.valueOf(sequence)});
+            if (SharedCatalogEvent.SCREENSHOT_BATCH.equals(sequencedEvent.operation)) {
+                for (SharedCatalogEvent.ScreenshotResult item : sequencedEvent.screenshotResults) {
+                    updateCatalogState(db, sequencedEvent, item.url, item.modifiedAt, false);
+                }
+            } else {
+                updateCatalogState(db, sequencedEvent, sequencedEvent.url, sequencedEvent.modifiedAt,
+                        SharedCatalogEvent.DELETE.equals(sequencedEvent.operation));
+            }
+        } catch (org.json.JSONException exception) {
+            db.delete(TABLE_CATALOG_OUTBOX, "sequence = ?",
+                    new String[]{String.valueOf(sequence)});
+            throw new IllegalStateException("Не удалось сериализовать событие каталога.", exception);
+        }
+        return sequence;
+    }
+
+    private static void updateCatalogState(
+            SQLiteDatabase db, SharedCatalogEvent event,
+            String url, long modifiedAt, boolean deleted) {
+        if (url == null || url.trim().isEmpty()
+                || !isRemoteCatalogEventNewer(db, event, url, modifiedAt)) return;
+        ContentValues state = new ContentValues();
+        state.put("url", url);
+        state.put("modified_at", Math.max(0L, modifiedAt));
+        state.put("occurred_at", event.occurredAt);
+        state.put("device_id", event.deviceId);
+        state.put("sequence", event.sequence);
+        state.put("is_deleted", deleted ? 1 : 0);
+        db.insertWithOnConflict(
+                TABLE_CATALOG_STATE, null, state, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    private static String catalogDeviceId(SQLiteDatabase db) {
+        String deviceId = getMetaString(db, "shared_catalog_device_id");
+        if (deviceId == null || deviceId.trim().isEmpty()) {
+            deviceId = UUID.randomUUID().toString().replace("-", "");
+            setMeta(db, "shared_catalog_device_id", deviceId);
+        }
+        return deviceId;
+    }
+
+    private static boolean hasDifferentCatalogMediaVersion(
+            SQLiteDatabase db, WebDavClient.MediaFile item) {
+        try (Cursor cursor = db.rawQuery(
+                "SELECT size, modified_at, name, is_video FROM " + TABLE_MEDIA + " WHERE url = ?",
+                new String[]{item.url})) {
+            if (!cursor.moveToFirst()) return true;
+            return cursor.getLong(0) != item.size
+                    || cursor.getLong(1) != item.modifiedAt
+                    || !item.name.equals(cursor.getString(2))
+                    || (cursor.getInt(3) != 0) != item.video;
+        }
+    }
+
+    private static boolean isCatalogSeeded(SQLiteDatabase db) {
+        return "1".equals(getMetaString(db, "shared_catalog_seeded"));
+    }
+
+    synchronized void markSharedCatalogEventPublished(long sequence) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.delete(TABLE_CATALOG_OUTBOX, "sequence = ?",
+                    new String[]{String.valueOf(sequence)});
+            long published = getMetaLong("shared_catalog_published_sequence");
+            if (sequence > published) {
+                setMeta(db, "shared_catalog_published_sequence", String.valueOf(sequence));
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    synchronized long getSharedCatalogCursor(String deviceId) {
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT sequence FROM " + TABLE_CATALOG_CURSORS + " WHERE device_id = ?",
+                new String[]{deviceId})) {
+            return cursor.moveToFirst() ? Math.max(0L, cursor.getLong(0)) : 0L;
+        }
+    }
+
+    synchronized void setSharedCatalogCursor(String deviceId, long sequence) {
+        if (deviceId == null || deviceId.trim().isEmpty() || sequence < 0L) return;
+        ContentValues values = new ContentValues();
+        values.put("device_id", deviceId);
+        values.put("sequence", sequence);
+        getWritableDatabase().insertWithOnConflict(
+                TABLE_CATALOG_CURSORS, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    synchronized boolean applyRemoteSharedCatalogEvent(SharedCatalogEvent event) {
+        if (event == null || event.deviceId.trim().isEmpty()
+                || event.sequence <= 0L
+                || (!SharedCatalogEvent.SCREENSHOT_BATCH.equals(event.operation)
+                    && event.url.trim().isEmpty())) return false;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            if (!SharedCatalogEvent.SCREENSHOT_BATCH.equals(event.operation)
+                    && !isRemoteCatalogEventNewer(db, event)) {
+                db.setTransactionSuccessful();
+                return false;
+            }
+
+            boolean applied = false;
+            if (SharedCatalogEvent.SCREENSHOT_BATCH.equals(event.operation)) {
+                for (SharedCatalogEvent.ScreenshotResult item : event.screenshotResults) {
+                    if (!isRemoteCatalogEventNewer(db, event, item.url, item.modifiedAt)) continue;
+                    boolean matchingVersion = false;
+                    try (Cursor cursor = db.rawQuery(
+                            "SELECT size, modified_at FROM " + TABLE_MEDIA + " WHERE url = ?",
+                            new String[]{item.url})) {
+                        matchingVersion = cursor.moveToFirst()
+                                && cursor.getLong(0) == item.size
+                                && cursor.getLong(1) == item.modifiedAt;
+                    }
+                    if (!matchingVersion) continue;
+                    ContentValues values = new ContentValues();
+                    values.put("url", item.url);
+                    values.put("size", item.size);
+                    values.put("modified_at", item.modifiedAt);
+                    values.put("is_screenshot", item.screenshot ? 1 : 0);
+                    db.insertWithOnConflict(
+                            TABLE_SCREENSHOT_METADATA, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+                    updateCatalogState(db, event, item.url, item.modifiedAt, false);
+                    applied = true;
+                }
+                db.setTransactionSuccessful();
+                return applied;
+            }
+
+            if (SharedCatalogEvent.UPSERT.equals(event.operation)
+                    || SharedCatalogEvent.DATE.equals(event.operation)) {
+                long localModifiedAt = queryLong(db,
+                        "SELECT COALESCE(modified_at, 0) FROM " + TABLE_MEDIA + " WHERE url = ?",
+                        new String[]{event.url});
+                if (event.modifiedAt > 0L && localModifiedAt > event.modifiedAt) {
+                    db.setTransactionSuccessful();
+                    return false;
+                }
+                ContentValues values = new ContentValues();
+                values.put("name", event.name);
+                values.put("is_video", event.video ? 1 : 0);
+                values.put("size", event.size);
+                values.put("modified_at", event.modifiedAt);
+                values.put("created_at", event.createdAt);
+                values.put("date_taken", event.dateTaken);
+                values.put("date_source", event.dateSource);
+                values.put("scan_token", "");
+                values.put("url", event.url);
+                db.insertWithOnConflict(TABLE_MEDIA, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+                applied = true;
+            } else if (SharedCatalogEvent.DELETE.equals(event.operation)) {
+                long localModifiedAt = queryLong(db,
+                        "SELECT COALESCE(modified_at, 0) FROM " + TABLE_MEDIA + " WHERE url = ?",
+                        new String[]{event.url});
+                if (event.modifiedAt > 0L && localModifiedAt > event.modifiedAt) {
+                    db.setTransactionSuccessful();
+                    return false;
+                }
+                db.delete(TABLE_MEDIA, "url = ?", new String[]{event.url});
+                db.delete(TABLE_ROTATION, "url = ?", new String[]{event.url});
+                db.delete(TABLE_SCREENSHOT_METADATA, "url = ?", new String[]{event.url});
+                db.delete(TABLE_HASH_CACHE, "url = ?", new String[]{event.url});
+                applied = true;
+            } else {
+                long currentSize = -1L;
+                long currentModifiedAt = -1L;
+                try (Cursor cursor = db.rawQuery(
+                        "SELECT size, modified_at FROM " + TABLE_MEDIA + " WHERE url = ?",
+                        new String[]{event.url})) {
+                    if (cursor.moveToFirst()) {
+                        currentSize = cursor.getLong(0);
+                        currentModifiedAt = cursor.getLong(1);
+                    }
+                }
+                if (currentSize < 0L || currentSize != event.size
+                        || currentModifiedAt != event.modifiedAt) {
+                    db.setTransactionSuccessful();
+                    return false;
+                }
+
+                if (SharedCatalogEvent.ROTATION.equals(event.operation)
+                        && event.rotationDegrees != null) {
+                    putRotation(db, event.url, event.rotationDegrees);
+                    applied = true;
+                } else if (SharedCatalogEvent.SCREENSHOT.equals(event.operation)
+                        && event.screenshot != null) {
+                    ContentValues values = new ContentValues();
+                    values.put("url", event.url);
+                    values.put("size", event.size);
+                    values.put("modified_at", event.modifiedAt);
+                    values.put("is_screenshot", event.screenshot ? 1 : 0);
+                    db.insertWithOnConflict(
+                            TABLE_SCREENSHOT_METADATA, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+                    applied = true;
+                } else if (SharedCatalogEvent.HASH.equals(event.operation)
+                        && event.sha256 != null && !event.sha256.isEmpty()) {
+                    ContentValues values = new ContentValues();
+                    values.put("url", event.url);
+                    values.put("size", event.size);
+                    values.put("modified_at", event.modifiedAt);
+                    values.put("sha256", event.sha256);
+                    db.insertWithOnConflict(TABLE_HASH_CACHE, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+                    applied = true;
+                }
+            }
+
+            if (applied) {
+                updateCatalogState(db, event, event.url, event.modifiedAt,
+                        SharedCatalogEvent.DELETE.equals(event.operation));
+            }
+            db.setTransactionSuccessful();
+            return applied;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    private static boolean isRemoteCatalogEventNewer(SQLiteDatabase db, SharedCatalogEvent event) {
+        return isRemoteCatalogEventNewer(db, event, event.url, event.modifiedAt);
+    }
+
+    private static boolean isRemoteCatalogEventNewer(
+            SQLiteDatabase db, SharedCatalogEvent event, String url, long modifiedAt) {
+        try (Cursor cursor = db.rawQuery(
+                "SELECT modified_at, occurred_at, device_id, sequence FROM "
+                        + TABLE_CATALOG_STATE + " WHERE url = ?",
+                new String[]{url})) {
+            if (!cursor.moveToFirst()) return true;
+            long oldModifiedAt = cursor.getLong(0);
+            long oldOccurredAt = cursor.getLong(1);
+            String oldDevice = cursor.getString(2);
+            long oldSequence = cursor.getLong(3);
+
+            if ((SharedCatalogEvent.UPSERT.equals(event.operation)
+                    || SharedCatalogEvent.DATE.equals(event.operation)
+                    || SharedCatalogEvent.DELETE.equals(event.operation))
+                    && modifiedAt > 0L && oldModifiedAt > modifiedAt) return false;
+            if (modifiedAt > 0L && modifiedAt > oldModifiedAt) return true;
+            if (event.occurredAt != oldOccurredAt) return event.occurredAt > oldOccurredAt;
+            int deviceCompare = event.deviceId.compareTo(oldDevice == null ? "" : oldDevice);
+            if (deviceCompare != 0) return deviceCompare > 0;
+            return event.sequence > oldSequence;
+        }
+    }
+
+    synchronized boolean applyRemoteCatalogRotation(String url, int degrees) {
+        if (url == null || url.isEmpty()) return false;
+        putRotation(getWritableDatabase(), url, degrees);
+        return true;
+    }
+
+    private static void putRotation(SQLiteDatabase db, String url, int degrees) {
+        int normalized = SharedRotationMetadata.normalizeDegrees(degrees);
+        if (normalized == 0) {
+            db.delete(TABLE_ROTATION, "url = ?", new String[]{url});
+            return;
+        }
+        ContentValues values = new ContentValues();
+        values.put("url", url);
+        values.put("rotation_degrees", normalized);
+        db.insertWithOnConflict(TABLE_ROTATION, null, values, SQLiteDatabase.CONFLICT_REPLACE);
     }
 
     synchronized boolean isIndexComplete() {
@@ -220,7 +812,16 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     }
 
     synchronized void finishBackgroundScan(long completedAt) {
-        setMeta(getWritableDatabase(), "last_full_scan_at", String.valueOf(completedAt));
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            setMeta(db, "last_full_scan_at", String.valueOf(completedAt));
+            setMeta(db, "index_complete", "1");
+            setMeta(db, "shared_catalog_seeded", "1");
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
     }
 
     private long getMetaLong(String key) {
@@ -245,6 +846,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         db.beginTransaction();
         try {
             for (WebDavClient.MediaFile item : items) {
+                boolean catalogChanged = isCatalogSeeded(db)
+                        && hasDifferentCatalogMediaVersion(db, item);
                 ContentValues values = new ContentValues();
                 values.put("name", item.name);
                 values.put("is_video", item.video ? 1 : 0);
@@ -268,6 +871,9 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                     }
                     db.insertWithOnConflict(TABLE_MEDIA, null, values, SQLiteDatabase.CONFLICT_REPLACE);
                 }
+                if (catalogChanged) {
+                    queueSharedCatalogEvent(db, SharedCatalogEvent.upsert(catalogDeviceId(db), item));
+                }
             }
             db.setTransactionSuccessful();
         } finally {
@@ -281,6 +887,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         db.beginTransaction();
         try {
             for (WebDavClient.MediaFile item : items) {
+                boolean catalogChanged = isCatalogSeeded(db)
+                        && hasDifferentCatalogMediaVersion(db, item);
                 ContentValues values = new ContentValues();
                 values.put("name", item.name);
                 values.put("is_video", item.video ? 1 : 0);
@@ -305,6 +913,9 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                     db.insertWithOnConflict(
                             TABLE_MEDIA, null, values, SQLiteDatabase.CONFLICT_IGNORE);
                 }
+                if (catalogChanged) {
+                    queueSharedCatalogEvent(db, SharedCatalogEvent.upsert(catalogDeviceId(db), item));
+                }
             }
             db.setTransactionSuccessful();
         } finally {
@@ -322,6 +933,17 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         }
         db.beginTransaction();
         try {
+            if (isCatalogSeeded(db)) {
+                try (Cursor cursor = db.rawQuery(
+                        "SELECT url, size, modified_at FROM " + TABLE_MEDIA + " WHERE scan_token <> ?",
+                        new String[]{token})) {
+                    while (cursor.moveToNext()) {
+                        queueSharedCatalogEvent(db, SharedCatalogEvent.delete(
+                                catalogDeviceId(db), cursor.getString(0),
+                                cursor.getLong(1), cursor.getLong(2)));
+                    }
+                }
+            }
             db.delete(TABLE_MEDIA, "scan_token <> ?", new String[]{token});
             db.delete(TABLE_ROTATION,
                     "url NOT IN (SELECT url FROM " + TABLE_MEDIA + ")", null);
@@ -329,6 +951,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             setMeta(db, "index_complete", "1");
             setMeta(db, "last_sync_at", String.valueOf(completedAt));
             setMeta(db, "last_full_scan_at", String.valueOf(completedAt));
+            setMeta(db, "shared_catalog_seeded", "1");
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -369,14 +992,15 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     synchronized void setRotation(String url, int degrees) {
         SQLiteDatabase db = getWritableDatabase();
         int normalized = SharedRotationMetadata.normalizeDegrees(degrees);
-        if (normalized == 0) {
-            db.delete(TABLE_ROTATION, "url = ?", new String[]{url});
-            return;
+        putRotation(db, url, normalized);
+        try (Cursor cursor = db.rawQuery(
+                "SELECT size, modified_at FROM " + TABLE_MEDIA + " WHERE url = ?",
+                new String[]{url})) {
+            if (cursor.moveToFirst() && isCatalogSeeded(db)) {
+                queueSharedCatalogEvent(db, SharedCatalogEvent.rotation(
+                        catalogDeviceId(db), url, normalized, cursor.getLong(0), cursor.getLong(1)));
+            }
         }
-        ContentValues values = new ContentValues();
-        values.put("url", url);
-        values.put("rotation_degrees", normalized);
-        db.insertWithOnConflict(TABLE_ROTATION, null, values, SQLiteDatabase.CONFLICT_REPLACE);
     }
 
     synchronized long countUndatedFiles(String filter) {
@@ -634,7 +1258,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         values.put("size", item.size);
         values.put("modified_at", item.modifiedAt);
         values.put("is_screenshot", isScreenshot ? 1 : 0);
-        getWritableDatabase().insertWithOnConflict(
+        SQLiteDatabase db = getWritableDatabase();
+        db.insertWithOnConflict(
                 TABLE_SCREENSHOT_METADATA, null, values, SQLiteDatabase.CONFLICT_REPLACE);
     }
 
@@ -657,8 +1282,19 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         values.put("size", item.size);
         values.put("modified_at", item.modifiedAt);
         values.put("sha256", hash);
-        getWritableDatabase().insertWithOnConflict(
+        SQLiteDatabase db = getWritableDatabase();
+        String previousHash = null;
+        try (Cursor cursor = db.rawQuery(
+                "SELECT sha256 FROM " + TABLE_HASH_CACHE + " WHERE url = ? AND size = ? AND modified_at = ?",
+                new String[]{item.url, String.valueOf(item.size), String.valueOf(item.modifiedAt)})) {
+            if (cursor.moveToFirst()) previousHash = cursor.getString(0);
+        }
+        db.insertWithOnConflict(
                 TABLE_HASH_CACHE, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+        if (!hash.equals(previousHash) && isCatalogSeeded(db)) {
+            queueSharedCatalogEvent(db, SharedCatalogEvent.hash(
+                    catalogDeviceId(db), item.url, hash, item.size, item.modifiedAt));
+        }
     }
 
     synchronized void updateCaptureMetadata(String url, long dateTaken,
@@ -668,7 +1304,19 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         values.put("date_source", "MANUAL");
         values.put("size", size);
         if (modifiedAt > 0L) values.put("modified_at", modifiedAt);
-        getWritableDatabase().update(TABLE_MEDIA, values, "url = ?", new String[]{url});
+        SQLiteDatabase db = getWritableDatabase();
+        db.update(TABLE_MEDIA, values, "url = ?", new String[]{url});
+        try (Cursor cursor = db.rawQuery(
+                "SELECT name, is_video, size, modified_at, created_at FROM "
+                        + TABLE_MEDIA + " WHERE url = ?", new String[]{url})) {
+            if (cursor.moveToFirst() && isCatalogSeeded(db)) {
+                WebDavClient.MediaFile item = new WebDavClient.MediaFile(
+                        url, cursor.getString(0), cursor.getInt(1) != 0,
+                        cursor.getLong(2), cursor.getLong(3), dateTaken,
+                        cursor.getLong(4), "MANUAL");
+                queueSharedCatalogEvent(db, SharedCatalogEvent.date(catalogDeviceId(db), item));
+            }
+        }
     }
 
     synchronized boolean isMetadataEnrichmentPending(WebDavClient.MediaFile item) {
@@ -692,6 +1340,9 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                         " AND date_source LIKE 'RETRY_METADATA%'",
                 new String[]{item.url, String.valueOf(item.size),
                         String.valueOf(item.modifiedAt), String.valueOf(item.modifiedAt)});
+        // EXIF dates can be independently resolved by the other device from
+        // the same media file. Only explicit user date edits are journaled by
+        // updateCaptureMetadata(), avoiding tens of thousands of one-time events.
         return updated > 0;
     }
 
@@ -711,6 +1362,16 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         db.beginTransaction();
         try {
             for (String url : urls) {
+                if (isCatalogSeeded(db)) {
+                    try (Cursor cursor = db.rawQuery(
+                            "SELECT size, modified_at FROM " + TABLE_MEDIA + " WHERE url = ?",
+                            new String[]{url})) {
+                        if (cursor.moveToFirst()) {
+                            queueSharedCatalogEvent(db, SharedCatalogEvent.delete(
+                                    catalogDeviceId(db), url, cursor.getLong(0), cursor.getLong(1)));
+                        }
+                    }
+                }
                 db.delete(TABLE_MEDIA, "url = ?", new String[]{url});
                 db.delete(TABLE_ROTATION, "url = ?", new String[]{url});
                 db.delete(TABLE_SCREENSHOT_METADATA, "url = ?", new String[]{url});

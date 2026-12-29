@@ -238,6 +238,17 @@ public class MainActivity extends Activity {
     private TextView screenshotSearchDismissAction;
     private final AtomicBoolean automaticAppUpdateCheckStarted = new AtomicBoolean(false);
     private AlertDialog availableUpdateDialog;
+    private final Object sharedCatalogSyncLock = new Object();
+    private final AtomicBoolean sharedCatalogSyncScheduled = new AtomicBoolean(false);
+    private final AtomicBoolean sharedCatalogSyncRequested = new AtomicBoolean(false);
+    private final ExecutorService sharedCatalogWorker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            task.run();
+        }, "mailcloud-shared-catalog");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final ExecutorService backgroundIndexer = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
@@ -573,6 +584,24 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             try {
                 client.testConnection();
+
+                // A clean installation can hydrate its local SQLite index from
+                // another device's completed catalogue snapshot. Only fall back
+                // to a full WebDAV scan when no valid snapshot is available.
+                if (SharedCatalogSync.bootstrapFromAnySnapshot(client, indexDatabase)) {
+                    if (BuildConfig.IS_MOBILE) runAutomaticUploadIfConfigured();
+                    long snapshotLatestTimestamp = indexDatabase.getLatestTimestamp("all");
+                    runOnUiThread(() -> {
+                        if (isFinishing()) return;
+                        selected.clear();
+                        filter = "all";
+                        mediaPage = 0;
+                        showLatestDay();
+                    });
+                    scheduleAutomaticIndexSync(snapshotLatestTimestamp);
+                    return;
+                }
+
                 if (BuildConfig.IS_MOBILE) runAutomaticUploadIfConfigured();
 
                 final String syncToken = java.util.UUID.randomUUID().toString();
@@ -603,6 +632,9 @@ public class MainActivity extends Activity {
                         }
                     }
                 });
+                // Snapshot creation can upload hundreds of compact chunks. Start
+                // it only after the first gallery is visible.
+                requestSharedCatalogSync();
             } catch (Exception exception) {
                 foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> {
@@ -616,6 +648,65 @@ public class MainActivity extends Activity {
         });
     }
 
+    private SharedCatalogSync.Result runSharedCatalogSync() throws IOException {
+        synchronized (sharedCatalogSyncLock) {
+            if (client == null || indexDatabase == null) {
+                throw new IOException("Облако не подключено.");
+            }
+            return SharedCatalogSync.sync(client, indexDatabase);
+        }
+    }
+
+    private SharedCatalogSync.Result syncSharedCatalogWithLog(boolean refreshUi) {
+        try {
+            SharedCatalogSync.Result result = runSharedCatalogSync();
+            if (refreshUi && result.applied > 0) refreshAfterSharedCatalogChanges();
+            if (result.hasMore) requestSharedCatalogSync();
+            return result;
+        } catch (Exception exception) {
+            android.util.Log.w("MailCloud", "Синхронизация общего каталога отложена: "
+                    + exception.getMessage());
+            return null;
+        }
+    }
+
+    private void refreshAfterSharedCatalogChanges() {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || showingViewer || maintenanceGalleryMode) return;
+            if (folderNavigationMode) {
+                loadedCloudFolderUrl = null;
+                cloudFolderEntries.clear();
+                cloudFolderMedia.clear();
+                cloudFolderLoading = false;
+            }
+            showCalendar();
+        });
+    }
+
+    private void requestSharedCatalogSync() {
+        if (client == null || indexDatabase == null || sharedCatalogWorker.isShutdown()) return;
+        sharedCatalogSyncRequested.set(true);
+        if (!sharedCatalogSyncScheduled.compareAndSet(false, true)) return;
+        try {
+            sharedCatalogWorker.execute(() -> {
+                try {
+                    while (sharedCatalogSyncRequested.getAndSet(false)) {
+                        SharedCatalogSync.Result result = syncSharedCatalogWithLog(true);
+                        if (result != null && result.hasMore) {
+                            sharedCatalogSyncRequested.set(true);
+                        }
+                        if (result == null) break;
+                    }
+                } finally {
+                    sharedCatalogSyncScheduled.set(false);
+                    if (sharedCatalogSyncRequested.get()) requestSharedCatalogSync();
+                }
+            });
+        } catch (RuntimeException rejected) {
+            sharedCatalogSyncScheduled.set(false);
+        }
+    }
+
     private void scheduleAutomaticIndexSync(long previousLatestTimestamp) {
         if (!automaticIndexSyncScheduled.compareAndSet(false, true)) return;
         final long interactionVersionAtStart = userInteractionVersion;
@@ -623,6 +714,9 @@ public class MainActivity extends Activity {
         backgroundIndexer.execute(() -> {
             boolean incrementalCompleted = false;
             try {
+                // Pull remote deletes and metadata before the regular delta scan.
+                syncSharedCatalogWithLog(true);
+
                 long lastSync = indexDatabase.getLastSyncTimestamp();
                 if (lastSync <= 0L) lastSync = previousLatestTimestamp;
                 if (lastSync <= 0L) lastSync = System.currentTimeMillis();
@@ -633,12 +727,13 @@ public class MainActivity extends Activity {
                 indexDatabase.finishIncrementalSync(System.currentTimeMillis());
                 incrementalCompleted = true;
 
+                // Publish additions/updates found by the delta scan.
+                syncSharedCatalogWithLog(true);
                 runOnUiThread(() -> refreshCalendarAfterAutomaticSync(interactionVersionAtStart));
 
                 long lastFullScan = indexDatabase.getLastFullScanTimestamp();
                 long now = System.currentTimeMillis();
                 if (lastFullScan <= 0L || now - lastFullScan >= FULL_BACKGROUND_SCAN_INTERVAL_MS) {
-                    // Start historical backfill only after the recent sync and a quiet period.
                     try {
                         Thread.sleep(TimeUnit.MINUTES.toMillis(5));
                         while (!isFinishing() && (showingViewer || slideshowActive)) {
@@ -657,6 +752,7 @@ public class MainActivity extends Activity {
                                 + "Прежний индекс сохранён; повторю проверку при следующем запуске.");
                     }
                     indexDatabase.finishBackgroundScan(System.currentTimeMillis());
+                    syncSharedCatalogWithLog(true);
                     runOnUiThread(() -> refreshCalendarAfterAutomaticSync(interactionVersionAtStart));
                 }
             } catch (Exception exception) {
@@ -2436,6 +2532,19 @@ public class MainActivity extends Activity {
                             (sentBytes, totalBytes) -> reportUploadProgress(
                                     fileNumber, files.size(), labelName, sentBytes, totalBytes,
                                     startedAt, lastUiUpdateAt, lastPercent));
+                    String uploadedUrl = buildAutoUploadFileUrl(destinationFolder, fileName);
+                    try {
+                        WebDavClient.RemoteMetadata metadata = client.getRemoteMetadata(uploadedUrl);
+                        WebDavClient.MediaFile uploadedItem = new WebDavClient.MediaFile(
+                                uploadedUrl, fileName, isVideoName(fileName), metadata.size,
+                                metadata.modifiedAt, 0L, metadata.createdAt, "");
+                        indexDatabase.upsertBatchPreservingScanToken(
+                                Collections.singletonList(uploadedItem));
+                        enqueueMediaDateEnrichment(
+                                Collections.singletonList(uploadedItem), userInteractionVersion);
+                    } catch (IOException metadataUnavailable) {
+                        // The normal incremental WebDAV scan will index this upload later.
+                    }
                     uploaded++;
                 } catch (Exception exception) {
                     String message = exception.getMessage();
@@ -2450,6 +2559,7 @@ public class MainActivity extends Activity {
                 }
             }
 
+            if (uploaded > 0) requestSharedCatalogSync();
             final int uploadedCount = uploaded;
             final int totalCount = files.size();
             final ArrayList<String> failures = errors;
@@ -3750,6 +3860,7 @@ public class MainActivity extends Activity {
         indexDatabase.setRotation(currentViewer.url, currentViewerRotation);
         thumbnailCache.remove(currentViewer.url);
         scheduleSharedRotationWrite(currentViewer.url, currentViewerRotation);
+        requestSharedCatalogSync();
 
         if (currentViewer.video) {
             long positionMs = videoPlayer != null ? videoPlayer.getCurrentPosition() : 0L;
@@ -3781,7 +3892,7 @@ public class MainActivity extends Activity {
                         if (currentViewerRotation == resolvedRotation) return;
 
                         currentViewerRotation = resolvedRotation;
-                        indexDatabase.setRotation(item.url, resolvedRotation);
+                        indexDatabase.applyRemoteCatalogRotation(item.url, resolvedRotation);
                         thumbnailCache.remove(item.url);
                         if (item.video) {
                             long positionMs = videoPlayer != null
@@ -4700,6 +4811,7 @@ public class MainActivity extends Activity {
             autoUploadInProgress.set(false);
         }
 
+        if (summary.uploaded > 0) requestSharedCatalogSync();
         final String message = "Автозагрузка: отправлено " + summary.uploaded
                 + ", уже было в облаке " + summary.alreadyPresent
                 + ", удалено с телефона " + summary.deletedFromPhone
@@ -4840,6 +4952,18 @@ public class MainActivity extends Activity {
                 String uploadedUrl = buildAutoUploadFileUrl(remoteFolderUrl, uploadName);
                 if (!verifyAutoUploadedFile(uploadedUrl, fileSize)) {
                     throw new IOException("Сервер не подтвердил наличие полной копии в облаке.");
+                }
+                try {
+                    WebDavClient.RemoteMetadata metadata = client.getRemoteMetadata(uploadedUrl);
+                    WebDavClient.MediaFile uploadedItem = new WebDavClient.MediaFile(
+                            uploadedUrl, uploadName, isVideoName(uploadName), metadata.size,
+                            metadata.modifiedAt, 0L, metadata.createdAt, "");
+                    indexDatabase.upsertBatchPreservingScanToken(
+                            Collections.singletonList(uploadedItem));
+                    enqueueMediaDateEnrichment(
+                            Collections.singletonList(uploadedItem), userInteractionVersion);
+                } catch (IOException metadataUnavailable) {
+                    // A later regular index scan remains the fallback.
                 }
                 summary.uploaded++;
                 boolean isVideo = isVideoName(uploadName);
@@ -5107,6 +5231,7 @@ public class MainActivity extends Activity {
                         "Изменено: " + changed + " • пропущено: " + skipped + " • ошибок: " + failed);
             }
 
+            if (changed > 0) requestSharedCatalogSync();
             final int changedCount = changed;
             final int skippedCount = skipped;
             final int failedCount = failed;
@@ -5191,8 +5316,9 @@ public class MainActivity extends Activity {
             }
 
             client.replaceFile(item.url, temp, remote);
+            WebDavClient.RemoteMetadata updatedRemote = client.getRemoteMetadata(item.url);
             indexDatabase.updateCaptureMetadata(item.url, targetTimestamp, temp.length(),
-                    System.currentTimeMillis());
+                    updatedRemote.modifiedAt);
             return new DateUpdateOutcome(true, false, null);
         } finally {
             // Upload only after the new EXIF has been saved and verified.
@@ -5434,6 +5560,15 @@ public class MainActivity extends Activity {
         });
     }
 
+    private boolean flushScreenshotMetadataBatch(
+            ArrayList<SharedCatalogEvent.ScreenshotResult> batch) {
+        if (batch == null || batch.isEmpty()) return false;
+        indexDatabase.enqueueSharedCatalogEvent(SharedCatalogEvent.screenshotBatch(
+                indexDatabase.getSharedCatalogDeviceId(), batch));
+        batch.clear();
+        return true;
+    }
+
     private void startScreenshotSearch() {
         if (client == null || indexDatabase == null) {
             Toast.makeText(this, "Сначала подключись к облаку Mail.ru.", Toast.LENGTH_SHORT).show();
@@ -5462,6 +5597,8 @@ public class MainActivity extends Activity {
         mediaMaintenanceWorker.execute(() -> {
             ArrayList<WebDavClient.MediaFile> screenshots = new ArrayList<>();
             HashSet<String> screenshotUrls = new HashSet<>();
+            ArrayList<SharedCatalogEvent.ScreenshotResult> shareableMetadata = new ArrayList<>();
+            boolean shareableEventsQueued = false;
             int scanned = 0;
             int metadataChecked = 0;
             int metadataErrors = 0;
@@ -5481,17 +5618,29 @@ public class MainActivity extends Activity {
                     }
                     if (item.video) continue;
                     scanned++;
+                    Boolean knownScreenshot = null;
                     if (MediaSearchFilters.isScreenshot(item.name, item.url)) {
+                        knownScreenshot = true;
                         if (screenshotUrls.add(item.url)) screenshots.add(item);
                         indexDatabase.updateScreenshotMetadata(item, true);
                     } else {
                         Boolean cached = cachedMetadata.get(item.url);
                         if (cached != null) {
+                            knownScreenshot = cached;
                             if (cached && screenshotUrls.add(item.url)) screenshots.add(item);
                         } else {
                             metadataCandidates.add(item);
                         }
                     }
+
+                    if (knownScreenshot != null) {
+                        shareableMetadata.add(new SharedCatalogEvent.ScreenshotResult(
+                                item.url, item.size, item.modifiedAt, knownScreenshot));
+                        if (shareableMetadata.size() >= 50) {
+                            shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
+                        }
+                    }
+
                     if (scanned % 500 == 0) {
                         setScreenshotSearchProgress(scanned, Math.max(1, allFiles.size()),
                                 screenshots.size(), "Подготовка: " + scanned + " из "
@@ -5550,8 +5699,16 @@ public class MainActivity extends Activity {
                             ScreenshotMetadataCheck check = completed.get();
                             if (check.screenshot == null) {
                                 metadataErrors++;
-                            } else if (check.screenshot && screenshotUrls.add(check.item.url)) {
-                                screenshots.add(check.item);
+                            } else {
+                                if (check.screenshot && screenshotUrls.add(check.item.url)) {
+                                    screenshots.add(check.item);
+                                }
+                                shareableMetadata.add(new SharedCatalogEvent.ScreenshotResult(
+                                        check.item.url, check.item.size,
+                                        check.item.modifiedAt, check.screenshot));
+                                if (shareableMetadata.size() >= 50) {
+                                    shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
+                                }
                             }
                         } catch (ExecutionException | java.util.concurrent.CancellationException exception) {
                             if (!maintenanceCancelRequested) metadataErrors++;
@@ -5575,6 +5732,9 @@ public class MainActivity extends Activity {
             } catch (Exception exception) {
                 fatalError = exception.getMessage();
             }
+
+            shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
+            if (shareableEventsQueued) requestSharedCatalogSync();
 
             ArrayList<WebDavClient.MediaFile> finalResults = new ArrayList<>();
             try {
@@ -5682,6 +5842,7 @@ public class MainActivity extends Activity {
             }
 
             ArrayList<DuplicateGroup> duplicates = duplicateGroupsFromHashes(byHash);
+            if (processed > 0) requestSharedCatalogSync();
             final int checked = processed;
             final int failed = errors;
             final boolean cancelled = maintenanceCancelRequested
@@ -5819,6 +5980,7 @@ public class MainActivity extends Activity {
             }
             media.removeIf(item -> deletedUrls.contains(item.url));
             indexDatabase.removeUrls(deletedUrls);
+            if (!deletedUrls.isEmpty()) requestSharedCatalogSync();
             final int count = deletedUrls.size();
             final String lastError = error;
             runOnUiThread(() -> {
@@ -6652,6 +6814,7 @@ public class MainActivity extends Activity {
                         refreshCalendarAfterAutomaticSync(metadataInteractionVersion);
                     }
                 });
+                requestSharedCatalogSync();
             } catch (Exception exception) {
                 foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> showLogin("Не удалось обновить облако: " + exception.getMessage()));
@@ -7363,6 +7526,7 @@ public class MainActivity extends Activity {
         mediaMaintenanceWorker.shutdownNow();
         updateChecker.shutdownNow();
         backgroundIndexer.shutdownNow();
+        sharedCatalogWorker.shutdownNow();
         selectedDaySyncWorker.shutdownNow();
         selectedDayFolderSyncWorker.shutdownNow();
         rotationSyncWorker.shutdownNow();
