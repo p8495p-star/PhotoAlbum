@@ -57,6 +57,35 @@ public class MediaDateResolverTest {
     }
 
     @Test
+    public void parsesDottedVideoExportNameWithExactTime() {
+        MediaDateResolver.DateInfo info =
+                MediaDateResolver.fromFilename("2024-10-09 13.59.39.MOV");
+        assertNotNull(info);
+        assertEquals("FILENAME_VIDEO_TIMESTAMP", info.source);
+        Calendar value = Calendar.getInstance();
+        value.setTimeInMillis(info.timestamp);
+        assertEquals(2024, value.get(Calendar.YEAR));
+        assertEquals(Calendar.OCTOBER, value.get(Calendar.MONTH));
+        assertEquals(9, value.get(Calendar.DAY_OF_MONTH));
+        assertEquals(13, value.get(Calendar.HOUR_OF_DAY));
+        assertEquals(59, value.get(Calendar.MINUTE));
+        assertEquals(39, value.get(Calendar.SECOND));
+    }
+
+    @Test
+    public void parsesDottedVideoExportNameWithSpaceSuffix() {
+        MediaDateResolver.DateInfo info =
+                MediaDateResolver.fromFilename("2024-08-22 10.53.07.MP4");
+        assertNotNull(info);
+        assertEquals("FILENAME_VIDEO_TIMESTAMP", info.source);
+    }
+
+    @Test
+    public void rejectsMalformedDottedVideoTimestamp() {
+        assertNull(MediaDateResolver.fromFilename("2024-13-44 29.62.88.MOV"));
+    }
+
+    @Test
     public void parsesGenericCameraNameWithoutMilliseconds() {
         MediaDateResolver.DateInfo info =
                 MediaDateResolver.fromFilename("DSC_20250418_170858.jpg");
