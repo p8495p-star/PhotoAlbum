@@ -2564,6 +2564,7 @@ public class MainActivity extends Activity {
                     }
                     uploaded++;
                 } catch (Exception exception) {
+                    AppErrorLog.record("MANUAL_UPLOAD_FILE", fileName, exception);
                     String message = exception.getMessage();
                     errors.add(fileName + ": "
                             + (message == null || message.trim().isEmpty()
@@ -3279,7 +3280,9 @@ public class MainActivity extends Activity {
                         bitmap = decodeThumbnail(bytes, item.url);
                     }
                 }
-            } catch (Exception ignored) { }
+            } catch (Exception failure) {
+                AppErrorLog.record("THUMBNAIL_LOAD", item.name, failure);
+            }
 
             final Bitmap loadedBitmap = bitmap;
             runOnUiThread(() -> {
@@ -3921,11 +3924,13 @@ public class MainActivity extends Activity {
                             applyViewerRotation();
                         }
                     });
-                } catch (IOException ignored) {
+                } catch (IOException failure) {
+                    AppErrorLog.record("SHARED_ROTATION_READ", mediaUrl, failure);
                     // Local rotation remains usable offline; the next open retries.
                 }
             });
-        } catch (RuntimeException ignored) {
+        } catch (RuntimeException rejected) {
+            AppErrorLog.record("SHARED_ROTATION_READ_QUEUE_REJECTED", mediaUrl, rejected);
             // Activity is shutting down.
         }
     }
@@ -4934,6 +4939,7 @@ public class MainActivity extends Activity {
             HashMap<String, String> remoteHashCache = new HashMap<>();
             syncAutoUploadDirectory(sourceFolder, destinationUrl, 0, summary, remoteHashCache);
         } catch (Exception exception) {
+            AppErrorLog.record("AUTO_UPLOAD", "Фоновая автозагрузка", exception);
             summary.failure(exception.getMessage() == null ? "ошибка автозагрузки" : exception.getMessage());
         } finally {
             autoUploadInProgress.set(false);
