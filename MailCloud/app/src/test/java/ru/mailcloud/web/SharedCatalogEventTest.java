@@ -57,6 +57,17 @@ public class SharedCatalogEventTest {
                 "device-a", "https://webdav.cloud.mail.ru/a.jpg", "abc123", 99L, 10L);
         assertEquals("abc123", SharedCatalogEvent.fromJson(
                 hash.withSequence(11L).toJson().toString()).sha256);
+
+        WebDavClient.MediaFile datedMedia = new WebDavClient.MediaFile(
+                "https://webdav.cloud.mail.ru/a.jpg", "a.jpg", false, 120L,
+                20L, 30L, 40L, "MANUAL");
+        SharedCatalogEvent date = SharedCatalogEvent.date("device-a", datedMedia);
+        SharedCatalogEvent decodedDate =
+                SharedCatalogEvent.fromJson(date.withSequence(12L).toJson().toString());
+        assertEquals(SharedCatalogEvent.DATE, decodedDate.operation);
+        assertEquals(30L, decodedDate.dateTaken);
+        assertEquals(20L, decodedDate.modifiedAt);
+        assertEquals("MANUAL", decodedDate.dateSource);
     }
 
     @Test
