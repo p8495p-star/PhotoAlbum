@@ -50,7 +50,12 @@ final class SharedCatalogSync {
     private SharedCatalogSync() {
     }
 
-    static Result sync(WebDavClient client, MediaIndexDatabase database) throws IOException {
+    /**
+     * Only one sync may publish a device head at a time. Screenshot and duplicate
+     * WorkManager jobs can run concurrently, but they share the same local device
+     * ID and append-only outbox sequence.
+     */
+    static synchronized Result sync(WebDavClient client, MediaIndexDatabase database) throws IOException {
         if (client == null || database == null) {
             throw new IOException("Общий каталог недоступен без подключения к облаку.");
         }

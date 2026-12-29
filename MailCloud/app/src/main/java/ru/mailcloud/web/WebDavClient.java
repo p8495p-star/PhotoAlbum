@@ -740,8 +740,13 @@ final class WebDavClient {
      * are preferred; Last-Modified is the fallback supported by WebDAV servers.
      */
     void deleteIfUnchanged(String fileUrl, RemoteMetadata expected) throws IOException {
-        if (expected == null || expected.size <= 0L || expected.modifiedAt <= 0L) {
-            throw new IOException("Нельзя удалить файл без подтверждённых размера и даты изменения.");
+        boolean hasStrongEtag = expected != null
+                && expected.etag != null
+                && !expected.etag.trim().isEmpty()
+                && !expected.etag.trim().startsWith("W/");
+        if (expected == null || expected.size <= 0L
+                || (!hasStrongEtag && expected.modifiedAt <= 0L)) {
+            throw new IOException("Нельзя удалить файл без подтверждённого размера и ETag/даты изменения.");
         }
         deleteInternal(fileUrl, expected);
     }
