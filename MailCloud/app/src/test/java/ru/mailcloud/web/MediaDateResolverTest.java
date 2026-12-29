@@ -65,6 +65,44 @@ public class MediaDateResolverTest {
     }
 
     @Test
+    public void parsesCompactVidNameWithExactTime() {
+        MediaDateResolver.DateInfo info =
+                MediaDateResolver.fromFilename("VID20250104145310.mp4");
+        assertNotNull(info);
+        assertEquals("FILENAME_COMPACT_TIMESTAMP", info.source);
+        Calendar value = Calendar.getInstance();
+        value.setTimeInMillis(info.timestamp);
+        assertEquals(2025, value.get(Calendar.YEAR));
+        assertEquals(Calendar.JANUARY, value.get(Calendar.MONTH));
+        assertEquals(4, value.get(Calendar.DAY_OF_MONTH));
+        assertEquals(14, value.get(Calendar.HOUR_OF_DAY));
+        assertEquals(53, value.get(Calendar.MINUTE));
+        assertEquals(10, value.get(Calendar.SECOND));
+    }
+
+    @Test
+    public void fallbackPrefersFilenameThenWebDavCreatedThenModified() {
+        MediaDateResolver.DateInfo filename =
+                MediaDateResolver.fromAvailableFallback("VID20250104145310.mp4", 0L, 0L);
+        assertNotNull(filename);
+        assertEquals("FILENAME_COMPACT_TIMESTAMP", filename.source);
+
+        MediaDateResolver.DateInfo created =
+                MediaDateResolver.fromAvailableFallback("video.mp4", 1700000000000L, 1800000000000L);
+        assertNotNull(created);
+        assertEquals("WEBDAV_CREATED", created.source);
+        assertEquals(1700000000000L, created.timestamp);
+
+        MediaDateResolver.DateInfo modified =
+                MediaDateResolver.fromAvailableFallback("video.mp4", 0L, 1800000000000L);
+        assertNotNull(modified);
+        assertEquals("WEBDAV_MODIFIED", modified.source);
+        assertEquals(0L, modified.timestamp);
+
+        assertNull(MediaDateResolver.fromAvailableFallback("video.mp4", 0L, 0L));
+    }
+
+    @Test
     public void parsesWhatsappDayOnlyNameAtNoon() {
         MediaDateResolver.DateInfo info =
                 MediaDateResolver.fromFilename("IMG-20250418-WA0001.jpg");
