@@ -658,6 +658,7 @@ public class MainActivity extends Activity {
                 // it only after the first gallery is visible.
                 requestSharedCatalogSync();
                 scheduleAutomaticScreenshotCleanup();
+                scheduleAutomaticDuplicateCleanup();
             } catch (Exception exception) {
                 foregroundIndexScanInProgress = false;
                 AppErrorLog.record("CONNECT_AND_SCAN", "Подключение и первичное сканирование", exception);
@@ -768,6 +769,23 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    /**
+     * Uses unmetered connectivity because duplicate detection reads each complete file
+     * to calculate SHA-256. Deletion is limited to exact matches with a current strong ETag.
+     */
+    private boolean scheduleAutomaticDuplicateCleanup() {
+        if (client == null || email == null || email.trim().isEmpty()
+                || automaticIndexSyncScheduled.get() || foregroundIndexScanInProgress) {
+            return false;
+        }
+        String encryptedPassword = getPreferences(Context.MODE_PRIVATE)
+                .getString("password", "");
+        if (encryptedPassword == null || encryptedPassword.trim().isEmpty()) return false;
+        DuplicateAutoCleanupWorker.enqueue(
+                getApplicationContext(), email, encryptedPassword);
+        return true;
+    }
+
     private void scheduleAutomaticIndexSync(long previousLatestTimestamp) {
         if (!automaticIndexSyncScheduled.compareAndSet(false, true)) return;
         final long interactionVersionAtStart = userInteractionVersion;
@@ -847,7 +865,10 @@ public class MainActivity extends Activity {
                     deletedUrlsDuringBackgroundSync.clear();
                 }
                 automaticIndexSyncScheduled.set(false);
-                if (incrementalCompleted) scheduleAutomaticScreenshotCleanup();
+                if (incrementalCompleted) {
+                    scheduleAutomaticScreenshotCleanup();
+                    scheduleAutomaticDuplicateCleanup();
+                }
             }
         });
     }
@@ -4639,7 +4660,7 @@ public class MainActivity extends Activity {
 
     private void showSettingsDialog() {
         ArrayList<String> actions = new ArrayList<>();
-        actions.add("Поиск дублей (до 50 лишних копий)");
+        actions.add("Фоновый поиск и удаление дублей");
         actions.add("Фоновый поиск и удаление скриншотов");
         actions.add("Проверить обновления приложения");
         actions.add("Обновить список");
@@ -5707,150 +5728,20 @@ public class MainActivity extends Activity {
     }
 
     private void startDuplicateSearch() {
-        if (client == null || indexDatabase == null) {
-            Toast.makeText(this, "Сначала подключись к облаку Mail.ru.", Toast.LENGTH_SHORT).show();
+        if (client == null || email == null || email.trim().isEmpty()) {
+            Toast.makeText(this, "Сначала подключись к облаку Mail.ru.",
+                    Toast.LENGTH_SHORT).show();
             return;
         }
-        if (!maintenanceActive.compareAndSet(false, true)) {
-            Toast.makeText(this, "Другая операция с файлами уже выполняется.", Toast.LENGTH_SHORT).show();
+        if (!scheduleAutomaticDuplicateCleanup()) {
+            Toast.makeText(this,
+                    "Фоновая проверка дублей запустится после завершения синхронизации облака.",
+                    Toast.LENGTH_LONG).show();
             return;
         }
-
-        maintenanceCancelRequested = false;
-        maintenanceCancellation = new WebDavClient.CancellationToken();
-        showMaintenanceProgress("Подготовка поиска дублей", 0);
-        mediaMaintenanceWorker.execute(() -> {
-            try {
-                List<WebDavClient.MediaFile> allFiles = indexDatabase.loadAllFiles();
-                Map<Long, ArrayList<WebDavClient.MediaFile>> bySize = new TreeMap<>();
-                for (WebDavClient.MediaFile item : allFiles) {
-                    if (maintenanceCancelRequested) break;
-                    if (item.size <= 0L) continue;
-                    bySize.computeIfAbsent(item.size, ignored -> new ArrayList<>()).add(item);
-                }
-
-                Map<String, String> cachedHashes = indexDatabase.loadCachedFileHashes();
-                HashMap<String, ArrayList<WebDavClient.MediaFile>> cachedGroups = new HashMap<>();
-                ArrayList<ArrayList<WebDavClient.MediaFile>> unverifiedBySize = new ArrayList<>();
-                ArrayList<Boolean> groupHasCachedHash = new ArrayList<>();
-                int totalCandidateFiles = 0;
-                int totalUnverifiedCandidates = 0;
-
-                ArrayList<Map.Entry<Long, ArrayList<WebDavClient.MediaFile>>> orderedSizeGroups =
-                        new ArrayList<>(bySize.entrySet());
-                orderedSizeGroups.sort((left, right) -> {
-                    int countCompare = Integer.compare(right.getValue().size(), left.getValue().size());
-                    return countCompare != 0 ? countCompare : Long.compare(right.getKey(), left.getKey());
-                });
-                for (Map.Entry<Long, ArrayList<WebDavClient.MediaFile>> sizeEntry : orderedSizeGroups) {
-                    ArrayList<WebDavClient.MediaFile> group = sizeEntry.getValue();
-                    if (group.size() < 2) continue;
-                    ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group);
-                    totalCandidateFiles += sorted.size();
-                    ArrayList<WebDavClient.MediaFile> unverifiedGroup = new ArrayList<>();
-                    boolean hasCachedHash = false;
-                    for (WebDavClient.MediaFile item : sorted) {
-                        String cachedHash = cachedHashes.get(item.url);
-                        if (cachedHash == null || cachedHash.isEmpty()) {
-                            unverifiedGroup.add(item);
-                        } else {
-                            hasCachedHash = true;
-                            String key = item.size + ":" + cachedHash;
-                            cachedGroups.computeIfAbsent(key, ignored -> new ArrayList<>()).add(item);
-                        }
-                    }
-                    if (!unverifiedGroup.isEmpty()) {
-                        unverifiedBySize.add(unverifiedGroup);
-                        groupHasCachedHash.add(hasCachedHash);
-                        totalUnverifiedCandidates += unverifiedGroup.size();
-                    }
-                }
-
-                if (maintenanceCancelRequested) {
-                    runOnUiThread(() -> {
-                        finishMaintenanceOperation();
-                        Toast.makeText(this, "Поиск дублей отменён.", Toast.LENGTH_SHORT).show();
-                    });
-                    return;
-                }
-
-                if (totalCandidateFiles == 0) {
-                    runOnUiThread(() -> {
-                        finishMaintenanceOperation();
-                        new AlertDialog.Builder(this).setTitle("Поиск дублей")
-                                .setMessage("Файлов одинакового размера не найдено. Проверять SHA-256 нечего.")
-                                .setPositiveButton("ОК", null).show();
-                    });
-                    return;
-                }
-
-                ArrayList<WebDavClient.MediaFile> batch =
-                        DuplicateScanBatchPlanner.firstBatchBySizeGroup(
-                                unverifiedBySize, groupHasCachedHash, MAX_DUPLICATE_HASH_FILES);
-                int batchCount = batch.size();
-                int remainingCount = Math.max(0, totalUnverifiedCandidates - batchCount);
-                long batchBytes = 0L;
-                for (WebDavClient.MediaFile item : batch) {
-                    if (Long.MAX_VALUE - batchBytes < item.size) batchBytes = Long.MAX_VALUE;
-                    else batchBytes += item.size;
-                }
-
-                final int allCandidates = totalCandidateFiles;
-                final int toCheck = batchCount;
-                final int remaining = remainingCount;
-                final long bytes = batchBytes;
-                runOnUiThread(() -> {
-                    dismissMaintenanceProgress();
-                    if (isFinishing() || isDestroyed()) {
-                        finishMaintenanceOperation();
-                        return;
-                    }
-                    if (maintenanceCancelRequested) {
-                        finishMaintenanceOperation();
-                        Toast.makeText(this, "Поиск дублей отменён.", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-
-                    if (toCheck == 0) {
-                        ArrayList<DuplicateGroup> cachedDuplicates =
-                                duplicateGroupsFromHashes(cachedGroups);
-                        finishMaintenanceOperation();
-                        showDuplicateResults(cachedDuplicates, 0, 0, remaining);
-                        return;
-                    }
-
-                    String message = "Файлов в группах одинакового размера: " + allCandidates
-                            + "\nНовых файлов для проверки SHA-256 сейчас: " + toCheck
-                            + " (не больше 50)"
-                            + "\nУже проверенные SHA-256 берутся из локального кэша."
-                            + "\nОбщий объём этой партии: до " + readableSize(bytes)
-                            + (remaining > 0
-                            ? "\nОстанется проверить в следующих запусках: " + remaining
-                            : "\nЭто последняя непроверенная партия.")
-                            + "\n\nТочные совпадения попадут в галерею. Ничего автоматически не удаляется.";
-
-                    AlertDialog candidateDialog = new AlertDialog.Builder(this)
-                            .setTitle("Проверить дубли")
-                            .setMessage(message)
-                            .setNegativeButton("Отмена", (dialog, which) -> finishMaintenanceOperation())
-                            .setPositiveButton("Начать поиск", (dialog, which) ->
-                                    hashDuplicateCandidates(batch, cachedGroups, toCheck, remaining))
-                            .create();
-                    candidateDialog.setOnCancelListener(dialog -> finishMaintenanceOperation());
-                    candidateDialog.show();
-                });
-            } catch (Exception exception) {
-                AppErrorLog.record("DUPLICATE_SCAN_PREPARATION", "Подготовка поиска дублей", exception);
-                runOnUiThread(() -> {
-                    finishMaintenanceOperation();
-                    if (!isFinishing()) new AlertDialog.Builder(this)
-                            .setTitle("Ошибка поиска дублей")
-                            .setMessage(exception.getMessage() == null
-                                    ? "Не удалось прочитать локальный индекс." : exception.getMessage())
-                            .setPositiveButton("ОК", null).show();
-                });
-            }
-        });
+        Toast.makeText(this,
+                "Фоновый поиск и удаление точных дублей запущены. Продолжится после закрытия приложения.",
+                Toast.LENGTH_LONG).show();
     }
 
     private static String classifyScreenshotNetworkFailure(IOException error) {
@@ -6944,6 +6835,7 @@ public class MainActivity extends Activity {
                 });
                 requestSharedCatalogSync();
                 scheduleAutomaticScreenshotCleanup();
+                scheduleAutomaticDuplicateCleanup();
             } catch (Exception exception) {
                 foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> showLogin("Не удалось обновить облако: " + exception.getMessage()));
