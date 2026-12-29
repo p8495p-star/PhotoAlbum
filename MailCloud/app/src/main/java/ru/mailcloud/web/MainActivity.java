@@ -184,6 +184,14 @@ public class MainActivity extends Activity {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     // Full-size viewer loads never wait behind gallery thumbnail requests.
     private final ExecutorService viewerLoader = Executors.newSingleThreadExecutor();
+    private final ExecutorService rotationSyncWorker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            task.run();
+        }, "mailcloud-shared-rotation");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final ExecutorService thumbnails = Executors.newFixedThreadPool(2);
     private final ExecutorService radioWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService updateChecker = Executors.newSingleThreadExecutor();
@@ -348,6 +356,7 @@ public class MainActivity extends Activity {
     private ImageView viewerTransitionOverlay;
     private long viewerOpenRequestToken;
     private int currentViewerRotation;
+    private volatile long viewerRotationRevision;
     private boolean viewerToolbarVisible;
     private AlertDialog viewerDeleteDialog;
     private AlertDialog radioStationDialog;
@@ -388,9 +397,17 @@ public class MainActivity extends Activity {
         loadRadioStations();
         email = getPreferences(Context.MODE_PRIVATE).getString("email", "");
         password = decrypt(getPreferences(Context.MODE_PRIVATE).getString("password", ""));
-        showLogin(null);
         scheduleAutomaticAppUpdateCheck();
-        if (!email.isEmpty() && !password.isEmpty()) connectAndScan();
+
+        if (!email.isEmpty() && !password.isEmpty()) {
+            connectAndScan();
+        } else if (indexDatabase.getFileCount() > 0L) {
+            // Cached media remains available even when credentials were removed
+            // or the device starts offline.
+            showLatestDay();
+        } else {
+            showLogin(null);
+        }
     }
 
     private void showLogin(String error) {
@@ -481,25 +498,30 @@ public class MainActivity extends Activity {
     }
 
     private void connectAndScan() {
+        // Always recreate the client so credentials entered on the login screen
+        // replace a previously rejected session.
         client = new WebDavClient(email, password);
+        final long cachedFileCount = indexDatabase.getFileCount();
+        if (cachedFileCount > 0L) {
+            // A warm start must not wait for WebDAV authentication or automatic
+            // phone uploads before showing the local index.
+            selected.clear();
+            filter = "all";
+            mediaPage = 0;
+            showLatestDay();
+            long previousLatestTimestamp = indexDatabase.getLatestModifiedTimestamp("all");
+            scheduleAutomaticIndexSync(previousLatestTimestamp);
+            if (BuildConfig.IS_MOBILE) {
+                worker.execute(this::runAutomaticUploadIfConfigured);
+            }
+            return;
+        }
+
         showProgress("Подключение к Mail.ru…");
         worker.execute(() -> {
             try {
                 client.testConnection();
                 if (BuildConfig.IS_MOBILE) runAutomaticUploadIfConfigured();
-                if (indexDatabase.getFileCount() > 0L) {
-                    long previousLatestTimestamp = indexDatabase.getLatestModifiedTimestamp("all");
-                    runOnUiThread(() -> {
-                        if (!isFinishing()) {
-                            selected.clear();
-                            filter = "all";
-                            mediaPage = 0;
-                            showLatestDay();
-                            scheduleAutomaticIndexSync(previousLatestTimestamp);
-                        }
-                    });
-                    return;
-                }
 
                 final String syncToken = java.util.UUID.randomUUID().toString();
                 final long metadataInteractionVersion = userInteractionVersion;
@@ -532,7 +554,11 @@ public class MainActivity extends Activity {
             } catch (Exception exception) {
                 foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> {
-                    if (!isFinishing()) showLogin(exception.getMessage());
+                    if (isFinishing()) return;
+                    Toast.makeText(this,
+                            "Не удалось подключиться к облаку: " + exception.getMessage(),
+                            Toast.LENGTH_LONG).show();
+                    showLogin(exception.getMessage());
                 });
             }
         });
@@ -2800,11 +2826,11 @@ public class MainActivity extends Activity {
                     bitmap = loadVideoThumbnail(item.url);
                 } else {
                     byte[] bytes = client.download(item.url, THUMBNAIL_DOWNLOAD_LIMIT);
-                    bitmap = decodeThumbnail(bytes);
+                    bitmap = decodeThumbnail(bytes, item.url);
                     // A few formats need more header/container data to decode.
                     if (bitmap == null && bytes.length >= THUMBNAIL_DOWNLOAD_LIMIT) {
                         bytes = client.download(item.url, 12 * 1024 * 1024);
-                        bitmap = decodeThumbnail(bytes);
+                        bitmap = decodeThumbnail(bytes, item.url);
                     }
                 }
             } catch (Exception ignored) { }
@@ -2954,6 +2980,8 @@ public class MainActivity extends Activity {
         slideshowTransitionPending = false;
         currentViewerIndex = media.indexOf(item);
         currentViewerRotation = indexDatabase.getRotation(item.url);
+        final long rotationRevisionAtOpen = ++viewerRotationRevision;
+        scheduleSharedRotationRead(item, currentViewerRotation, rotationRevisionAtOpen);
         viewerToolbarVisible = false;
         viewerDeleteDialog = null;
 
@@ -3397,8 +3425,13 @@ public class MainActivity extends Activity {
 
     private void rotateViewerItem() {
         if (!showingViewer || currentViewer == null) return;
-        currentViewerRotation = (currentViewerRotation + 90) % 360;
+        currentViewerRotation = SharedRotationMetadata.normalizeDegrees(
+                currentViewerRotation + 90);
+        viewerRotationRevision++;
         indexDatabase.setRotation(currentViewer.url, currentViewerRotation);
+        thumbnailCache.remove(currentViewer.url);
+        scheduleSharedRotationWrite(currentViewer.url, currentViewerRotation);
+
         if (currentViewer.video) {
             long positionMs = videoPlayer != null ? videoPlayer.getCurrentPosition() : 0L;
             boolean playWhenReady = videoPlayer != null && videoPlayer.getPlayWhenReady();
@@ -3409,6 +3442,71 @@ public class MainActivity extends Activity {
         Toast.makeText(this, "Поворот: " + currentViewerRotation + "°", Toast.LENGTH_SHORT).show();
     }
 
+    private void scheduleSharedRotationRead(
+            WebDavClient.MediaFile item, int localRotation, long requestRevision) {
+        WebDavClient activeClient = client;
+        if (activeClient == null || item == null) return;
+        try {
+            rotationSyncWorker.execute(() -> {
+                try {
+                    Integer sharedRotation = activeClient.getSharedRotation(item.url);
+                    if (sharedRotation == null) {
+                        if (localRotation != 0) activeClient.setSharedRotation(item.url, localRotation);
+                        return;
+                    }
+
+                    final int resolvedRotation = sharedRotation;
+                    runOnUiThread(() -> {
+                        if (isFinishing() || !showingViewer || currentViewer != item
+                                || viewerRotationRevision != requestRevision) return;
+                        if (currentViewerRotation == resolvedRotation) return;
+
+                        currentViewerRotation = resolvedRotation;
+                        indexDatabase.setRotation(item.url, resolvedRotation);
+                        thumbnailCache.remove(item.url);
+                        if (item.video) {
+                            long positionMs = videoPlayer != null
+                                    ? videoPlayer.getCurrentPosition() : 0L;
+                            boolean playWhenReady = videoPlayer != null
+                                    && videoPlayer.getPlayWhenReady();
+                            startViewerVideoPlayer(item, positionMs, playWhenReady);
+                        } else {
+                            applyViewerRotation();
+                        }
+                    });
+                } catch (IOException ignored) {
+                    // Local rotation remains usable offline; the next open retries.
+                }
+            });
+        } catch (RuntimeException ignored) {
+            // Activity is shutting down.
+        }
+    }
+
+    private void scheduleSharedRotationWrite(String mediaUrl, int degrees) {
+        WebDavClient activeClient = client;
+        if (activeClient == null || mediaUrl == null) return;
+        final int normalized = SharedRotationMetadata.normalizeDegrees(degrees);
+        try {
+            rotationSyncWorker.execute(() -> {
+                try {
+                    activeClient.setSharedRotation(mediaUrl, normalized);
+                } catch (IOException exception) {
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && showingViewer && currentViewer != null
+                                && mediaUrl.equals(currentViewer.url)) {
+                            Toast.makeText(this,
+                                    "Поворот сохранён на устройстве, но не синхронизирован с облаком.",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+            });
+        } catch (RuntimeException ignored) {
+            // Local setting is already saved.
+        }
+    }
+
     private void applyViewerRotation() {
         if (viewerMediaContainer == null || viewerContent == null
                 || (currentViewer != null && currentViewer.video)) return;
@@ -3416,13 +3514,16 @@ public class MainActivity extends Activity {
         int containerHeight = viewerMediaContainer.getHeight();
         if (containerWidth <= 0 || containerHeight <= 0) return;
 
-        boolean quarterTurn = currentViewerRotation % 180 != 0;
+        int normalized = SharedRotationMetadata.normalizeDegrees(currentViewerRotation);
+        boolean quarterTurn = normalized % 180 != 0;
         int childWidth = quarterTurn ? containerHeight : containerWidth;
         int childHeight = quarterTurn ? containerWidth : containerHeight;
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                 childWidth, childHeight, Gravity.CENTER);
         viewerContent.setLayoutParams(params);
-        viewerContent.setRotation(currentViewerRotation);
+        viewerContent.setPivotX(childWidth / 2f);
+        viewerContent.setPivotY(childHeight / 2f);
+        viewerContent.setRotation(normalized);
     }
 
     private void clearViewerReferences() {
@@ -6515,7 +6616,7 @@ public class MainActivity extends Activity {
         return applyExifOrientation(bitmap, bytes);
     }
 
-    private Bitmap decodeThumbnail(byte[] bytes) {
+    private Bitmap decodeThumbnail(byte[] bytes, String mediaUrl) {
         if (bytes == null || bytes.length == 0) return null;
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
@@ -6527,7 +6628,21 @@ public class MainActivity extends Activity {
         options.inSampleSize = sample;
         options.inPreferredConfig = Bitmap.Config.RGB_565;
         Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
-        return applyExifOrientation(bitmap, bytes);
+        bitmap = applyExifOrientation(bitmap, bytes);
+        return applyManualBitmapRotation(
+                bitmap, indexDatabase == null ? 0 : indexDatabase.getRotation(mediaUrl));
+    }
+
+    private Bitmap applyManualBitmapRotation(Bitmap bitmap, int degrees) {
+        if (bitmap == null || bitmap.isRecycled()) return bitmap;
+        int normalized = SharedRotationMetadata.normalizeDegrees(degrees);
+        if (normalized == 0) return bitmap;
+        Matrix matrix = new Matrix();
+        matrix.postRotate(normalized);
+        Bitmap rotated = Bitmap.createBitmap(
+                bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, true);
+        if (rotated != bitmap) bitmap.recycle();
+        return rotated;
     }
 
     private Bitmap applyExifOrientation(Bitmap bitmap, byte[] bytes) {
@@ -6675,6 +6790,7 @@ public class MainActivity extends Activity {
         backgroundIndexer.shutdownNow();
         selectedDaySyncWorker.shutdownNow();
         selectedDayFolderSyncWorker.shutdownNow();
+        rotationSyncWorker.shutdownNow();
         mediaMetadataIndexer.shutdownNow();
         worker.shutdownNow();
         viewerLoader.shutdownNow();

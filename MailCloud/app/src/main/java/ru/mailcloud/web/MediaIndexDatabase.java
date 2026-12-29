@@ -325,19 +325,21 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         try (Cursor cursor = getReadableDatabase().rawQuery(
                 "SELECT rotation_degrees FROM " + TABLE_ROTATION + " WHERE url = ?",
                 new String[]{url})) {
-            return cursor.moveToFirst() ? cursor.getInt(0) : 0;
+            if (!cursor.moveToFirst()) return 0;
+            return SharedRotationMetadata.normalizeDegrees(cursor.getInt(0));
         }
     }
 
     synchronized void setRotation(String url, int degrees) {
         SQLiteDatabase db = getWritableDatabase();
-        if (degrees == 0) {
+        int normalized = SharedRotationMetadata.normalizeDegrees(degrees);
+        if (normalized == 0) {
             db.delete(TABLE_ROTATION, "url = ?", new String[]{url});
             return;
         }
         ContentValues values = new ContentValues();
         values.put("url", url);
-        values.put("rotation_degrees", degrees);
+        values.put("rotation_degrees", normalized);
         db.insertWithOnConflict(TABLE_ROTATION, null, values, SQLiteDatabase.CONFLICT_REPLACE);
     }
 
