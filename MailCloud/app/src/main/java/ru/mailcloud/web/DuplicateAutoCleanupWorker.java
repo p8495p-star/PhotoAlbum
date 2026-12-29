@@ -1,11 +1,18 @@
 package ru.mailcloud.web;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.content.Context;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
 
 import androidx.work.BackoffPolicy;
 import androidx.work.Constraints;
 import androidx.work.Data;
+import androidx.core.app.NotificationCompat;
 import androidx.work.ExistingWorkPolicy;
+import androidx.work.ForegroundInfo;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
 import androidx.work.WorkManager;
@@ -45,6 +52,8 @@ public final class DuplicateAutoCleanupWorker extends Worker {
     private static final int HASH_BATCH_SIZE = 12;
     private static final int PARALLEL_HASH_CHECKS = 2;
     private static final int MAX_DELETES_PER_RUN = 5;
+    private static final String NOTIFICATION_CHANNEL_ID = "mailcloud_duplicate_cleanup";
+    private static final int NOTIFICATION_ID = 54120;
 
     private volatile WebDavClient.CancellationToken activeCancellation;
 
@@ -189,6 +198,15 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         activeCancellation = cancellation;
 
         try {
+            // SHA-256 reads complete remote files and can exceed the normal Worker
+            // execution window. Run as a visible long-running data-sync worker.
+            try {
+                setForegroundAsync(createForegroundInfo(context)).get();
+            } catch (ExecutionException foregroundError) {
+                throw new IOException("Не удалось запустить длительную фоновую проверку дублей.",
+                        foregroundError.getCause() == null
+                                ? foregroundError : foregroundError.getCause());
+            }
             client.testConnection();
             if (isStopped()) throw new InterruptedIOException("Фоновый поиск дублей остановлен.");
 
@@ -619,6 +637,36 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             }
         }
         return false;
+    }
+
+    private static ForegroundInfo createForegroundInfo(Context context) {
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager != null) {
+            NotificationChannel channel = new NotificationChannel(
+                    NOTIFICATION_CHANNEL_ID,
+                    "Фоновая очистка дублей",
+                    NotificationManager.IMPORTANCE_LOW);
+            channel.setDescription("Поиск одинаковых файлов и безопасное удаление лишних копий.");
+            manager.createNotificationChannel(channel);
+        }
+
+        Notification notification = new NotificationCompat.Builder(
+                context, NOTIFICATION_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle("MailCloud")
+                .setContentText("Проверяю файлы и ищу точные дубли по SHA-256")
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setProgress(0, 0, true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .build();
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return new ForegroundInfo(
+                    NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        }
+        return new ForegroundInfo(NOTIFICATION_ID, notification);
     }
 
     @Override
