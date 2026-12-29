@@ -115,6 +115,8 @@ final class SharedCatalogSync {
             snapshotsRoot = childFolderUrl(catalogRoot, SNAPSHOTS_FOLDER);
             devices = client.listRawChildren(devicesRoot);
         } catch (Exception catalogUnavailable) {
+            AppErrorLog.record("SHARED_CATALOG_BOOTSTRAP_UNAVAILABLE",
+                    ".mailcloud-catalog", catalogUnavailable);
             android.util.Log.w("SharedCatalogSync",
                     "Общий каталог пока недоступен; будет выполнено обычное сканирование.",
                     catalogUnavailable);
@@ -212,6 +214,8 @@ final class SharedCatalogSync {
                 return true;
             } catch (Exception snapshotFailure) {
                 database.clearPartialSharedCatalogSnapshotImport();
+                AppErrorLog.record("SHARED_CATALOG_SNAPSHOT_IMPORT",
+                        "device_id=" + device.name, snapshotFailure);
                 android.util.Log.w("SharedCatalogSync",
                         "Не удалось загрузить снимок устройства " + device.name
                                 + "; выполняется резервное полное сканирование.",
