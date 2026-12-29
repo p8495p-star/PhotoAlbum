@@ -13,6 +13,19 @@ public class AutoUploadFileFilterTest {
     }
 
     @Test
+    public void detectsAndroidTrashedPhotoSeenInTheCloudGallery() {
+        assertTrue(AutoUploadFileFilter.isAndroidTrashedEntry(
+                ".trashed-1801062803-IMG_20261224_152700_771.jpg"));
+    }
+
+    @Test
+    public void rejectsMalformedTrashLikeFileNames() {
+        assertFalse(AutoUploadFileFilter.isAndroidTrashedEntry(".trashed-photo.jpg"));
+        assertFalse(AutoUploadFileFilter.isAndroidTrashedEntry(".trashed--photo.jpg"));
+        assertFalse(AutoUploadFileFilter.isAndroidTrashedEntry(".trashed-time-photo.jpg"));
+    }
+
+    @Test
     public void detectsAndroidTrashPrefixWithoutCaseSensitivity() {
         assertTrue(AutoUploadFileFilter.isAndroidTrashedEntry(
                 " .TRASHED-1801062806-photo.jpg "));

@@ -298,6 +298,7 @@ final class WebDavClient {
             String lower = name.toLowerCase(Locale.ROOT);
             boolean video = isVideo(lower);
             if (video || isImage(lower)) {
+                if (AutoUploadFileFilter.isAndroidTrashedEntry(name)) return;
                 entries.add(new CloudEntry(entry.url, name, false, video,
                         entry.size, entry.modifiedAt, entry.createdAt));
             }
@@ -596,9 +597,28 @@ final class WebDavClient {
                     return;
                 }
 
-                String lower = entry.name.toLowerCase(Locale.ROOT);
+                String name = entry.name == null ? "" : entry.name;
+                String lower = name.toLowerCase(Locale.ROOT);
                 boolean video = isVideo(lower);
                 if (!video && !isImage(lower)) return;
+
+                // Android's MediaProvider exposes trashed media through SAF as
+                // .trashed-<timestamp>-<original-name>. Remove only these marked
+                // trash copies from cloud storage; never touch the original IMG_* file.
+                // Check this before the incremental timestamp cutoff so old trash is
+                // also cleaned during the next ordinary sync.
+                if (AutoUploadFileFilter.isAndroidTrashedEntry(name)) {
+                    if (entry.url != null && isInsideRoot(entry.url)) {
+                        try {
+                            delete(entry.url);
+                        } catch (IOException cleanupFailure) {
+                            android.util.Log.w("WebDavClient",
+                                    "Не удалось удалить Android trash-файл из Mail.ru: " + name,
+                                    cleanupFailure);
+                        }
+                    }
+                    return;
+                }
 
                 // Some WebDAV responses expose DAV:creationdate but omit or
                 // change the format of DAV:getlastmodified. Keep these media

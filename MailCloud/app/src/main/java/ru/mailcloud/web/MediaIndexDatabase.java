@@ -156,6 +156,25 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                     " ADD COLUMN date_source TEXT NOT NULL DEFAULT ''");
             setMeta(db, "last_full_scan_at", "0");
         }
+        if (oldVersion < 10) {
+            ArrayList<String> trashedUrls = new ArrayList<>();
+            try (Cursor cursor = db.rawQuery(
+                    "SELECT url, name FROM " + TABLE_MEDIA
+                            + " WHERE LOWER(name) LIKE '.trashed-%'", null)) {
+                while (cursor.moveToNext()) {
+                    if (AutoUploadFileFilter.isAndroidTrashedEntry(cursor.getString(1))) {
+                        trashedUrls.add(cursor.getString(0));
+                    }
+                }
+            }
+            for (String url : trashedUrls) {
+                db.delete(TABLE_MEDIA, "url = ?", new String[]{url});
+                db.delete(TABLE_ROTATION, "url = ?", new String[]{url});
+            }
+            // Force a background full scan after the upgrade; incremental scans
+            // also remove trashed cloud entries as they traverse each folder.
+            setMeta(db, "last_full_scan_at", "0");
+        }
     }
 
     synchronized boolean isIndexComplete() {
