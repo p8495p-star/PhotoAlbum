@@ -129,6 +129,7 @@ public class MainActivity extends Activity {
     private static final int MUTED = Color.rgb(177, 190, 210);
     private static final String KEY_ALIAS = "mailcloud_tv_key";
     private static final int MEDIA_PAGE_SIZE = 60;
+    private static final int MAX_MAINTENANCE_REVIEW_ITEMS = 100;
     private static final int METADATA_PREFIX_BYTES = 1024 * 1024;
     private static final int THUMBNAIL_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
     private static final int THUMBNAIL_CACHE_BYTES = 12 * 1024 * 1024;
@@ -261,6 +262,7 @@ public class MainActivity extends Activity {
     private final Map<String, ImageView> mediaThumbnailViews = new HashMap<>();
     private TextView selectionDownloadAction;
     private TextView selectionDeleteAction;
+    private TextView selectionAllAction;
     private final Map<String, WebDavClient.MediaFile> mediaItemsByUrl = new HashMap<>();
     private final Set<String> thumbnailLoadsRequested = new HashSet<>();
     private final Map<String, Future<?>> thumbnailTasks = new HashMap<>();
@@ -364,6 +366,20 @@ public class MainActivity extends Activity {
     private TextView pageTitle;
     private int mediaPage;
     private boolean hasMoreMedia;
+    private boolean maintenanceGalleryMode;
+    private String maintenanceGalleryTitle = "";
+    private final ArrayList<WebDavClient.MediaFile> maintenanceGalleryItems = new ArrayList<>();
+    private int maintenanceGalleryPreviousLevel;
+    private int maintenanceGalleryPreviousPage;
+    private int maintenanceGalleryPreviousYear;
+    private int maintenanceGalleryPreviousMonth;
+    private int maintenanceGalleryPreviousDay;
+    private String maintenanceGalleryPreviousFilter = "all";
+    private boolean maintenanceGalleryPreviousFolderMode;
+    private boolean maintenanceGalleryPreviousSameDayMode;
+    private Set<String> maintenanceGalleryPreviousSelection = Collections.emptySet();
+    private int maintenanceGalleryScrollY;
+    private String maintenanceGalleryFocusUrl;
     private long thumbnailGeneration;
     private boolean videoThumbnailInFlight;
     private String activeVideoThumbnailUrl;
@@ -897,7 +913,7 @@ public class MainActivity extends Activity {
         // Only persist the position when the current view actually belongs to the
         // selected day. Date-selection handlers reset the position before changing
         // selectedDay, so the previous day's scroll must not leak into a new date.
-        if (level == 3 && renderedGalleryDayKey != null
+        if (!maintenanceGalleryMode && level == 3 && renderedGalleryDayKey != null
                 && renderedGalleryDayKey.equals(
                         selectedDaySyncKey(selectedYear, selectedMonth, selectedDay))) {
             persistGalleryPosition();
@@ -929,7 +945,7 @@ public class MainActivity extends Activity {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.addView(makeToolbar());
-        page.addView(makeFilters());
+        if (!maintenanceGalleryMode) page.addView(makeFilters());
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(
@@ -951,7 +967,7 @@ public class MainActivity extends Activity {
         // On mobile, the newly created ScrollView is still at Y=0 here.
         // Persisting now would overwrite the saved offset before the restore runs.
         // The restored offset is persisted from the first layout callback instead.
-        if (!BuildConfig.IS_MOBILE || level != 3) {
+        if (!maintenanceGalleryMode && (!BuildConfig.IS_MOBILE || level != 3)) {
             persistGalleryPosition();
         }
         renderedGalleryDayKey = level == 3
@@ -959,7 +975,7 @@ public class MainActivity extends Activity {
         scheduleVisibleThumbnailLoads();
         // The gallery is already visible from SQLite. Reconcile this day without
         // keeping the user on a synchronization/progress screen.
-        scheduleSelectedDaySync();
+        if (!maintenanceGalleryMode) scheduleSelectedDaySync();
     }
 
     private boolean restoreSavedGalleryPosition() {
@@ -989,6 +1005,10 @@ public class MainActivity extends Activity {
     }
 
     private void persistGalleryPosition() {
+        if (maintenanceGalleryMode) {
+            if (galleryScrollView != null) maintenanceGalleryScrollY = galleryScrollView.getScrollY();
+            return;
+        }
         if (folderNavigationMode || level == 6) return;
         if (galleryScrollView != null && level == 3) {
             galleryScrollY = galleryScrollView.getScrollY();
@@ -1009,6 +1029,11 @@ public class MainActivity extends Activity {
     }
 
     private void rememberGalleryState(String url) {
+        if (maintenanceGalleryMode) {
+            if (galleryScrollView != null) maintenanceGalleryScrollY = galleryScrollView.getScrollY();
+            if (url != null) maintenanceGalleryFocusUrl = url;
+            return;
+        }
         if (galleryScrollView != null && level == 3) {
             galleryScrollY = galleryScrollView.getScrollY();
         }
@@ -1017,37 +1042,84 @@ public class MainActivity extends Activity {
     }
 
     private void restoreGalleryPosition() {
-        if (level != 3 || galleryScrollView == null) return;
+        if (galleryScrollView == null || (!maintenanceGalleryMode && level != 3)
+                || (maintenanceGalleryMode && level != 4)) return;
         ScrollView expectedScroll = galleryScrollView;
-        // Wait until the replacement gallery has real dimensions. A post() callback
-        // can run before the first measure/layout pass, when maxScroll is still zero.
         expectedScroll.getViewTreeObserver().addOnGlobalLayoutListener(
                 new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
-                    @Override
-                    public void onGlobalLayout() {
-                        android.view.ViewTreeObserver observer =
-                                expectedScroll.getViewTreeObserver();
-                        if (observer.isAlive()) {
-                            observer.removeOnGlobalLayoutListener(this);
-                        }
+                    @Override public void onGlobalLayout() {
+                        android.view.ViewTreeObserver observer = expectedScroll.getViewTreeObserver();
+                        if (observer.isAlive()) observer.removeOnGlobalLayoutListener(this);
                         if (galleryScrollView != expectedScroll || content == null) return;
-
-                        int maxScroll = Math.max(
-                                0, content.getHeight() - expectedScroll.getHeight());
-                        expectedScroll.scrollTo(0, Math.min(galleryScrollY, maxScroll));
-                        View target = galleryFocusUrl == null
-                                ? null : mediaCardViews.get(galleryFocusUrl);
-                        if (target == null && !media.isEmpty()) {
-                            target = mediaCardViews.get(media.get(0).url);
-                        }
+                        int maxScroll = Math.max(0, content.getHeight() - expectedScroll.getHeight());
+                        int savedScroll = maintenanceGalleryMode ? maintenanceGalleryScrollY : galleryScrollY;
+                        expectedScroll.scrollTo(0, Math.min(savedScroll, maxScroll));
+                        String focusUrl = maintenanceGalleryMode ? maintenanceGalleryFocusUrl : galleryFocusUrl;
+                        View target = focusUrl == null ? null : mediaCardViews.get(focusUrl);
+                        if (target == null && !media.isEmpty()) target = mediaCardViews.get(media.get(0).url);
                         if (target != null) target.requestFocus();
-
-                        // In touch mode requestFocus() does not scroll the card into view.
-                        // Persist only after the saved offset has actually been restored.
-                        if (BuildConfig.IS_MOBILE) persistGalleryPosition();
+                        if (maintenanceGalleryMode) maintenanceGalleryScrollY = expectedScroll.getScrollY();
+                        else if (BuildConfig.IS_MOBILE) persistGalleryPosition();
                     }
                 });
     }
+
+    private void openMaintenanceResultsGallery(String title, List<WebDavClient.MediaFile> results) {
+        if (results == null || results.isEmpty()) return;
+        if (!folderNavigationMode && level == 3 && galleryScrollView != null) {
+            galleryScrollY = galleryScrollView.getScrollY();
+        }
+        maintenanceGalleryPreviousLevel = level;
+        maintenanceGalleryPreviousPage = mediaPage;
+        maintenanceGalleryPreviousYear = selectedYear;
+        maintenanceGalleryPreviousMonth = selectedMonth;
+        maintenanceGalleryPreviousDay = selectedDay;
+        maintenanceGalleryPreviousFilter = filter;
+        maintenanceGalleryPreviousFolderMode = folderNavigationMode;
+        maintenanceGalleryPreviousSameDayMode = sameDayYearsMode;
+        maintenanceGalleryPreviousSelection = new HashSet<>(selected);
+        maintenanceGalleryItems.clear();
+        HashSet<String> seen = new HashSet<>();
+        for (WebDavClient.MediaFile item : results) {
+            if (item == null || item.url == null || !seen.add(item.url)) continue;
+            maintenanceGalleryItems.add(item);
+            if (maintenanceGalleryItems.size() >= MAX_MAINTENANCE_REVIEW_ITEMS) break;
+        }
+        if (maintenanceGalleryItems.isEmpty()) return;
+        maintenanceGalleryMode = true;
+        maintenanceGalleryTitle = title + " (" + maintenanceGalleryItems.size() + ")";
+        maintenanceGalleryScrollY = 0;
+        maintenanceGalleryFocusUrl = null;
+        folderNavigationMode = false;
+        sameDayYearsMode = false;
+        level = 4;
+        mediaPage = 0;
+        filter = "all";
+        selected.clear();
+        showCalendar();
+    }
+
+    private void exitMaintenanceResultsGallery() {
+        if (!maintenanceGalleryMode) return;
+        maintenanceGalleryMode = false;
+        maintenanceGalleryTitle = "";
+        maintenanceGalleryItems.clear();
+        selected.clear();
+        selected.addAll(maintenanceGalleryPreviousSelection);
+        folderNavigationMode = maintenanceGalleryPreviousFolderMode;
+        sameDayYearsMode = maintenanceGalleryPreviousSameDayMode;
+        level = maintenanceGalleryPreviousLevel;
+        mediaPage = maintenanceGalleryPreviousPage;
+        selectedYear = maintenanceGalleryPreviousYear;
+        selectedMonth = maintenanceGalleryPreviousMonth;
+        selectedDay = maintenanceGalleryPreviousDay;
+        filter = maintenanceGalleryPreviousFilter;
+        maintenanceGalleryScrollY = 0;
+        maintenanceGalleryFocusUrl = null;
+        showCalendar();
+    }
+
+
 
     private void returnToGallery() {
         if (currentViewer != null) rememberGalleryState(currentViewer.url);
@@ -1058,6 +1130,7 @@ public class MainActivity extends Activity {
     private LinearLayout makeToolbar() {
         selectionDownloadAction = null;
         selectionDeleteAction = null;
+        selectionAllAction = null;
         if (BuildConfig.IS_MOBILE) return makeMobileToolbar();
 
         LinearLayout bar = new LinearLayout(this);
@@ -1085,8 +1158,15 @@ public class MainActivity extends Activity {
         selectionDeleteAction = toolbarAction("Удалить (0)");
         bar.addView(selectionDeleteAction);
         selectionDeleteAction.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
+        if (maintenanceGalleryMode) {
+            selectionAllAction = toolbarAction("Выбрать все");
+            selectionAllAction.setTextSize(12);
+            bar.addView(selectionAllAction);
+            selectionAllAction.setOnClickListener(v -> toggleSelectAllMaintenanceResults());
+        }
         updateSelectionToolbar();
 
+        if (!maintenanceGalleryMode) {
         TextView navigationMode = toolbarIconAction(
                 folderNavigationMode ? "▦" : "📁",
                 folderNavigationMode ? "Перейти к годам" : "Перейти к папкам",
@@ -1127,11 +1207,15 @@ public class MainActivity extends Activity {
         settingsLp.leftMargin = dp(6);
         bar.addView(settings, settingsLp);
         settings.setOnClickListener(v -> showSettingsDialog());
+        }
 
         return bar;
     }
 
     private LinearLayout makeMobileToolbar() {
+        selectionDownloadAction = null;
+        selectionDeleteAction = null;
+        selectionAllAction = null;
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.VERTICAL);
         bar.setPadding(dp(12), dp(7), dp(12), dp(8));
@@ -1169,8 +1253,14 @@ public class MainActivity extends Activity {
         selectionDeleteAction = mobileToolbarAction("Удалить (0)");
         addMobileToolbarAction(actions, selectionDeleteAction, 1.1f);
         selectionDeleteAction.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
+        if (maintenanceGalleryMode) {
+            selectionAllAction = mobileToolbarAction("Выбрать все");
+            addMobileToolbarAction(actions, selectionAllAction, 0.9f);
+            selectionAllAction.setOnClickListener(v -> toggleSelectAllMaintenanceResults());
+        }
         updateSelectionToolbar();
 
+        if (!maintenanceGalleryMode) {
         TextView navigationMode = mobileToolbarIcon(
                 folderNavigationMode ? "▦" : "📁",
                 folderNavigationMode ? "Перейти к годам" : "Перейти к папкам", false);
@@ -1200,6 +1290,7 @@ public class MainActivity extends Activity {
         TextView settings = mobileToolbarIcon("⚙", "Настройки", false);
         addMobileToolbarIcon(actions, settings, false);
         settings.setOnClickListener(v -> showSettingsDialog());
+        }
 
         bar.addView(actions, actionsLp);
         return bar;
@@ -1207,7 +1298,7 @@ public class MainActivity extends Activity {
 
     private void updateSelectionToolbar() {
         boolean hasSelection = !selected.isEmpty();
-        boolean showDownload = hasSelection &&
+        boolean showDownload = !maintenanceGalleryMode && hasSelection &&
                 (level == 3 || level == 4 ||
                         (folderNavigationMode && (level == 0 || level == 5)));
 
@@ -1218,6 +1309,26 @@ public class MainActivity extends Activity {
             selectionDeleteAction.setText("Удалить (" + selected.size() + ")");
             selectionDeleteAction.setVisibility(hasSelection ? View.VISIBLE : View.GONE);
         }
+        if (selectionAllAction != null) {
+            boolean allSelected = maintenanceGalleryMode && !maintenanceGalleryItems.isEmpty()
+                    && selected.containsAll(maintenanceGalleryUrls());
+            selectionAllAction.setText(allSelected ? "Снять все" : "Выбрать все");
+            selectionAllAction.setVisibility(maintenanceGalleryMode ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private ArrayList<String> maintenanceGalleryUrls() {
+        ArrayList<String> urls = new ArrayList<>(maintenanceGalleryItems.size());
+        for (WebDavClient.MediaFile item : maintenanceGalleryItems) urls.add(item.url);
+        return urls;
+    }
+
+    private void toggleSelectAllMaintenanceResults() {
+        if (!maintenanceGalleryMode || maintenanceGalleryItems.isEmpty()) return;
+        if (selected.containsAll(maintenanceGalleryUrls())) selected.clear();
+        else selected.addAll(maintenanceGalleryUrls());
+        for (WebDavClient.MediaFile item : media) updateMediaCardSelectionUi(item);
+        updateSelectionToolbar();
     }
 
     private TextView mobileToolbarIcon(String glyph, String description, boolean circular) {
@@ -1559,20 +1670,26 @@ public class MainActivity extends Activity {
 
     private void renderCalendarLevel() {
         content.removeAllViews();
-        if (folderNavigationMode) {
-            renderCloudFolderContents();
+        if (maintenanceGalleryMode) {
+            TextView summary = text("Найдено файлов: " + maintenanceGalleryItems.size()
+                    + " • максимум 100 за один поиск. Удерживай фото, чтобы отметить; можно выбрать все или только нужные.",
+                    BuildConfig.IS_MOBILE ? 13 : 16, MUTED, false);
+            LinearLayout.LayoutParams summaryLp = matchWrap();
+            summaryLp.bottomMargin = dp(8);
+            content.addView(summary, summaryLp);
+            renderMedia();
             return;
         }
-        if (level == 6) {
-            renderSameDayYears();
-            return;
-        }
+        if (folderNavigationMode) { renderCloudFolderContents(); return; }
+        if (level == 6) { renderSameDayYears(); return; }
         if (level == 0 || level == 3) renderUndatedEntry();
         if (level == 0) renderYears(indexDatabase.getYearCounts(filter));
         else if (level == 1) renderMonths(indexDatabase.getMonthCounts(selectedYear, filter));
         else if (level == 2) renderDays(indexDatabase.getDayCounts(selectedYear, selectedMonth, filter));
         else renderMedia();
     }
+
+
 
     private void renderSameDayYears() {
         String dateLabel = sameDayDay + " " + monthName(sameDayMonth);
@@ -2351,7 +2468,9 @@ public class MainActivity extends Activity {
         for (WebDavClient.MediaFile item : media) cards.add(mediaCard(item));
         if (cards.isEmpty() && mediaPage == 0) {
             String emptyMessage;
-            if (level == 4) {
+            if (maintenanceGalleryMode) {
+                emptyMessage = "Найденные файлы уже удалены или недоступны.";
+            } else if (level == 4) {
                 emptyMessage = "Файлов без даты не найдено.";
             } else {
                 long undatedCount = indexDatabase.countUndatedFiles(filter);
@@ -2368,6 +2487,10 @@ public class MainActivity extends Activity {
             TextView more = calendarCard("Показать ещё", "Следующие " + MEDIA_PAGE_SIZE + " файлов");
             more.setOnClickListener(v -> {
                 mediaPage++;
+                if (maintenanceGalleryMode) {
+                    maintenanceGalleryScrollY = 0;
+                    maintenanceGalleryFocusUrl = null;
+                }
                 showCalendar();
             });
             LinearLayout.LayoutParams lp = matchWrap();
@@ -2629,35 +2752,38 @@ public class MainActivity extends Activity {
     }
 
     private void loadMediaPage() {
-        long from = 0L;
-        long to = 0L;
-        long total;
-        if (level == 4) {
-            total = indexDatabase.countUndatedFiles(filter);
-        } else {
-            total = indexDatabase.countFilesForDay(
-                    selectedYear, selectedMonth, selectedDay, filter);
-        }
-        if (total <= 0L) {
-            mediaPage = 0;
+        if (maintenanceGalleryMode) {
+            long total = maintenanceGalleryItems.size();
+            if (total <= 0L) { mediaPage = 0; media.clear(); hasMoreMedia = false; return; }
+            long offset = (long) mediaPage * MEDIA_PAGE_SIZE;
+            if (offset >= total && mediaPage > 0) {
+                mediaPage = (int) ((total - 1L) / MEDIA_PAGE_SIZE);
+                offset = (long) mediaPage * MEDIA_PAGE_SIZE;
+            }
+            int start = (int) offset;
+            int end = (int) Math.min(total, offset + MEDIA_PAGE_SIZE);
             media.clear();
-            hasMoreMedia = false;
+            media.addAll(maintenanceGalleryItems.subList(start, end));
+            hasMoreMedia = end < total;
             return;
         }
+        long total;
+        if (level == 4) total = indexDatabase.countUndatedFiles(filter);
+        else total = indexDatabase.countFilesForDay(selectedYear, selectedMonth, selectedDay, filter);
+        if (total <= 0L) { mediaPage = 0; media.clear(); hasMoreMedia = false; return; }
         long offset = (long) mediaPage * MEDIA_PAGE_SIZE;
         if (offset >= total && mediaPage > 0) {
             mediaPage = (int) ((total - 1L) / MEDIA_PAGE_SIZE);
             offset = (long) mediaPage * MEDIA_PAGE_SIZE;
         }
         media.clear();
-        if (level == 4) {
-            media.addAll(indexDatabase.loadUndatedFiles(filter, MEDIA_PAGE_SIZE, offset));
-        } else {
-            media.addAll(indexDatabase.loadFilesForDay(
-                    selectedYear, selectedMonth, selectedDay, filter, MEDIA_PAGE_SIZE, offset));
-        }
+        if (level == 4) media.addAll(indexDatabase.loadUndatedFiles(filter, MEDIA_PAGE_SIZE, offset));
+        else media.addAll(indexDatabase.loadFilesForDay(
+                selectedYear, selectedMonth, selectedDay, filter, MEDIA_PAGE_SIZE, offset));
         hasMoreMedia = offset + media.size() < total;
     }
+
+
 
     private View mediaCard(WebDavClient.MediaFile item) {
         FrameLayout card = new FrameLayout(this);
@@ -4069,39 +4195,29 @@ public class MainActivity extends Activity {
 
     private void showSettingsDialog() {
         ArrayList<String> actions = new ArrayList<>();
-        actions.add("Поиск дублей");
+        actions.add("Поиск дублей (до 100 копий)");
+        actions.add("Поиск скриншотов (до 100)");
         actions.add("Проверить обновления приложения");
         actions.add("Обновить список");
         actions.add("Папка галереи");
         if (BuildConfig.IS_MOBILE) actions.add("Автозагрузка файлов");
-
-        // Date tools stay available in both calendar and cloud-folder modes.
-        // When nothing is selected, an opened viewer item is used as the target.
         actions.add("Установить дату съёмки из даты создания файла");
         actions.add("Изменить год, месяц и день вручную");
-        final int dateToolsStartIndex = BuildConfig.IS_MOBILE ? 5 : 4;
+        final int dateToolsStartIndex = BuildConfig.IS_MOBILE ? 6 : 5;
 
         new AlertDialog.Builder(this)
                 .setTitle("Настройки")
                 .setItems(actions.toArray(new String[0]), (dialog, which) -> {
-                    if (which == 0) {
-                        startDuplicateSearch();
-                        return;
-                    }
-                    if (which == 1) {
-                        checkForAppUpdate();
-                        return;
-                    }
-                    if (which == 2) {
+                    if (which == 0) { startDuplicateSearch(); return; }
+                    if (which == 1) { startScreenshotSearch(); return; }
+                    if (which == 2) { checkForAppUpdate(); return; }
+                    if (which == 3) {
                         if (folderNavigationMode) refreshCurrentCloudFolder();
                         else startRefresh();
                         return;
                     }
-                    if (which == 3) {
-                        beginGalleryFolderPicker();
-                        return;
-                    }
-                    if (BuildConfig.IS_MOBILE && which == 4) {
+                    if (which == 4) { beginGalleryFolderPicker(); return; }
+                    if (BuildConfig.IS_MOBILE && which == 5) {
                         showAutoUploadSettingsDialog();
                         return;
                     }
@@ -5018,11 +5134,9 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "Другая операция с файлами уже выполняется.", Toast.LENGTH_SHORT).show();
             return;
         }
-
         maintenanceCancelRequested = false;
         maintenanceCancellation = new WebDavClient.CancellationToken();
         showMaintenanceProgress("Поиск возможных дублей", 0);
-
         mediaMaintenanceWorker.execute(() -> {
             try {
                 List<WebDavClient.MediaFile> allFiles = indexDatabase.loadAllFiles();
@@ -5032,7 +5146,6 @@ public class MainActivity extends Activity {
                     if (item.size <= 0L) continue;
                     bySize.computeIfAbsent(item.size, ignored -> new ArrayList<>()).add(item);
                 }
-
                 ArrayList<ArrayList<WebDavClient.MediaFile>> candidates = new ArrayList<>();
                 long candidateBytes = 0L;
                 int candidateCount = 0;
@@ -5045,15 +5158,11 @@ public class MainActivity extends Activity {
                         else candidateBytes += item.size;
                     }
                 }
-
                 final int count = candidateCount;
                 final long bytes = candidateBytes;
                 runOnUiThread(() -> {
                     dismissMaintenanceProgress();
-                    if (isFinishing() || isDestroyed()) {
-                        finishMaintenanceOperation();
-                        return;
-                    }
+                    if (isFinishing() || isDestroyed()) { finishMaintenanceOperation(); return; }
                     if (maintenanceCancelRequested) {
                         finishMaintenanceOperation();
                         Toast.makeText(this, "Поиск дублей отменён.", Toast.LENGTH_SHORT).show();
@@ -5061,61 +5170,129 @@ public class MainActivity extends Activity {
                     }
                     if (count == 0) {
                         finishMaintenanceOperation();
-                        new AlertDialog.Builder(this)
-                                .setTitle("Поиск дублей")
+                        new AlertDialog.Builder(this).setTitle("Поиск дублей")
                                 .setMessage("Файлов одинакового размера не найдено. Дубли отсутствуют.")
-                                .setPositiveButton("ОК", null)
-                                .show();
+                                .setPositiveButton("ОК", null).show();
                         return;
                     }
-
                     String message = "Файлов-кандидатов: " + count +
                             "\nОбщий объём для точной проверки: до " + readableSize(bytes) +
                             "\n\nРазмер используется только для предварительной фильтрации. "
-                            + "Затем будет проверено полное содержимое каждого кандидата по SHA-256. "
-                            + "Никакие файлы автоматически не удаляются.";
+                            + "Содержимое сравнивается по SHA-256. В галерее для ручной проверки "
+                            + "будет показано не более 100 лишних копий. Ничего автоматически не удаляется.";
                     AlertDialog candidateDialog = new AlertDialog.Builder(this)
-                            .setTitle("Проверить дубли")
-                            .setMessage(message)
+                            .setTitle("Проверить дубли").setMessage(message)
                             .setNegativeButton("Отмена", (dialog, which) -> finishMaintenanceOperation())
-                            .setPositiveButton("Начать поиск",
-                                    (dialog, which) -> hashDuplicateCandidates(candidates, count))
-                            .create();
+                            .setPositiveButton("Начать поиск", (dialog, which) ->
+                                    hashDuplicateCandidates(candidates, count)).create();
                     candidateDialog.setOnCancelListener(dialog -> finishMaintenanceOperation());
                     candidateDialog.show();
                 });
             } catch (Exception exception) {
                 runOnUiThread(() -> {
                     finishMaintenanceOperation();
-                    if (!isFinishing()) {
-                        new AlertDialog.Builder(this)
-                                .setTitle("Ошибка поиска дублей")
-                                .setMessage(exception.getMessage() == null
-                                        ? "Не удалось прочитать локальный индекс." : exception.getMessage())
-                                .setPositiveButton("ОК", null)
-                                .show();
-                    }
+                    if (!isFinishing()) new AlertDialog.Builder(this)
+                            .setTitle("Ошибка поиска дублей")
+                            .setMessage(exception.getMessage() == null
+                                    ? "Не удалось прочитать локальный индекс." : exception.getMessage())
+                            .setPositiveButton("ОК", null).show();
                 });
             }
         });
     }
 
-    private void hashDuplicateCandidates(List<ArrayList<WebDavClient.MediaFile>> candidates,
-                                         int candidateCount) {
-        if (maintenanceCancelRequested) {
-            finishMaintenanceOperation();
+    private void startScreenshotSearch() {
+        if (indexDatabase == null) {
+            Toast.makeText(this, "Индекс фотографий пока недоступен.", Toast.LENGTH_SHORT).show();
             return;
         }
+        if (!maintenanceActive.compareAndSet(false, true)) {
+            Toast.makeText(this, "Другая операция с файлами уже выполняется.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        maintenanceCancelRequested = false;
+        maintenanceCancellation = new WebDavClient.CancellationToken();
+        showMaintenanceProgress("Поиск скриншотов", 0);
+        mediaMaintenanceWorker.execute(() -> {
+            ArrayList<WebDavClient.MediaFile> screenshots = new ArrayList<>();
+            int scanned = 0;
+            boolean cancelled = false;
+            try {
+                List<WebDavClient.MediaFile> allFiles = indexDatabase.loadAllFiles();
+                for (WebDavClient.MediaFile item : allFiles) {
+                    if (maintenanceCancelRequested
+                            || (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) {
+                        cancelled = true;
+                        break;
+                    }
+                    scanned++;
+                    if (!item.video && MediaSearchFilters.isScreenshot(item.name, item.url)) {
+                        screenshots.add(item);
+                    }
+                }
+                screenshots.sort((left, right) -> Long.compare(
+                        maintenanceSortTimestamp(right), maintenanceSortTimestamp(left)));
+            } catch (Exception exception) {
+                final String error = exception.getMessage();
+                runOnUiThread(() -> {
+                    finishMaintenanceOperation();
+                    if (!isFinishing()) new AlertDialog.Builder(this)
+                            .setTitle("Ошибка поиска скриншотов")
+                            .setMessage(error == null ? "Не удалось прочитать локальный индекс." : error)
+                            .setPositiveButton("ОК", null).show();
+                });
+                return;
+            }
+            final int found = screenshots.size();
+            final ArrayList<WebDavClient.MediaFile> results = new ArrayList<>(
+                    screenshots.subList(0, Math.min(MAX_MAINTENANCE_REVIEW_ITEMS, screenshots.size())));
+            final int checked = scanned;
+            final boolean wasCancelled = cancelled;
+            runOnUiThread(() -> {
+                dismissMaintenanceProgress();
+                maintenanceCancellation = null;
+                maintenanceActive.set(false);
+                if (isFinishing() || isDestroyed()) return;
+                if (wasCancelled || maintenanceCancelRequested) {
+                    Toast.makeText(this, "Поиск скриншотов отменён.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (found == 0) {
+                    new AlertDialog.Builder(this).setTitle("Скриншоты не найдены")
+                            .setMessage("Проверено файлов: " + checked
+                                    + "\nПо названиям файлов и папок скриншотов не найдено.")
+                            .setPositiveButton("ОК", null).show();
+                    return;
+                }
+                String message = "Найдено скриншотов: " + found
+                        + "\nДля просмотра в галерее показаны первые " + results.size()
+                        + " (не больше 100 за один поиск)."
+                        + "\n\nМожно открыть фото, выбрать все результаты или отметить только нужные. "
+                        + "Удаление выполняется вручную обычной кнопкой галереи.";
+                new AlertDialog.Builder(this).setTitle("Поиск скриншотов").setMessage(message)
+                        .setNegativeButton("Закрыть", null)
+                        .setPositiveButton("Открыть в галерее",
+                                (dialog, which) -> openMaintenanceResultsGallery("Скриншоты", results))
+                        .show();
+            });
+        });
+    }
+
+    private long maintenanceSortTimestamp(WebDavClient.MediaFile item) {
+        return item.createdAt > 0L ? item.createdAt : item.modifiedAt;
+    }
+
+    private void hashDuplicateCandidates(List<ArrayList<WebDavClient.MediaFile>> candidates,
+                                         int candidateCount) {
+        if (maintenanceCancelRequested) { finishMaintenanceOperation(); return; }
         showMaintenanceProgress("Сравнение полного содержимого", candidateCount);
         mediaMaintenanceWorker.execute(() -> {
             Map<String, ArrayList<WebDavClient.MediaFile>> byHash = new HashMap<>();
-            int processed = 0;
-            int errors = 0;
-
+            int processed = 0, errors = 0;
             for (ArrayList<WebDavClient.MediaFile> sameSize : candidates) {
                 for (WebDavClient.MediaFile item : sameSize) {
-                    if (maintenanceCancelRequested ||
-                            (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) break;
+                    if (maintenanceCancelRequested
+                            || (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) break;
                     try {
                         String hash = client.sha256(item.url, maintenanceCancellation);
                         String key = item.size + ":" + hash;
@@ -5123,20 +5300,17 @@ public class MainActivity extends Activity {
                     } catch (IOException exception) {
                         if (maintenanceCancelRequested) break;
                         errors++;
-                    } catch (Exception exception) {
-                        errors++;
-                    }
+                    } catch (Exception exception) { errors++; }
                     processed++;
                     if (processed % 2 == 0 || processed == candidateCount) {
                         updateMaintenanceProgress(processed, candidateCount,
-                                "Проверено: " + processed + " из " + candidateCount +
-                                        " • ошибок чтения: " + errors);
+                                "Проверено: " + processed + " из " + candidateCount
+                                        + " • ошибок чтения: " + errors);
                     }
                 }
-                if (maintenanceCancelRequested ||
-                        (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) break;
+                if (maintenanceCancelRequested
+                        || (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) break;
             }
-
             ArrayList<DuplicateGroup> duplicates = new ArrayList<>();
             for (Map.Entry<String, ArrayList<WebDavClient.MediaFile>> entry : byHash.entrySet()) {
                 if (entry.getValue().size() > 1) {
@@ -5149,95 +5323,64 @@ public class MainActivity extends Activity {
                 int countCompare = Integer.compare(right.files.size(), left.files.size());
                 return countCompare != 0 ? countCompare : Long.compare(right.size, left.size);
             });
-
-            final int checked = processed;
-            final int failed = errors;
-            final boolean cancelled = maintenanceCancelRequested ||
-                    (maintenanceCancellation != null && maintenanceCancellation.isCancelled());
+            final int checked = processed, failed = errors;
+            final boolean cancelled = maintenanceCancelRequested
+                    || (maintenanceCancellation != null && maintenanceCancellation.isCancelled());
             runOnUiThread(() -> {
                 dismissMaintenanceProgress();
                 maintenanceCancellation = null;
                 maintenanceActive.set(false);
                 if (isFinishing() || isDestroyed()) return;
-                if (cancelled) {
-                    Toast.makeText(this, "Поиск дублей остановлен. Удалений не выполнялось.",
-                            Toast.LENGTH_LONG).show();
-                } else {
-                    showDuplicateResults(duplicates, checked, failed);
-                }
+                if (cancelled) Toast.makeText(this,
+                        "Поиск дублей остановлен. Удалений не выполнялось.", Toast.LENGTH_LONG).show();
+                else showDuplicateResults(duplicates, checked, failed);
             });
         });
     }
 
     private void showDuplicateResults(List<DuplicateGroup> groups, int checkedFiles, int errors) {
         if (groups == null || groups.isEmpty()) {
-            new AlertDialog.Builder(this)
-                    .setTitle("Дубли не найдены")
-                    .setMessage("Проверено файлов: " + checkedFiles +
-                            "\nОшибок чтения: " + errors +
-                            "\nПолное содержимое кандидатов сравнивалось по SHA-256.")
-                    .setPositiveButton("ОК", null)
-                    .show();
+            new AlertDialog.Builder(this).setTitle("Дубли не найдены")
+                    .setMessage("Проверено файлов: " + checkedFiles + "\nОшибок чтения: " + errors
+                            + "\nПолное содержимое кандидатов сравнивалось по SHA-256.")
+                    .setPositiveButton("ОК", null).show();
             return;
         }
 
-        LinearLayout report = new LinearLayout(this);
-        report.setOrientation(LinearLayout.VERTICAL);
-        report.setPadding(dp(12), dp(8), dp(12), dp(8));
-        TextView summary = text("Групп точных дублей: " + groups.size() +
-                "\nЛишних копий: " + duplicateCopyCount(groups) +
-                "\nОшибок чтения: " + errors +
-                "\nВ каждой группе первая копия оставляется.",
-                14, TEXT, false);
-        report.addView(summary, matchWrap());
+        int totalCopies = duplicateCopyCount(groups);
+        ArrayList<WebDavClient.MediaFile> reviewItems =
+                duplicateReviewItems(groups, MAX_MAINTENANCE_REVIEW_ITEMS);
+        String message = "Проверено файлов: " + checkedFiles
+                + "\nГрупп точных дублей: " + groups.size()
+                + "\nЛишних копий найдено: " + totalCopies
+                + "\nВ галерее будет показано: " + reviewItems.size() + " (не больше 100)"
+                + "\nОшибок чтения: " + errors
+                + "\n\nВ подборку попадают только копии. Самая ранняя версия каждого файла остаётся. "
+                + "Ничего не удаляется автоматически. Отметь все или только ненужные файлы в галерее.";
 
-        int shownGroups = Math.min(groups.size(), 100);
-        for (int groupIndex = 0; groupIndex < shownGroups; groupIndex++) {
-            DuplicateGroup group = groups.get(groupIndex);
-            ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group.files);
-            TextView title = text("\nГруппа " + (groupIndex + 1) + " • " +
-                    sorted.size() + " файлов • " + readableSize(group.size),
-                    14, 0xFF8FBCFF, true);
-            report.addView(title, matchWrap());
-            int shownFiles = Math.min(sorted.size(), 12);
-            for (int fileIndex = 0; fileIndex < shownFiles; fileIndex++) {
-                WebDavClient.MediaFile item = sorted.get(fileIndex);
-                String role = fileIndex == 0 ? "ОСТАВИТЬ" : "КОПИЯ";
-                TextView row = text(role + "  " + item.name, 12,
-                        fileIndex == 0 ? MUTED : TEXT, fileIndex == 0);
-                row.setMaxLines(2);
-                row.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                row.setPadding(dp(8), dp(5), dp(8), dp(5));
-                report.addView(row, matchWrap());
-            }
-            if (sorted.size() > shownFiles) {
-                report.addView(text("… ещё " + (sorted.size() - shownFiles) + " файлов",
-                        11, MUTED, false), matchWrap());
-            }
-        }
-        if (groups.size() > shownGroups) {
-            report.addView(text("Показаны первые " + shownGroups + " групп.",
-                    12, MUTED, false), matchWrap());
-        }
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(false);
-        scroll.addView(report);
         new AlertDialog.Builder(this)
                 .setTitle("Найдены одинаковые файлы")
-                .setView(scroll)
+                .setMessage(message)
                 .setNegativeButton("Закрыть", null)
-                .setPositiveButton("Выбрать копии", (dialog, which) -> {
-                    selected.clear();
-                    for (DuplicateGroup group : groups) {
-                        ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group.files);
-                        for (int i = 1; i < sorted.size(); i++) selected.add(sorted.get(i).url);
-                    }
-                    ArrayList<String> duplicateUrls = new ArrayList<>(selected);
-                    showCalendar();
-                    confirmDelete(duplicateUrls);
-                })
+                .setPositiveButton("Посмотреть в галерее",
+                        (dialog, which) -> openMaintenanceResultsGallery("Дубли", reviewItems))
                 .show();
+    }
+
+
+
+    private ArrayList<WebDavClient.MediaFile> duplicateReviewItems(
+            List<DuplicateGroup> groups, int limit) {
+        ArrayList<WebDavClient.MediaFile> results = new ArrayList<>();
+        if (groups == null || limit <= 0) return results;
+        for (DuplicateGroup group : groups) {
+            ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group.files);
+            for (int i = 1; i < sorted.size(); i++) {
+                results.add(sorted.get(i));
+                if (results.size() >= limit) return results;
+            }
+        }
+        return results;
     }
 
     private int duplicateCopyCount(List<DuplicateGroup> groups) {
@@ -5249,13 +5392,15 @@ public class MainActivity extends Activity {
     private ArrayList<WebDavClient.MediaFile> sortedDuplicateFiles(List<WebDavClient.MediaFile> files) {
         ArrayList<WebDavClient.MediaFile> sorted = new ArrayList<>(files);
         sorted.sort((left, right) -> {
-            long leftTime = left.createdAt > 0L ? left.createdAt : left.modifiedAt;
-            long rightTime = right.createdAt > 0L ? right.createdAt : right.modifiedAt;
-            int compare = Long.compare(leftTime, rightTime);
+            long lt = left.createdAt > 0L ? left.createdAt : left.modifiedAt;
+            long rt = right.createdAt > 0L ? right.createdAt : right.modifiedAt;
+            int compare = Long.compare(lt, rt);
             return compare != 0 ? compare : left.url.compareToIgnoreCase(right.url);
         });
         return sorted;
     }
+
+    
 
     private void deleteFiles(List<String> urls) {
         stopSlideshow();
@@ -5333,6 +5478,23 @@ public class MainActivity extends Activity {
                         Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
                     }
                     showCalendar();
+                    return;
+                }
+
+                if (maintenanceGalleryMode) {
+                    maintenanceGalleryItems.removeIf(item -> deletedUrls.contains(item.url));
+                    selected.clear();
+                    int maxPage = maintenanceGalleryItems.isEmpty() ? 0
+                            : (maintenanceGalleryItems.size() - 1) / MEDIA_PAGE_SIZE;
+                    mediaPage = Math.min(mediaPage, maxPage);
+                    maintenanceGalleryScrollY = 0;
+                    maintenanceGalleryFocusUrl = null;
+                    if (maintenanceGalleryItems.isEmpty()) exitMaintenanceResultsGallery();
+                    else showCalendar();
+                    if (lastError != null) {
+                        Toast.makeText(this, "Удалено: " + count + ". Ошибка: " + lastError,
+                                Toast.LENGTH_LONG).show();
+                    } else Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
                     return;
                 }
 
@@ -6110,6 +6272,7 @@ public class MainActivity extends Activity {
     }
 
     private void navigateCalendarBack() {
+        if (maintenanceGalleryMode) { exitMaintenanceResultsGallery(); return; }
         selected.clear();
         if (!folderNavigationMode && level == 3 && sameDayYearsMode) {
             selectedMonth = sameDayMonth;
@@ -6157,6 +6320,7 @@ public class MainActivity extends Activity {
     }
 
     private String levelTitle() {
+        if (maintenanceGalleryMode) return maintenanceGalleryTitle;
         if (folderNavigationMode) {
             return level == 0 ? "Облако Mail.ru" : currentFolderName;
         }
