@@ -1,353 +1,5292 @@
 package ru.mailcloud.web;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.DatePickerDialog;
+import android.app.ProgressDialog;
+import android.content.Context;
+import android.content.ClipData;
+import android.content.ContentValues;
+import android.content.DialogInterface;
+import android.content.SharedPreferences;
+import android.content.Intent;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Rect;
+import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
+import android.media.MediaMetadataRetriever;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.text.InputType;
+import android.util.LruCache;
+import android.webkit.MimeTypeMap;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.PixelCopy;
+import android.view.ViewConfiguration;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
-import android.webkit.CookieManager;
-import android.webkit.WebChromeClient;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
+import android.widget.Toast;
 
-import java.io.ByteArrayOutputStream;
+import androidx.core.content.FileProvider;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.exifinterface.media.ExifInterface;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
+import androidx.media3.common.util.UnstableApi;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.okhttp.OkHttpDataSource;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.ui.AspectRatioFrameLayout;
+import androidx.media3.ui.PlayerView;
+
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.text.DateFormatSymbols;
+import java.text.SimpleDateFormat;
+import java.text.ParseException;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ConcurrentHashMap;
 
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+
+@UnstableApi
 public class MainActivity extends Activity {
+    private static final int BG = Color.rgb(13, 17, 26);
+    private static final int PANEL = Color.rgb(27, 35, 49);
+    private static final int ACCENT = Color.rgb(72, 143, 255);
+    private static final int TEXT = Color.WHITE;
+    private static final int MUTED = Color.rgb(177, 190, 210);
+    private static final String KEY_ALIAS = "mailcloud_tv_key";
+    private static final int MEDIA_PAGE_SIZE = 60;
+    private static final int METADATA_PREFIX_BYTES = 1024 * 1024;
+    private static final int THUMBNAIL_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
+    private static final int THUMBNAIL_CACHE_BYTES = 12 * 1024 * 1024;
+    private static final long VIDEO_THUMBNAIL_IDLE_DELAY_MS = 1800L;
+    private static final int UPDATE_PERMISSION_REQUEST = 9301;
+    private static final int FOLDER_UPLOAD_REQUEST = 9302;
 
-    private static final int SCROLL_STEP = 200;
-    private static final int SCROLL_REPEAT_DELAY = 60;
-    private static final long SWIPE_MIN_INTERVAL = 220;
+    private static final class DuplicateGroup {
+        final long size;
+        final String hash;
+        final ArrayList<WebDavClient.MediaFile> files;
 
-    private static final int[] MEDIA_KEYS = {
-            KeyEvent.KEYCODE_MEDIA_PLAY,
-            KeyEvent.KEYCODE_MEDIA_PAUSE,
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-            KeyEvent.KEYCODE_MEDIA_STOP,
-            KeyEvent.KEYCODE_MEDIA_NEXT,
-            KeyEvent.KEYCODE_MEDIA_PREVIOUS,
-            KeyEvent.KEYCODE_MEDIA_REWIND,
-            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
-    };
+        DuplicateGroup(long size, String hash, ArrayList<WebDavClient.MediaFile> files) {
+            this.size = size;
+            this.hash = hash;
+            this.files = files;
+        }
+    }
 
-    private WebView web;
-    private final Handler handler = new Handler(Looper.getMainLooper());
+    private static final class DateUpdateOutcome {
+        final boolean changed;
+        final boolean skipped;
+        final String error;
 
-    private Runnable scrollRunnable;
-    private long lastSwipeTime;
+        DateUpdateOutcome(boolean changed, boolean skipped, String error) {
+            this.changed = changed;
+            this.skipped = skipped;
+            this.error = error;
+        }
+    }
 
-    private TextView btnLeft;
-    private TextView btnRight;
-    private boolean buttonsVisible = true;
+    private static final int DEFAULT_SLIDESHOW_INTERVAL_SECONDS = 3;
+    private static final int[] SLIDESHOW_INTERVAL_OPTIONS_SECONDS = {3, 5, 7, 10, 15};
+    private static final String PREF_SLIDESHOW_INTERVAL_SECONDS = "slideshow_interval_seconds";
+    private static final long RADIO_LONG_PRESS_MS = 550L;
+
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    // Full-size viewer loads never wait behind gallery thumbnail requests.
+    private final ExecutorService viewerLoader = Executors.newSingleThreadExecutor();
+    private final ExecutorService thumbnails = Executors.newFixedThreadPool(2);
+    private final ExecutorService radioWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService updateChecker = Executors.newSingleThreadExecutor();
+    private final ExecutorService mediaMaintenanceWorker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            task.run();
+        }, "mailcloud-maintenance");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final AtomicBoolean maintenanceActive = new AtomicBoolean(false);
+    private volatile boolean maintenanceCancelRequested;
+    private volatile WebDavClient.CancellationToken maintenanceCancellation;
+    private ProgressDialog maintenanceProgressDialog;
+    private final AtomicBoolean automaticAppUpdateCheckStarted = new AtomicBoolean(false);
+    private AlertDialog availableUpdateDialog;
+    private final ExecutorService backgroundIndexer = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            task.run();
+        }, "mailcloud-background-index");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final ExecutorService mediaMetadataIndexer = Executors.newFixedThreadPool(2, task -> {
+        Thread thread = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            task.run();
+        }, "mailcloud-media-metadata");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final Set<String> metadataEnrichmentQueued = ConcurrentHashMap.newKeySet();
+    private volatile boolean foregroundIndexScanInProgress;
+    private final AtomicBoolean metadataRefreshPending = new AtomicBoolean(false);
+    private final AtomicBoolean automaticIndexSyncScheduled = new AtomicBoolean(false);
+    private final Set<String> deletedUrlsDuringBackgroundSync = ConcurrentHashMap.newKeySet();
+    private static final long FULL_BACKGROUND_SCAN_INTERVAL_MS = TimeUnit.DAYS.toMillis(7);
+    private long userInteractionVersion;
+    private final ArrayList<WebDavClient.MediaFile> media = new ArrayList<>();
+    private final Set<String> selected = new HashSet<>();
+    private final Map<String, View> mediaCardViews = new HashMap<>();
+    private final Map<String, TextView> mediaSelectionCheckViews = new HashMap<>();
+    private final Map<String, ImageView> mediaThumbnailViews = new HashMap<>();
+    private TextView selectionDownloadAction;
+    private TextView selectionDeleteAction;
+    private final Map<String, WebDavClient.MediaFile> mediaItemsByUrl = new HashMap<>();
+    private final Set<String> thumbnailLoadsRequested = new HashSet<>();
+    private final Map<String, Future<?>> thumbnailTasks = new HashMap<>();
+    private final LruCache<String, Bitmap> thumbnailCache =
+            new LruCache<String, Bitmap>(THUMBNAIL_CACHE_BYTES) {
+                @Override
+                protected int sizeOf(String key, Bitmap bitmap) {
+                    return bitmap == null ? 1 : Math.max(1, bitmap.getByteCount());
+                }
+            };
+    private final ArrayList<RadioStation> radioStations = new ArrayList<>();
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Runnable slideshowAdvanceRunnable = this::advanceSlideshow;
+    private final Runnable radioLongPressRunnable = this::handleRadioLongPress;
+    private final Runnable slideshowLongPressRunnable = this::handleSlideshowLongPress;
+    private final Runnable delayedVideoThumbnailRunnable = this::loadNextVisibleVideoThumbnail;
+    private final OkHttpClient radioHttpClient = new OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build();
+    private WebDavClient client;
+    private MediaIndexDatabase indexDatabase;
+    private File pendingUpdateFile;
+    private LinearLayout root;
+    private LinearLayout content;
+    private ScrollView galleryScrollView;
+    private int galleryScrollY;
+    private String galleryFocusUrl;
+    private volatile boolean slideshowActive;
+    private boolean slideshowTransitionPending;
+    private boolean currentViewerNeedsTransition;
+    private boolean radioPlayRequested;
+    private boolean radioLoading;
+    private boolean radioStationsLoaded;
+    private boolean radioKeyPressed;
+    private boolean radioLongPressTriggered;
+    private boolean slideshowKeyPressed;
+    private boolean slideshowLongPressTriggered;
+    private boolean downloadInProgress;
+    private boolean currentViewerMediaReady;
+    private String slideshowScheduledMediaUrl;
+    private int radioStationIndex;
+    private long radioRequestToken;
+    private ExoPlayer radioPlayer;
+    private String email = "";
+    private String password = "";
+    private String filter = "all";
+    private boolean folderNavigationMode;
+    private String currentFolderUrl;
+    private String currentFolderName = "Облако Mail.ru";
+    private final ArrayList<String> folderUrlHistory = new ArrayList<>();
+    private final ArrayList<String> folderNameHistory = new ArrayList<>();
+    private final ArrayList<WebDavClient.CloudEntry> cloudFolderEntries = new ArrayList<>();
+    private final ArrayList<WebDavClient.MediaFile> cloudFolderMedia = new ArrayList<>();
+    private String loadedCloudFolderUrl;
+    private boolean cloudFolderLoading;
+    private long cloudFolderRequestToken;
+    private int level = 0;
+    private boolean sameDayYearsMode;
+    private int sameDayMonth;
+    private int sameDayDay;
+    private int selectedYear;
+    private int selectedMonth;
+    private int selectedDay;
+    private volatile boolean showingViewer;
+    private WebDavClient.MediaFile currentViewer;
+    private int currentViewerIndex = -1;
+    private LinearLayout viewerToolbar;
+    private View viewerContent;
+    private TextView viewerBackAction;
+    private TextView viewerRotateAction;
+    private TextView viewerSlideshowAction;
+    private TextView viewerRadioPreviousAction;
+    private TextView viewerRadioToggleAction;
+    private TextView viewerRadioNextAction;
+    private TextView viewerDownloadAction;
+    private TextView viewerDeleteAction;
+    private FrameLayout viewerMediaContainer;
+    private ImageView viewerTransitionOverlay;
+    private long viewerOpenRequestToken;
+    private int currentViewerRotation;
+    private boolean viewerToolbarVisible;
+    private AlertDialog viewerDeleteDialog;
+    private AlertDialog radioStationDialog;
+    private AlertDialog slideshowSpeedDialog;
+    private TextView pageTitle;
+    private int mediaPage;
+    private boolean hasMoreMedia;
+    private long thumbnailGeneration;
+    private boolean videoThumbnailInFlight;
+    private String activeVideoThumbnailUrl;
+    private Future<?> viewerImageLoad;
+    private ExoPlayer videoPlayer;
+    private PlayerView videoPlayerView;
 
     @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        setImmersiveMode();
+        if (BuildConfig.IS_MOBILE) {
+            WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+                    View.SYSTEM_UI_FLAG_FULLSCREEN |
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        }
+        indexDatabase = new MediaIndexDatabase(this);
+        folderNavigationMode = getPreferences(Context.MODE_PRIVATE)
+                .getBoolean("folder_navigation_mode", false);
+        radioStationIndex = getPreferences(Context.MODE_PRIVATE).getInt("radio_index", 0);
+        loadRadioStations();
+        email = getPreferences(Context.MODE_PRIVATE).getString("email", "");
+        password = decrypt(getPreferences(Context.MODE_PRIVATE).getString("password", ""));
+        showLogin(null);
+        scheduleAutomaticAppUpdateCheck();
+        if (!email.isEmpty() && !password.isEmpty()) connectAndScan();
+    }
 
-        web = new WebView(this);
-        WebSettings s = web.getSettings();
-        s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
-        s.setMediaPlaybackRequiresUserGesture(false);
-        s.setAllowFileAccess(false);
-        s.setLoadWithOverviewMode(true);
-        s.setUseWideViewPort(true);
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        s.setBuiltInZoomControls(false);
-        s.setDisplayZoomControls(false);
-        s.setTextZoom(100);
+    private void showLogin(String error) {
+        showingViewer = false;
+        root = newRoot();
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(28), dp(28), dp(28), dp(28));
+        form.setGravity(Gravity.CENTER_HORIZONTAL);
 
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
+        TextView title = text("Облако Mail.ru", 28, TEXT, true);
+        title.setGravity(Gravity.CENTER);
+        form.addView(title, matchWrap());
+        String subtitle = BuildConfig.IS_MOBILE
+                ? "Фото и видео • календарь • сенсорное управление"
+                : "Фото и видео • календарь • управление с пульта";
+        TextView sub = text(subtitle, 15, MUTED, false);
+        sub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = matchWrap();
+        subLp.topMargin = dp(8);
+        form.addView(sub, subLp);
 
-        web.setBackgroundColor(0xFF000000);
-        web.setFocusable(true);
-        web.setFocusableInTouchMode(true);
-        web.setHorizontalScrollBarEnabled(false);
-        web.setVerticalScrollBarEnabled(false);
+        EditText emailInput = new EditText(this);
+        emailInput.setSingleLine(true);
+        emailInput.setText(email);
+        emailInput.setHint("Почта Mail.ru");
+        emailInput.setTextColor(TEXT);
+        emailInput.setHintTextColor(MUTED);
+        emailInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        styleInput(emailInput);
+        LinearLayout.LayoutParams fieldLp = matchWrap();
+        fieldLp.topMargin = dp(28);
+        form.addView(emailInput, fieldLp);
 
-        web.setWebViewClient(new WebViewClient() {
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                injectTvScript();
-                web.requestFocus();
+        EditText passwordInput = new EditText(this);
+        passwordInput.setSingleLine(true);
+        passwordInput.setHint("Пароль внешнего приложения");
+        passwordInput.setTextColor(TEXT);
+        passwordInput.setHintTextColor(MUTED);
+        passwordInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        styleInput(passwordInput);
+        LinearLayout.LayoutParams passLp = matchWrap();
+        passLp.topMargin = dp(12);
+        form.addView(passwordInput, passLp);
+
+        TextView hint = text("Сервер: " + WebDavClient.DEFAULT_URL, 13, MUTED, false);
+        LinearLayout.LayoutParams hintLp = matchWrap();
+        hintLp.topMargin = dp(12);
+        form.addView(hint, hintLp);
+
+        if (error != null) {
+            TextView errorText = text(error, 14, Color.rgb(255, 120, 120), false);
+            LinearLayout.LayoutParams errLp = matchWrap();
+            errLp.topMargin = dp(12);
+            form.addView(errorText, errLp);
+        }
+
+        Button connectButton = button("Подключить облако");
+        LinearLayout.LayoutParams buttonLp = matchWrap();
+        buttonLp.topMargin = dp(20);
+        form.addView(connectButton, buttonLp);
+        connectButton.setOnClickListener(v -> {
+            String enteredEmail = emailInput.getText().toString().trim();
+            String enteredPassword = passwordInput.getText().toString();
+            if (enteredEmail.isEmpty() || enteredPassword.isEmpty()) {
+                Toast.makeText(this, "Введи адрес почты и пароль внешнего приложения.", Toast.LENGTH_LONG).show();
+                return;
             }
-
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                view.loadUrl(url);
-                return true;
-            }
+            email = enteredEmail;
+            password = enteredPassword;
+            getPreferences(Context.MODE_PRIVATE).edit()
+                    .putString("email", email)
+                    .putString("password", encrypt(password))
+                    .apply();
+            connectAndScan();
         });
-        web.setWebChromeClient(new WebChromeClient());
 
-        web.setOnKeyListener((v, keyCode, event) -> {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                return handleWebKeyDown(keyCode);
-            } else if (event.getAction() == KeyEvent.ACTION_UP) {
-                return handleWebKeyUp(keyCode);
-            }
-            return false;
-        });
+        TextView note = text("Пароль хранится локально в зашифрованном виде на этом устройстве. Сервер не используется.", 12, MUTED, false);
+        LinearLayout.LayoutParams noteLp = matchWrap();
+        noteLp.topMargin = dp(22);
+        form.addView(note, noteLp);
 
-        web.loadUrl(getString(R.string.app_url));
-
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.BLACK);
-        root.addView(web, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-
-        btnLeft = makeNavButton("\u276E", Gravity.LEFT | Gravity.CENTER_VERTICAL, v -> swipe(-1));
-        btnRight = makeNavButton("\u276F", Gravity.RIGHT | Gravity.CENTER_VERTICAL, v -> swipe(1));
-
-        root.addView(btnLeft);
-        root.addView(btnRight);
-
-        setContentView(root);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(form);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, -1));
+        emailInput.requestFocus();
     }
 
-    private TextView makeNavButton(String glyph, int gravity, View.OnClickListener listener) {
-        TextView tv = new TextView(this);
-        tv.setText(glyph);
-        tv.setTextColor(Color.WHITE);
-        tv.setTextSize(18);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setGravity(Gravity.CENTER);
-        tv.setFocusable(true);
-        tv.setClickable(true);
-        tv.setAlpha(0.70f);
-        tv.setPadding(dp(10), dp(10), dp(10), dp(10));
+    private void connectAndScan() {
+        client = new WebDavClient(email, password);
+        showProgress("Подключение к Mail.ru…");
+        worker.execute(() -> {
+            try {
+                client.testConnection();
+                if (indexDatabase.getFileCount() > 0L) {
+                    long previousLatestTimestamp = indexDatabase.getLatestModifiedTimestamp("all");
+                    runOnUiThread(() -> {
+                        if (!isFinishing()) {
+                            selected.clear();
+                            filter = "all";
+                            mediaPage = 0;
+                            showLatestDay();
+                            scheduleAutomaticIndexSync(previousLatestTimestamp);
+                        }
+                    });
+                    return;
+                }
 
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(0x99000000);
-        bg.setStroke(dp(1), 0x99FFD740);
-        tv.setBackground(bg);
-
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(46), dp(46));
-        lp.gravity = gravity;
-        if ((gravity & Gravity.LEFT) != 0) lp.leftMargin = dp(18);
-        if ((gravity & Gravity.RIGHT) != 0) lp.rightMargin = dp(18);
-        tv.setLayoutParams(lp);
-        tv.setOnClickListener(listener);
-        return tv;
-    }
-
-    private int dp(int v) {
-        return Math.round(v * getResources().getDisplayMetrics().density);
-    }
-
-    private void setImmersiveMode() {
-        getWindow().getDecorView().setSystemUiVisibility(
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                        | View.SYSTEM_UI_FLAG_FULLSCREEN
-                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-    }
-
-    private void injectTvScript() {
-        String js = loadAsset("tv_inject.js");
-        if (!js.isEmpty()) {
-            web.evaluateJavascript(js, null);
-        }
-    }
-
-    private void reInjectAfterDelay() {
-        handler.removeCallbacksAndMessages("reinject");
-        handler.postDelayed(() -> {
-            if (web != null) injectTvScript();
-        }, 1200);
-    }
-
-    private String loadAsset(String name) {
-        try {
-            InputStream is = getAssets().open(name);
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
-            is.close();
-            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return "";
-        }
-    }
-
-    private void swipe(int dir) {
-        long now = System.currentTimeMillis();
-        if (now - lastSwipeTime < SWIPE_MIN_INTERVAL) return;
-        lastSwipeTime = now;
-        if (web != null) {
-            web.evaluateJavascript("window.__tvSwipe&&window.__tvSwipe(" + dir + ")", null);
-        }
-    }
-
-    private boolean handleWebKeyDown(int keyCode) {
-        switch (keyCode) {
-            case KeyEvent.KEYCODE_DPAD_LEFT:
-                swipe(-1);
-                return true;
-            case KeyEvent.KEYCODE_DPAD_RIGHT:
-                swipe(1);
-                return true;
-            case KeyEvent.KEYCODE_DPAD_UP:
-                startScroll(-SCROLL_STEP);
-                return true;
-            case KeyEvent.KEYCODE_DPAD_DOWN:
-                startScroll(SCROLL_STEP);
-                return true;
-            case KeyEvent.KEYCODE_DPAD_CENTER:
-            case KeyEvent.KEYCODE_ENTER:
-            case KeyEvent.KEYCODE_NUMPAD_ENTER:
-                clickFocused();
-                return true;
-        }
-        return false;
-    }
-
-    private boolean handleWebKeyUp(int keyCode) {
-        if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-            stopScroll();
-            return true;
-        }
-        return false;
-    }
-
-    private void clickFocused() {
-        web.evaluateJavascript("window.__tvClick&&window.__tvClick()", value -> {
-            if (value == null || value.equals("false")) {
-                web.evaluateJavascript(
-                        "(document.activeElement&&document.activeElement.click?document.activeElement.click():null)", null);
+                final String syncToken = java.util.UUID.randomUUID().toString();
+                final long metadataInteractionVersion = userInteractionVersion;
+                indexDatabase.beginSync(syncToken);
+                foregroundIndexScanInProgress = true;
+                metadataRefreshPending.set(false);
+                runOnUiThread(() -> showProgress("Сканирование файлов облака…"));
+                long scannedCount = client.scanIndex(
+                        batch -> indexAndEnqueueMetadata(batch, syncToken, metadataInteractionVersion),
+                        (folders, files, folder) ->
+                                runOnUiThread(() -> {
+                                    if (!isFinishing() && !showingViewer) {
+                                        setProgressLabel("Папок: " + folders + " • медиа: " + files);
+                                    }
+                                }));
+                indexDatabase.finishSync(syncToken, scannedCount);
+                foregroundIndexScanInProgress = false;
+                runOnUiThread(() -> {
+                    if (!isFinishing()) {
+                        selected.clear();
+                        filter = "all";
+                        mediaPage = 0;
+                        media.clear();
+                        showLatestDay();
+                        if (metadataRefreshPending.getAndSet(false)) {
+                            refreshCalendarAfterAutomaticSync(metadataInteractionVersion);
+                        }
+                    }
+                });
+            } catch (Exception exception) {
+                foregroundIndexScanInProgress = false;
+                runOnUiThread(() -> {
+                    if (!isFinishing()) showLogin(exception.getMessage());
+                });
             }
         });
     }
 
-    /*
-     * D-pad события перехватываются здесь, в самый верхний момент доставки,
-     * ДО того как WebView или любой другой view успеет их съесть.
+    private void scheduleAutomaticIndexSync(long previousLatestTimestamp) {
+        if (!automaticIndexSyncScheduled.compareAndSet(false, true)) return;
+        final long interactionVersionAtStart = userInteractionVersion;
+
+        backgroundIndexer.execute(() -> {
+            boolean incrementalCompleted = false;
+            try {
+                long lastSync = indexDatabase.getLastSyncTimestamp();
+                if (lastSync <= 0L) lastSync = previousLatestTimestamp;
+                if (lastSync <= 0L) lastSync = System.currentTimeMillis();
+
+                long scanFrom = startOfLocalDay(lastSync);
+                client.scanIndexSince(scanFrom,
+                        batch -> upsertAutomaticScanBatch(batch, interactionVersionAtStart), null);
+                indexDatabase.finishIncrementalSync(System.currentTimeMillis());
+                incrementalCompleted = true;
+
+                runOnUiThread(() -> refreshCalendarAfterAutomaticSync(interactionVersionAtStart));
+
+                long lastFullScan = indexDatabase.getLastFullScanTimestamp();
+                long now = System.currentTimeMillis();
+                if (lastFullScan <= 0L || now - lastFullScan >= FULL_BACKGROUND_SCAN_INTERVAL_MS) {
+                    // Start historical backfill only after the recent sync and a quiet period.
+                    try {
+                        Thread.sleep(TimeUnit.MINUTES.toMillis(5));
+                        while (!isFinishing() && (showingViewer || slideshowActive)) {
+                            Thread.sleep(TimeUnit.SECONDS.toMillis(30));
+                        }
+                        if (isFinishing()) return;
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    long historicalCount = client.scanIndexInBackground(
+                            batch -> upsertBackgroundScanBatch(batch, interactionVersionAtStart),
+                            () -> isFinishing() || showingViewer || slideshowActive);
+                    if (historicalCount <= 0L && indexDatabase.getFileCount() > 0L) {
+                        throw new IOException("Историческое сканирование не вернуло медиафайлы. "
+                                + "Прежний индекс сохранён; повторю проверку при следующем запуске.");
+                    }
+                    indexDatabase.finishBackgroundScan(System.currentTimeMillis());
+                    runOnUiThread(() -> refreshCalendarAfterAutomaticSync(interactionVersionAtStart));
+                }
+            } catch (Exception exception) {
+                if (!incrementalCompleted) {
+                    runOnUiThread(() -> {
+                        if (!isFinishing()) {
+                            Toast.makeText(this,
+                                    "Автопроверка облака не завершена. Повторю при следующем запуске.",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+            } finally {
+                synchronized (deletedUrlsDuringBackgroundSync) {
+                    deletedUrlsDuringBackgroundSync.clear();
+                }
+                automaticIndexSyncScheduled.set(false);
+            }
+        });
+    }
+
+    private void indexAndEnqueueMetadata(
+            List<WebDavClient.MediaFile> batch,
+            String syncToken,
+            long interactionVersionAtStart) throws IOException {
+        indexDatabase.upsertBatch(resolveDateBatch(batch), syncToken);
+        enqueueMediaDateEnrichment(batch, interactionVersionAtStart);
+    }
+
+    private void upsertAutomaticScanBatch(
+            List<WebDavClient.MediaFile> batch, long interactionVersionAtStart) throws IOException {
+        upsertBackgroundBatchSafely(resolveDateBatch(batch));
+        enqueueMediaDateEnrichment(batch, interactionVersionAtStart);
+    }
+
+    private void upsertBackgroundScanBatch(
+            List<WebDavClient.MediaFile> batch, long interactionVersionAtStart) throws IOException {
+        upsertBackgroundBatchSafely(resolveDateBatch(batch));
+        enqueueMediaDateEnrichment(batch, interactionVersionAtStart);
+    }
+
+    /**
+     * Fast indexing path: cached dates and filename/DAV dates are written now.
+     * Embedded EXIF/video metadata is resolved later by mediaMetadataIndexer so
+     * remote requests cannot hold the WebDAV directory scan open.
      */
+    private ArrayList<WebDavClient.MediaFile> resolveDateBatch(
+            List<WebDavClient.MediaFile> batch) throws IOException {
+        ArrayList<WebDavClient.MediaFile> resolved = new ArrayList<>(batch.size());
+        for (WebDavClient.MediaFile item : batch) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IOException("Индексация облака прервана.");
+            }
+            WebDavClient.MediaFile cached = indexDatabase.getCachedDateFor(item);
+            if (cached != null) {
+                resolved.add(cached);
+                continue;
+            }
+
+            MediaDateResolver.DateInfo info = MediaDateResolver.fromFilename(item.name);
+            if (info == null && item.createdAt > 0L) {
+                info = new MediaDateResolver.DateInfo(item.createdAt, "WEBDAV_CREATED");
+            }
+            if (info == null && item.modifiedAt > 0L) {
+                info = new MediaDateResolver.DateInfo(0L, "WEBDAV_MODIFIED");
+            }
+            if (info == null) info = new MediaDateResolver.DateInfo(0L, "NONE");
+
+            // The marker makes the provisional value retryable until EXIF or
+            // video-container metadata has been checked in the background.
+            resolved.add(item.withDate(info.timestamp, "RETRY_METADATA_" + info.source));
+        }
+        return resolved;
+    }
+
+    private void enqueueMediaDateEnrichment(
+            List<WebDavClient.MediaFile> batch, long interactionVersionAtStart) {
+        if (batch == null || batch.isEmpty() || mediaMetadataIndexer.isShutdown()) return;
+
+        ArrayList<WebDavClient.MediaFile> pending = new ArrayList<>();
+        for (WebDavClient.MediaFile item : batch) {
+            if (item == null || item.url == null || item.url.isEmpty()) continue;
+            if (!indexDatabase.isMetadataEnrichmentPending(item)) continue;
+            if (metadataEnrichmentQueued.add(item.url)) pending.add(item);
+        }
+        if (pending.isEmpty()) return;
+
+        try {
+            mediaMetadataIndexer.execute(() -> {
+                boolean anyDateUpdated = false;
+                for (int i = 0; i < pending.size(); i++) {
+                    WebDavClient.MediaFile item = pending.get(i);
+                    try {
+                        if (Thread.currentThread().isInterrupted()) {
+                            break;
+                        }
+                        anyDateUpdated |= enrichMediaDate(item);
+                    } finally {
+                        metadataEnrichmentQueued.remove(item.url);
+                    }
+                }
+                // Release deduplication markers for work left in the queue if shutdown interrupted this batch.
+                for (WebDavClient.MediaFile item : pending) {
+                    metadataEnrichmentQueued.remove(item.url);
+                }
+                if (anyDateUpdated) requestMetadataCalendarRefresh(interactionVersionAtStart);
+            });
+        } catch (RuntimeException rejected) {
+            for (WebDavClient.MediaFile item : pending) metadataEnrichmentQueued.remove(item.url);
+        }
+    }
+
+    private boolean enrichMediaDate(WebDavClient.MediaFile item) {
+        try {
+            MediaDateResolver.DateInfo info;
+            if (item.video) {
+                info = MediaDateResolver.fromVideoMetadata(client.readVideoCreationDate(item.url));
+            } else {
+                info = MediaDateResolver.fromImage(
+                        client.downloadMetadataPrefix(item.url, METADATA_PREFIX_BYTES));
+            }
+
+            if (info == null) info = MediaDateResolver.fromFilename(item.name);
+            if (info == null && item.createdAt > 0L) {
+                info = new MediaDateResolver.DateInfo(item.createdAt, "WEBDAV_CREATED");
+            }
+            if (info == null && item.modifiedAt > 0L) {
+                info = new MediaDateResolver.DateInfo(0L, "WEBDAV_MODIFIED");
+            }
+            if (info == null) info = new MediaDateResolver.DateInfo(0L, "NONE");
+
+            return indexDatabase.updateResolvedMetadataDate(
+                    item, info.timestamp, info.source);
+        } catch (Exception ignored) {
+            // Keep the RETRY_METADATA marker; a later refresh can retry this file.
+            return false;
+        }
+    }
+
+    private void requestMetadataCalendarRefresh(long interactionVersionAtStart) {
+        runOnUiThread(() -> {
+            if (isFinishing() || userInteractionVersion != interactionVersionAtStart) return;
+            if (foregroundIndexScanInProgress) {
+                metadataRefreshPending.set(true);
+            } else {
+                refreshCalendarAfterAutomaticSync(interactionVersionAtStart);
+            }
+        });
+    }
+
+    private void upsertBackgroundBatchSafely(List<WebDavClient.MediaFile> batch) {
+        synchronized (deletedUrlsDuringBackgroundSync) {
+            ArrayList<WebDavClient.MediaFile> safeItems = new ArrayList<>(batch.size());
+            for (WebDavClient.MediaFile item : batch) {
+                if (!deletedUrlsDuringBackgroundSync.contains(item.url)) safeItems.add(item);
+            }
+            if (!safeItems.isEmpty()) indexDatabase.upsertBatchPreservingScanToken(safeItems);
+        }
+    }
+
+    private void refreshCalendarAfterAutomaticSync(long interactionVersionAtStart) {
+        if (!isFinishing() && !showingViewer
+                && userInteractionVersion == interactionVersionAtStart) {
+            showCalendar();
+        }
+    }
+
+    private long startOfLocalDay(long timestamp) {
+        java.util.Calendar calendar = java.util.Calendar.getInstance();
+        calendar.setTimeInMillis(timestamp);
+        calendar.set(java.util.Calendar.HOUR_OF_DAY, 0);
+        calendar.set(java.util.Calendar.MINUTE, 0);
+        calendar.set(java.util.Calendar.SECOND, 0);
+        calendar.set(java.util.Calendar.MILLISECOND, 0);
+        return calendar.getTimeInMillis();
+    }
+
+    private void showLatestDay() {
+        sameDayYearsMode = false;
+        if (folderNavigationMode && client != null) {
+            currentFolderUrl = client.rootUrl();
+            currentFolderName = "Облако Mail.ru";
+            folderUrlHistory.clear();
+            folderNameHistory.clear();
+            cloudFolderEntries.clear();
+            cloudFolderMedia.clear();
+            loadedCloudFolderUrl = null;
+            cloudFolderLoading = false;
+            level = 0;
+            mediaPage = 0;
+            showCalendar();
+            return;
+        }
+        if (restoreSavedGalleryPosition()) {
+            showCalendar();
+            return;
+        }
+        filter = "all";
+        long latestTimestamp = indexDatabase.getLatestTimestamp(filter);
+        if (latestTimestamp > 0L) {
+            Calendar latest = Calendar.getInstance();
+            latest.setTimeInMillis(latestTimestamp);
+            selectedYear = latest.get(Calendar.YEAR);
+            selectedMonth = latest.get(Calendar.MONTH) + 1;
+            selectedDay = latest.get(Calendar.DAY_OF_MONTH);
+            if (indexDatabase.countFilesForDay(
+                    selectedYear, selectedMonth, selectedDay, filter) > 0L) {
+                level = 3;
+            } else if (indexDatabase.countUndatedFiles(filter) > 0L) {
+                level = 4;
+            } else {
+                level = 0;
+            }
+            mediaPage = 0;
+        } else if (indexDatabase.countUndatedFiles(filter) > 0L) {
+            level = 4;
+            mediaPage = 0;
+        } else {
+            level = 0;
+            media.clear();
+        }
+        showCalendar();
+    }
+
+    private void showProgress(String message) {
+        root = newRoot();
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER);
+        panel.setPadding(dp(24), dp(24), dp(24), dp(24));
+        panel.addView(new ProgressBar(this), new LinearLayout.LayoutParams(dp(54), dp(54)));
+        TextView label = text(message, 18, TEXT, true);
+        label.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.topMargin = dp(20);
+        panel.addView(label, lp);
+        pageTitle = label;
+        root.addView(panel, new LinearLayout.LayoutParams(-1, -1));
+    }
+
+    private void setProgressLabel(String message) {
+        if (pageTitle != null) pageTitle.setText(message);
+    }
+
+    private void showCalendar() {
+        viewerOpenRequestToken++;
+        clearViewerTransitionOverlay();
+        releaseVideoPlayer();
+        cancelViewerImageLoad();
+        uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
+        thumbnailGeneration++;
+        for (Future<?> task : thumbnailTasks.values()) task.cancel(true);
+        thumbnailTasks.clear();
+        thumbnailLoadsRequested.clear();
+        videoThumbnailInFlight = false;
+        activeVideoThumbnailUrl = null;
+        showingViewer = false;
+        clearViewerReferences();
+        mediaCardViews.clear();
+        mediaSelectionCheckViews.clear();
+        mediaThumbnailViews.clear();
+        mediaItemsByUrl.clear();
+        galleryScrollView = null;
+        if (level == 3 || level == 4) loadMediaPage();
+        else media.clear();
+        root = newRoot();
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.addView(makeToolbar());
+        page.addView(makeFilters());
+        content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(
+                dp(BuildConfig.IS_MOBILE ? 10 : 18),
+                dp(BuildConfig.IS_MOBILE ? 10 : 12),
+                dp(BuildConfig.IS_MOBILE ? 10 : 18),
+                dp(BuildConfig.IS_MOBILE ? 20 : 28));
+        ScrollView scroll = new ScrollView(this);
+        galleryScrollView = scroll;
+        scroll.setFillViewport(false);
+        scroll.setOnScrollChangeListener((View view, int scrollX, int scrollY,
+                                          int oldScrollX, int oldScrollY) ->
+                scheduleVisibleThumbnailLoads());
+        scroll.addView(content);
+        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        root.addView(page, new LinearLayout.LayoutParams(-1, -1));
+        renderCalendarLevel();
+        restoreGalleryPosition();
+        persistGalleryPosition();
+        scheduleVisibleThumbnailLoads();
+    }
+
+    private boolean restoreSavedGalleryPosition() {
+        SharedPreferences preferences = getPreferences(Context.MODE_PRIVATE);
+        int year = preferences.getInt("last_gallery_year", 0);
+        int month = preferences.getInt("last_gallery_month", 0);
+        int day = preferences.getInt("last_gallery_day", 0);
+        if (year <= 0 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+
+        filter = preferences.getString("last_gallery_filter", "all");
+        selectedYear = year;
+        selectedMonth = month;
+        selectedDay = day;
+        level = 3;
+        mediaPage = Math.max(0, preferences.getInt("last_gallery_page", 0));
+        galleryScrollY = Math.max(0, preferences.getInt("last_gallery_scroll_y", 0));
+        galleryFocusUrl = preferences.getString("last_gallery_focus_url", null);
+
+        if (indexDatabase.countFilesForDay(
+                selectedYear, selectedMonth, selectedDay, filter) <= 0L) {
+            galleryFocusUrl = null;
+            mediaPage = 0;
+            galleryScrollY = 0;
+            return false;
+        }
+        return true;
+    }
+
+    private void persistGalleryPosition() {
+        if (folderNavigationMode || level == 6) return;
+        if (galleryScrollView != null && level == 3) {
+            galleryScrollY = galleryScrollView.getScrollY();
+        }
+        if (selectedYear <= 0 || selectedMonth <= 0 || selectedDay <= 0) return;
+
+        String focusUrl = showingViewer && currentViewer != null
+                ? currentViewer.url : galleryFocusUrl;
+        SharedPreferences.Editor editor = getPreferences(Context.MODE_PRIVATE).edit()
+                .putInt("last_gallery_year", selectedYear)
+                .putInt("last_gallery_month", selectedMonth)
+                .putInt("last_gallery_day", selectedDay)
+                .putString("last_gallery_filter", filter)
+                .putInt("last_gallery_page", mediaPage)
+                .putInt("last_gallery_scroll_y", galleryScrollY);
+        if (focusUrl != null) editor.putString("last_gallery_focus_url", focusUrl);
+        editor.apply();
+    }
+
+    private void rememberGalleryState(String url) {
+        if (galleryScrollView != null && level == 3) {
+            galleryScrollY = galleryScrollView.getScrollY();
+        }
+        if (url != null) galleryFocusUrl = url;
+        persistGalleryPosition();
+    }
+
+    private void restoreGalleryPosition() {
+        if (level != 3 || galleryScrollView == null) return;
+        ScrollView expectedScroll = galleryScrollView;
+        expectedScroll.post(() -> {
+            if (galleryScrollView != expectedScroll || content == null) return;
+            int maxScroll = Math.max(0, content.getHeight() - expectedScroll.getHeight());
+            expectedScroll.scrollTo(0, Math.min(galleryScrollY, maxScroll));
+            View target = galleryFocusUrl == null ? null : mediaCardViews.get(galleryFocusUrl);
+            if (target == null && !media.isEmpty()) {
+                target = mediaCardViews.get(media.get(0).url);
+            }
+            if (target != null) target.requestFocus();
+        });
+    }
+
+    private void returnToGallery() {
+        if (currentViewer != null) rememberGalleryState(currentViewer.url);
+        stopSlideshow();
+        showCalendar();
+    }
+
+    private LinearLayout makeToolbar() {
+        selectionDownloadAction = null;
+        selectionDeleteAction = null;
+        if (BuildConfig.IS_MOBILE) return makeMobileToolbar();
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(16), dp(8), dp(16), dp(8));
+        bar.setBackgroundColor(PANEL);
+        if (level > 0) {
+            TextView back = text("‹", 34, TEXT, true);
+            back.setGravity(Gravity.CENTER);
+            back.setFocusable(true);
+            applyFocusStyle(back, PANEL, 0xFF315783, 10);
+            bar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            back.setOnClickListener(v -> navigateCalendarBack());
+        }
+        TextView title = text(levelTitle(), 21, TEXT, true);
+        title.setSingleLine(true);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        bar.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
+
+        selectionDownloadAction = toolbarAction("↓ Скачать");
+        selectionDownloadAction.setTextSize(12);
+        bar.addView(selectionDownloadAction);
+        selectionDownloadAction.setOnClickListener(v -> downloadSelectedMedia());
+
+        selectionDeleteAction = toolbarAction("Удалить (0)");
+        bar.addView(selectionDeleteAction);
+        selectionDeleteAction.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
+        updateSelectionToolbar();
+
+        TextView navigationMode = toolbarIconAction(
+                folderNavigationMode ? "▦" : "📁",
+                folderNavigationMode ? "Перейти к годам" : "Перейти к папкам",
+                22, false);
+        LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(dp(42), dp(40));
+        modeLp.leftMargin = dp(6);
+        bar.addView(navigationMode, modeLp);
+        navigationMode.setOnClickListener(v -> toggleNavigationMode());
+
+        if (folderNavigationMode) {
+            TextView createFolder = toolbarIconAction("＋", "Создать папку", 20, false);
+            LinearLayout.LayoutParams createLp = new LinearLayout.LayoutParams(dp(42), dp(40));
+            createLp.leftMargin = dp(4);
+            bar.addView(createFolder, createLp);
+            createFolder.setOnClickListener(v -> showCreateFolderDialog());
+
+            TextView uploadFiles = toolbarIconAction("↑", "Загрузить фото и видео", 20, false);
+            LinearLayout.LayoutParams uploadLp = new LinearLayout.LayoutParams(dp(42), dp(40));
+            uploadLp.leftMargin = dp(4);
+            bar.addView(uploadFiles, uploadLp);
+            uploadFiles.setOnClickListener(v -> chooseFilesForUpload());
+        }
+
+        if (!folderNavigationMode) {
+            TextView sameDay = toolbarIconAction("📅",
+                    sameDayYearsMode ? "Выбрать другую дату" : "В этот день", 18, false);
+            LinearLayout.LayoutParams sameDayLp = new LinearLayout.LayoutParams(dp(42), dp(40));
+            sameDayLp.leftMargin = dp(6);
+            bar.addView(sameDay, sameDayLp);
+            sameDay.setOnClickListener(v -> {
+                if (sameDayYearsMode) showSameDayDatePicker();
+                else openSameDay();
+            });
+        }
+
+        TextView settings = toolbarIconAction("⚙", "Настройки", 18, false);
+        LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(dp(42), dp(40));
+        settingsLp.leftMargin = dp(6);
+        bar.addView(settings, settingsLp);
+        settings.setOnClickListener(v -> showSettingsDialog());
+
+        return bar;
+    }
+
+    private LinearLayout makeMobileToolbar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setPadding(dp(12), dp(7), dp(12), dp(8));
+        bar.setBackgroundColor(PANEL);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        if (level > 0) {
+            TextView back = toolbarAction("‹");
+            back.setTextSize(27);
+            back.setPadding(0, 0, 0, dp(2));
+            back.setContentDescription("Назад");
+            header.addView(back, new LinearLayout.LayoutParams(dp(40), dp(40)));
+            back.setOnClickListener(v -> navigateCalendarBack());
+        }
+
+        TextView title = text(level == 0 ? "Облако Mail.ru" : levelTitle(),
+                18, TEXT, true);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setPadding(dp(4), 0, dp(4), 0);
+        header.addView(title, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        bar.addView(header, new LinearLayout.LayoutParams(-1, dp(40)));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(-1, dp(38));
+        actionsLp.topMargin = dp(5);
+        selectionDownloadAction = mobileToolbarAction("↓ Скачать");
+        addMobileToolbarAction(actions, selectionDownloadAction, 0.9f);
+        selectionDownloadAction.setOnClickListener(v -> downloadSelectedMedia());
+
+        selectionDeleteAction = mobileToolbarAction("Удалить (0)");
+        addMobileToolbarAction(actions, selectionDeleteAction, 1.1f);
+        selectionDeleteAction.setOnClickListener(v -> confirmDelete(new ArrayList<>(selected)));
+        updateSelectionToolbar();
+
+        TextView navigationMode = mobileToolbarIcon(
+                folderNavigationMode ? "▦" : "📁",
+                folderNavigationMode ? "Перейти к годам" : "Перейти к папкам", false);
+        addMobileToolbarIcon(actions, navigationMode, false);
+        navigationMode.setOnClickListener(v -> toggleNavigationMode());
+
+        if (folderNavigationMode) {
+            TextView createFolder = mobileToolbarIcon("＋", "Создать папку", false);
+            addMobileToolbarIcon(actions, createFolder, false);
+            createFolder.setOnClickListener(v -> showCreateFolderDialog());
+
+            TextView uploadFiles = mobileToolbarIcon("↑", "Загрузить фото и видео", false);
+            addMobileToolbarIcon(actions, uploadFiles, false);
+            uploadFiles.setOnClickListener(v -> chooseFilesForUpload());
+        }
+
+        if (!folderNavigationMode) {
+            TextView sameDay = mobileToolbarIcon("📅",
+                    sameDayYearsMode ? "Выбрать другую дату" : "В этот день", false);
+            addMobileToolbarIcon(actions, sameDay, false);
+            sameDay.setOnClickListener(v -> {
+                if (sameDayYearsMode) showSameDayDatePicker();
+                else openSameDay();
+            });
+        }
+
+        TextView settings = mobileToolbarIcon("⚙", "Настройки", false);
+        addMobileToolbarIcon(actions, settings, false);
+        settings.setOnClickListener(v -> showSettingsDialog());
+
+        bar.addView(actions, actionsLp);
+        return bar;
+    }
+
+    private void updateSelectionToolbar() {
+        boolean hasSelection = !selected.isEmpty();
+        boolean showDownload = hasSelection &&
+                (level == 3 || level == 4 ||
+                        (folderNavigationMode && (level == 0 || level == 5)));
+
+        if (selectionDownloadAction != null) {
+            selectionDownloadAction.setVisibility(showDownload ? View.VISIBLE : View.GONE);
+        }
+        if (selectionDeleteAction != null) {
+            selectionDeleteAction.setText("Удалить (" + selected.size() + ")");
+            selectionDeleteAction.setVisibility(hasSelection ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private TextView mobileToolbarIcon(String glyph, String description, boolean circular) {
+        TextView view = toolbarAction(glyph);
+        view.setTextSize(circular ? 21 : 18);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(0, 0, 0, 0);
+        view.setContentDescription(description);
+        if (circular) {
+            GradientDrawable circle = round(0xFF35465F, 99);
+            circle.setStroke(dp(1), 0xFF60728B);
+            view.setBackground(circle);
+        }
+        return view;
+    }
+
+    private void addMobileToolbarIcon(LinearLayout row, TextView action, boolean circular) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(38), dp(38));
+        params.leftMargin = dp(2);
+        params.rightMargin = dp(2);
+        row.addView(action, params);
+    }
+
+    private TextView mobileToolbarAction(String value) {
+        TextView view = toolbarAction(value);
+        view.setTextSize(11);
+        view.setSingleLine(true);
+        view.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        view.setMinWidth(0);
+        view.setPadding(dp(4), dp(6), dp(4), dp(6));
+        return view;
+    }
+
+    private void addMobileToolbarAction(LinearLayout row, TextView action, float weight) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(38), weight);
+        params.leftMargin = dp(2);
+        params.rightMargin = dp(2);
+        row.addView(action, params);
+    }
+
+    private TextView toolbarIconAction(String glyph, String description,
+                                       int textSize, boolean circular) {
+        TextView view = toolbarAction(glyph);
+        view.setTextSize(textSize);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(0, 0, 0, 0);
+        view.setContentDescription(description);
+        if (circular) {
+            GradientDrawable circle = round(0xFF35465F, 99);
+            circle.setStroke(dp(1), 0xFF60728B);
+            view.setBackground(circle);
+        }
+        return view;
+    }
+
+    private LinearLayout makeFilters() {
+        LinearLayout row = new LinearLayout(this);
+        row.setPadding(
+                dp(BuildConfig.IS_MOBILE ? 12 : 14),
+                dp(BuildConfig.IS_MOBILE ? 8 : 10),
+                dp(BuildConfig.IS_MOBILE ? 12 : 14),
+                dp(BuildConfig.IS_MOBILE ? 5 : 6));
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(filterButton("Все", "all"));
+        row.addView(filterButton("Фото", "photos"));
+        row.addView(filterButton("Видео", "videos"));
+        return row;
+    }
+
+    private TextView filterButton(String label, String value) {
+        TextView view = text(label, BuildConfig.IS_MOBILE ? 14 : 15,
+                filter.equals(value) ? TEXT : MUTED, true);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(
+                dp(BuildConfig.IS_MOBILE ? 15 : 18),
+                dp(BuildConfig.IS_MOBILE ? 8 : 10),
+                dp(BuildConfig.IS_MOBILE ? 15 : 18),
+                dp(BuildConfig.IS_MOBILE ? 8 : 10));
+        if (BuildConfig.IS_MOBILE) view.setMinHeight(dp(38));
+        view.setBackground(round(filter.equals(value) ? ACCENT : PANEL, 18));
+        view.setFocusable(true);
+        applyFocusStyle(view,
+                filter.equals(value) ? ACCENT : PANEL,
+                filter.equals(value) ? 0xFF347DD0 : 0xFF315783,
+                18);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.rightMargin = dp(9);
+        view.setLayoutParams(lp);
+        view.setOnClickListener(v -> {
+            filter = value;
+            selected.clear();
+            mediaPage = 0;
+            galleryFocusUrl = null;
+            galleryScrollY = 0;
+            showCalendar();
+        });
+        return view;
+    }
+
+    private void openSameDay() {
+        Calendar today = Calendar.getInstance();
+        sameDayMonth = today.get(Calendar.MONTH) + 1;
+        sameDayDay = today.get(Calendar.DAY_OF_MONTH);
+        selectedMonth = sameDayMonth;
+        selectedDay = sameDayDay;
+        sameDayYearsMode = true;
+        selected.clear();
+        mediaPage = 0;
+        galleryFocusUrl = null;
+        galleryScrollY = 0;
+        level = 6;
+        showCalendar();
+    }
+
+    private Calendar createSameDayPickerInitialDate() {
+        Calendar initial = Calendar.getInstance();
+        int month = sameDayMonth >= 1 && sameDayMonth <= 12
+                ? sameDayMonth - 1 : initial.get(Calendar.MONTH);
+        int desiredDay = sameDayDay > 0 ? sameDayDay : initial.get(Calendar.DAY_OF_MONTH);
+        int year = initial.get(Calendar.YEAR);
+
+        Calendar candidate = Calendar.getInstance();
+        candidate.clear();
+        candidate.set(year, month, 1, 12, 0, 0);
+        while (desiredDay > candidate.getActualMaximum(Calendar.DAY_OF_MONTH) && year > 1900) {
+            year--;
+            candidate.clear();
+            candidate.set(year, month, 1, 12, 0, 0);
+        }
+        candidate.set(Calendar.DAY_OF_MONTH,
+                Math.min(desiredDay, candidate.getActualMaximum(Calendar.DAY_OF_MONTH)));
+        candidate.set(Calendar.MILLISECOND, 0);
+        return candidate;
+    }
+
+    private void showSameDayDatePicker() {
+        if (!sameDayYearsMode || folderNavigationMode) {
+            openSameDay();
+            return;
+        }
+
+        Calendar initial = createSameDayPickerInitialDate();
+        if (BuildConfig.IS_MOBILE) {
+            DatePickerDialog picker = new DatePickerDialog(this,
+                    (view, year, month, dayOfMonth) ->
+                            applySameDayDate(month + 1, dayOfMonth),
+                    initial.get(Calendar.YEAR),
+                    initial.get(Calendar.MONTH),
+                    initial.get(Calendar.DAY_OF_MONTH));
+            picker.setTitle("Выбрать дату для просмотра по годам");
+            picker.show();
+            return;
+        }
+
+        // Android TV gets a remote-friendly month grid with large focusable day
+        // cells. Separate month/year controls avoid the tiny spinner targets
+        // commonly used by the platform date picker.
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        Calendar displayedMonth = (Calendar) initial.clone();
+        displayedMonth.set(Calendar.DAY_OF_MONTH, 1);
+        ScrollView pickerScroll = new ScrollView(this);
+        pickerScroll.setFillViewport(true);
+        pickerScroll.setVerticalScrollBarEnabled(true);
+        pickerScroll.addView(panel);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Выбрать дату")
+                .setView(pickerScroll)
+                .setNegativeButton("Отмена", null)
+                .create();
+        // Populate before showing so the dialog measures its full calendar grid
+        // on the first frame and the remote can focus a real day cell immediately.
+        renderTvSameDayDatePicker(panel, displayedMonth, dialog);
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            int screenWidth = getResources().getDisplayMetrics().widthPixels;
+            int screenHeight = getResources().getDisplayMetrics().heightPixels;
+            int dialogWidth = Math.min(screenWidth - dp(80), dp(900));
+            int dialogHeight = Math.min(screenHeight - dp(120), dp(660));
+            dialog.getWindow().setLayout(dialogWidth, dialogHeight);
+        }
+    }
+
+    private void applySameDayDate(int month, int day) {
+        if (month < 1 || month > 12 || day < 1 || day > 31) return;
+        sameDayMonth = month;
+        sameDayDay = day;
+        selectedMonth = month;
+        selectedDay = day;
+        selectedYear = 0;
+        sameDayYearsMode = true;
+        selected.clear();
+        mediaPage = 0;
+        galleryFocusUrl = null;
+        galleryScrollY = 0;
+        level = 6;
+        showCalendar();
+    }
+
+    private void renderTvSameDayDatePicker(LinearLayout panel,
+                                           Calendar displayedMonth,
+                                           AlertDialog dialog) {
+        panel.removeAllViews();
+        panel.setPadding(dp(12), dp(8), dp(12), dp(12));
+
+        LinearLayout monthRow = new LinearLayout(this);
+        monthRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView previousMonth = toolbarAction("‹ МЕСЯЦ");
+        previousMonth.setTextSize(13);
+        monthRow.addView(previousMonth, new LinearLayout.LayoutParams(dp(112), dp(48)));
+        TextView monthTitle = text(monthName(displayedMonth.get(Calendar.MONTH) + 1)
+                        + " " + displayedMonth.get(Calendar.YEAR),
+                19, TEXT, true);
+        monthTitle.setGravity(Gravity.CENTER);
+        monthRow.addView(monthTitle, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        TextView nextMonth = toolbarAction("МЕСЯЦ ›");
+        nextMonth.setTextSize(13);
+        monthRow.addView(nextMonth, new LinearLayout.LayoutParams(dp(112), dp(48)));
+        panel.addView(monthRow, matchWrap());
+
+        previousMonth.setOnClickListener(v -> {
+            displayedMonth.add(Calendar.MONTH, -1);
+            renderTvSameDayDatePicker(panel, displayedMonth, dialog);
+        });
+        nextMonth.setOnClickListener(v -> {
+            displayedMonth.add(Calendar.MONTH, 1);
+            renderTvSameDayDatePicker(panel, displayedMonth, dialog);
+        });
+
+        LinearLayout yearRow = new LinearLayout(this);
+        yearRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams yearRowLp = matchWrap();
+        yearRowLp.topMargin = dp(6);
+        yearRowLp.bottomMargin = dp(8);
+        TextView previousYear = toolbarAction("− ГОД");
+        previousYear.setTextSize(13);
+        yearRow.addView(previousYear, new LinearLayout.LayoutParams(dp(112), dp(44)));
+        TextView yearTitle = text("ГОД " + displayedMonth.get(Calendar.YEAR),
+                16, MUTED, true);
+        yearTitle.setGravity(Gravity.CENTER);
+        yearRow.addView(yearTitle, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        TextView nextYear = toolbarAction("+ ГОД");
+        nextYear.setTextSize(13);
+        yearRow.addView(nextYear, new LinearLayout.LayoutParams(dp(112), dp(44)));
+        panel.addView(yearRow, yearRowLp);
+
+        previousYear.setOnClickListener(v -> {
+            displayedMonth.add(Calendar.YEAR, -1);
+            renderTvSameDayDatePicker(panel, displayedMonth, dialog);
+        });
+        nextYear.setOnClickListener(v -> {
+            displayedMonth.add(Calendar.YEAR, 1);
+            renderTvSameDayDatePicker(panel, displayedMonth, dialog);
+        });
+
+        TextView today = toolbarAction("Сегодня");
+        today.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams todayLp = new LinearLayout.LayoutParams(-1, dp(40));
+        todayLp.bottomMargin = dp(8);
+        panel.addView(today, todayLp);
+        today.setOnClickListener(v -> {
+            Calendar now = Calendar.getInstance();
+            dialog.dismiss();
+            applySameDayDate(now.get(Calendar.MONTH) + 1, now.get(Calendar.DAY_OF_MONTH));
+        });
+
+        String[] weekdays = {"ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"};
+        LinearLayout weekdayRow = new LinearLayout(this);
+        weekdayRow.setGravity(Gravity.CENTER_VERTICAL);
+        for (String weekday : weekdays) {
+            TextView label = text(weekday, 13, MUTED, true);
+            label.setGravity(Gravity.CENTER);
+            weekdayRow.addView(label, new LinearLayout.LayoutParams(0, dp(30), 1f));
+        }
+        panel.addView(weekdayRow, matchWrap());
+
+        Calendar firstDay = (Calendar) displayedMonth.clone();
+        firstDay.set(Calendar.DAY_OF_MONTH, 1);
+        int offset = (firstDay.get(Calendar.DAY_OF_WEEK) + 5) % 7;
+        int daysInMonth = firstDay.getActualMaximum(Calendar.DAY_OF_MONTH);
+        int initialFocusDay = 1;
+        if (displayedMonth.get(Calendar.MONTH) == sameDayMonth - 1
+                && sameDayDay >= 1 && sameDayDay <= daysInMonth) {
+            initialFocusDay = sameDayDay;
+        }
+
+        TextView initialFocus = null;
+        int dayNumber = 1;
+        for (int week = 0; week < 6; week++) {
+            LinearLayout weekRow = new LinearLayout(this);
+            weekRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams weekLp = matchWrap();
+            weekLp.topMargin = dp(3);
+            for (int column = 0; column < 7; column++) {
+                int cell = week * 7 + column;
+                LinearLayout.LayoutParams cellLp =
+                        new LinearLayout.LayoutParams(0, dp(54), 1f);
+                cellLp.leftMargin = dp(2);
+                cellLp.rightMargin = dp(2);
+                if (cell < offset || dayNumber > daysInMonth) {
+                    weekRow.addView(new View(this), cellLp);
+                    continue;
+                }
+
+                final int selectedDay = dayNumber++;
+                TextView dayCell = text(String.valueOf(selectedDay), 20, TEXT, true);
+                dayCell.setGravity(Gravity.CENTER);
+                dayCell.setBackground(round(
+                        displayedMonth.get(Calendar.MONTH) == sameDayMonth - 1
+                                && selectedDay == sameDayDay ? ACCENT : PANEL, 9));
+                dayCell.setFocusable(true);
+                dayCell.setClickable(true);
+                applyFocusStyle(dayCell,
+                        displayedMonth.get(Calendar.MONTH) == sameDayMonth - 1
+                                && selectedDay == sameDayDay ? ACCENT : PANEL,
+                        0xFF347DD0, 9);
+                dayCell.setContentDescription(selectedDay + " "
+                        + monthName(displayedMonth.get(Calendar.MONTH) + 1) + " "
+                        + displayedMonth.get(Calendar.YEAR));
+                dayCell.setOnClickListener(v -> {
+                    int selectedMonth = displayedMonth.get(Calendar.MONTH) + 1;
+                    dialog.dismiss();
+                    applySameDayDate(selectedMonth, selectedDay);
+                });
+                weekRow.addView(dayCell, cellLp);
+                if (selectedDay == initialFocusDay) initialFocus = dayCell;
+            }
+            panel.addView(weekRow, weekLp);
+        }
+
+        if (initialFocus != null) {
+            TextView focusTarget = initialFocus;
+            focusTarget.post(focusTarget::requestFocus);
+        } else {
+            previousMonth.post(previousMonth::requestFocus);
+        }
+    }
+
+    private void renderCalendarLevel() {
+        content.removeAllViews();
+        if (folderNavigationMode) {
+            renderCloudFolderContents();
+            return;
+        }
+        if (level == 6) {
+            renderSameDayYears();
+            return;
+        }
+        if (level == 0 || level == 3) renderUndatedEntry();
+        if (level == 0) renderYears(indexDatabase.getYearCounts(filter));
+        else if (level == 1) renderMonths(indexDatabase.getMonthCounts(selectedYear, filter));
+        else if (level == 2) renderDays(indexDatabase.getDayCounts(selectedYear, selectedMonth, filter));
+        else renderMedia();
+    }
+
+    private void renderSameDayYears() {
+        String dateLabel = sameDayDay + " " + monthName(sameDayMonth);
+        TextView heading = text("Снимки на " + dateLabel + " из разных лет",
+                BuildConfig.IS_MOBILE ? 15 : 18, MUTED, true);
+        LinearLayout.LayoutParams headingLp = matchWrap();
+        headingLp.bottomMargin = dp(10);
+        content.addView(heading, headingLp);
+
+        Map<Integer, Long> yearCounts =
+                indexDatabase.getSameDayYearCounts(sameDayMonth, sameDayDay, filter);
+        ArrayList<View> cards = new ArrayList<>();
+        for (Map.Entry<Integer, Long> entry : yearCounts.entrySet()) {
+            final int year = entry.getKey();
+            long count = entry.getValue();
+            TextView card = calendarCard(
+                    sameDayDay + " " + monthName(sameDayMonth) + " " + year + " года",
+                    count + " файлов • открыть");
+            card.setOnClickListener(v -> {
+                selected.clear();
+                selectedYear = year;
+                selectedMonth = sameDayMonth;
+                selectedDay = sameDayDay;
+                sameDayYearsMode = true;
+                level = 3;
+                mediaPage = 0;
+                galleryFocusUrl = null;
+                galleryScrollY = 0;
+                showCalendar();
+            });
+            cards.add(card);
+        }
+
+        if (cards.isEmpty()) {
+            content.addView(text("На " + dateLabel +
+                    " в архиве нет фотографий или видео за другие годы.",
+                    17, MUTED, false));
+        } else {
+            addGrid(cards, BuildConfig.IS_MOBILE ? 2 : 3, false);
+        }
+    }
+
+    private void renderCloudFolderContents() {
+        content.removeAllViews();
+        if (client == null) {
+            content.addView(text("Сначала подключись к облаку Mail.ru.", 17, MUTED, false));
+            return;
+        }
+        if (currentFolderUrl == null) currentFolderUrl = client.rootUrl();
+
+        if (cloudFolderLoading) {
+            TextView loading = text("Загружаю содержимое папки…", 17, MUTED, false);
+            loading.setGravity(Gravity.CENTER);
+            content.addView(loading, matchWrap());
+            return;
+        }
+        if (!currentFolderUrl.equals(loadedCloudFolderUrl)) {
+            loadCurrentCloudFolder();
+            return;
+        }
+
+        ArrayList<View> folders = new ArrayList<>();
+        for (WebDavClient.CloudEntry entry : cloudFolderEntries) {
+            if (!entry.directory) continue;
+            folders.add(cloudFolderCard(entry));
+        }
+        if (!folders.isEmpty()) {
+            TextView heading = text("Папки (" + folders.size() + ")", 14, MUTED, true);
+            LinearLayout.LayoutParams headingLp = matchWrap();
+            headingLp.bottomMargin = dp(8);
+            content.addView(heading, headingLp);
+            addGrid(folders, BuildConfig.IS_MOBILE ? 2 : 4, false);
+        }
+
+        cloudFolderMedia.clear();
+        for (WebDavClient.CloudEntry entry : cloudFolderEntries) {
+            if (entry.directory) continue;
+            if ("photos".equals(filter) && entry.video) continue;
+            if ("videos".equals(filter) && !entry.video) continue;
+            cloudFolderMedia.add(new WebDavClient.MediaFile(
+                    entry.url, entry.name, entry.video, entry.size,
+                    entry.modifiedAt, 0L, entry.createdAt, ""));
+        }
+
+        loadCloudFolderMediaPage();
+        if (!media.isEmpty()) {
+            TextView heading = text("Файлы • сначала новые", 14, MUTED, true);
+            LinearLayout.LayoutParams headingLp = matchWrap();
+            headingLp.topMargin = dp(8);
+            headingLp.bottomMargin = dp(8);
+            content.addView(heading, headingLp);
+            ArrayList<View> cards = new ArrayList<>();
+            for (WebDavClient.MediaFile item : media) cards.add(mediaCard(item));
+            addGrid(cards, BuildConfig.IS_MOBILE ? 3 : 4, false);
+        }
+
+        if (hasMoreMedia) {
+            TextView more = calendarCard("Показать ещё", "Следующие " + MEDIA_PAGE_SIZE + " файлов");
+            more.setOnClickListener(v -> {
+                mediaPage++;
+                showCalendar();
+            });
+            LinearLayout.LayoutParams moreLp = matchWrap();
+            moreLp.topMargin = dp(8);
+            content.addView(more, moreLp);
+        }
+
+        if (folders.isEmpty() && cloudFolderMedia.isEmpty()) {
+            content.addView(text("В этой папке нет фотографий, видео или вложенных папок.",
+                    17, MUTED, false));
+        }
+    }
+
+    private View cloudFolderCard(WebDavClient.CloudEntry entry) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(8), dp(10), dp(8), dp(10));
+        card.setBackground(round(PANEL, 14));
+        card.setFocusable(true);
+        card.setClickable(true);
+        applyFocusStyle(card, PANEL, 0xFF315783, 14);
+
+        LinearLayout details = new LinearLayout(this);
+        details.setOrientation(LinearLayout.VERTICAL);
+        details.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = text("📁 " + entry.name,
+                BuildConfig.IS_MOBILE ? 13 : 17, TEXT, true);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        TextView hint = text("Открыть папку",
+                BuildConfig.IS_MOBILE ? 10 : 12, MUTED, false);
+        details.addView(name, matchWrap());
+        LinearLayout.LayoutParams hintLp = matchWrap();
+        hintLp.topMargin = dp(3);
+        details.addView(hint, hintLp);
+        card.addView(details, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView rename = toolbarAction("✎");
+        rename.setTextSize(BuildConfig.IS_MOBILE ? 16 : 19);
+        rename.setContentDescription("Переименовать папку " + entry.name);
+        rename.setFocusable(true);
+        LinearLayout.LayoutParams renameLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        renameLp.leftMargin = dp(6);
+        card.addView(rename, renameLp);
+        card.setContentDescription("Папка " + entry.name + ". Открыть.");
+        card.setOnClickListener(v -> openCloudFolder(entry));
+        rename.setOnClickListener(v -> showRenameFolderDialog(entry));
+        return card;
+    }
+
+    private void loadCurrentCloudFolder() {
+        if (client == null || currentFolderUrl == null || cloudFolderLoading) return;
+        final String requestedUrl = currentFolderUrl;
+        final long requestToken = ++cloudFolderRequestToken;
+        cloudFolderLoading = true;
+        content.removeAllViews();
+        TextView loading = text("Загружаю содержимое папки…", 17, MUTED, false);
+        loading.setGravity(Gravity.CENTER);
+        content.addView(loading, matchWrap());
+
+        worker.execute(() -> {
+            try {
+                ArrayList<WebDavClient.CloudEntry> result = client.listFolder(requestedUrl);
+                runOnUiThread(() -> {
+                    if (isFinishing() || requestToken != cloudFolderRequestToken
+                            || !folderNavigationMode
+                            || !requestedUrl.equals(currentFolderUrl)) return;
+                    cloudFolderEntries.clear();
+                    cloudFolderEntries.addAll(result);
+                    loadedCloudFolderUrl = requestedUrl;
+                    cloudFolderLoading = false;
+                    mediaPage = 0;
+                    renderCloudFolderContents();
+                    scheduleVisibleThumbnailLoads();
+                });
+            } catch (Exception exception) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || requestToken != cloudFolderRequestToken
+                            || !folderNavigationMode
+                            || !requestedUrl.equals(currentFolderUrl)) return;
+                    cloudFolderLoading = false;
+                    content.removeAllViews();
+                    TextView error = text("Не удалось открыть папку: " +
+                            (exception.getMessage() == null ? "ошибка WebDAV" : exception.getMessage()),
+                            15, Color.rgb(255, 130, 130), false);
+                    content.addView(error, matchWrap());
+                    TextView retry = calendarCard("Повторить", "Загрузить содержимое ещё раз");
+                    retry.setOnClickListener(v -> loadCurrentCloudFolder());
+                    LinearLayout.LayoutParams retryLp = matchWrap();
+                    retryLp.topMargin = dp(10);
+                    content.addView(retry, retryLp);
+                });
+            }
+        });
+    }
+
+    private void showCreateFolderDialog() {
+        if (!folderNavigationMode || client == null || currentFolderUrl == null) return;
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("Название папки");
+        styleInput(input);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Создать папку")
+                .setView(input)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Создать", null)
+                .create();
+        dialog.setOnShowListener(ignored -> {
+            Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            positive.setOnClickListener(v -> {
+                String name = input.getText() == null ? "" : input.getText().toString().trim();
+                if (!isValidFolderName(name)) {
+                    input.setError("Имя не должно содержать символы / или обратную косую черту.");
+                    return;
+                }
+                dialog.dismiss();
+                final String parent = currentFolderUrl;
+                runFolderOperation("Создаю папку…", "Папка создана.",
+                        () -> client.createFolder(parent, name));
+            });
+            input.requestFocus();
+        });
+        dialog.show();
+    }
+
+    private void showRenameFolderDialog(WebDavClient.CloudEntry folder) {
+        if (folder == null || !folder.directory || !folderNavigationMode
+                || client == null || currentFolderUrl == null) return;
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setText(folder.name);
+        input.setSelection(input.length());
+        input.setHint("Новое название");
+        styleInput(input);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Переименовать папку")
+                .setView(input)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Сохранить", null)
+                .create();
+        dialog.setOnShowListener(ignored -> {
+            Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            positive.setOnClickListener(v -> {
+                String name = input.getText() == null ? "" : input.getText().toString().trim();
+                if (!isValidFolderName(name)) {
+                    input.setError("Имя не должно содержать символы / или обратную косую черту.");
+                    return;
+                }
+                dialog.dismiss();
+                final String parent = currentFolderUrl;
+                runFolderOperation("Переименовываю папку…", "Название папки изменено.",
+                        () -> client.renameFolder(parent, folder.url, name));
+            });
+            input.requestFocus();
+        });
+        dialog.show();
+    }
+
+    private boolean isValidFolderName(String value) {
+        if (value == null) return false;
+        String name = value.trim();
+        if (name.isEmpty() || ".".equals(name) || "..".equals(name)
+                || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0) return false;
+        for (int i = 0; i < name.length(); i++) {
+            if (Character.isISOControl(name.charAt(i))) return false;
+        }
+        return true;
+    }
+
+    private interface FolderOperation {
+        void execute() throws IOException;
+    }
+
+    private void runFolderOperation(String progressMessage, String successMessage,
+                                    FolderOperation operation) {
+        if (!folderNavigationMode || client == null || currentFolderUrl == null) return;
+        final String parent = currentFolderUrl;
+        showProgress(progressMessage);
+        worker.execute(() -> {
+            String error = null;
+            try {
+                operation.execute();
+            } catch (Exception exception) {
+                error = exception.getMessage();
+                if (error == null || error.trim().isEmpty()) error = "ошибка WebDAV";
+            }
+            final String failure = error;
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                selected.clear();
+                mediaPage = 0;
+                loadedCloudFolderUrl = null;
+                cloudFolderEntries.clear();
+                cloudFolderMedia.clear();
+                showCalendar();
+                if (failure == null) {
+                    Toast.makeText(this, successMessage, Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, "Операция не выполнена: " + failure,
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        });
+    }
+
+    private void chooseFilesForUpload() {
+        if (!folderNavigationMode || client == null || currentFolderUrl == null) return;
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        picker.setType("*/*");
+        picker.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"});
+        picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(picker, FOLDER_UPLOAD_REQUEST);
+        } catch (Exception exception) {
+            Toast.makeText(this,
+                    "На устройстве нет доступного приложения для выбора файлов.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private ArrayList<Uri> collectPickedFiles(Intent data) {
+        ArrayList<Uri> result = new ArrayList<>();
+        HashSet<String> seen = new HashSet<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null && seen.add(uri.toString())) result.add(uri);
+            }
+        }
+        Uri single = data.getData();
+        if (single != null && seen.add(single.toString())) result.add(single);
+        return result;
+    }
+
+    private String getPickedFileName(Uri uri) {
+        String name = null;
+        try (Cursor cursor = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (column >= 0) name = cursor.getString(column);
+            }
+        } catch (Exception ignored) { }
+        if (name == null || name.trim().isEmpty()) name = uri.getLastPathSegment();
+        if (name == null || name.trim().isEmpty()) name = "MailCloud-media";
+        return name.trim().replace('/', '_').replace('\\', '_');
+    }
+
+    private void copyPickedFileToCache(Uri uri, File destination) throws IOException {
+        InputStream input = getContentResolver().openInputStream(uri);
+        if (input == null) throw new IOException("Не удалось открыть выбранный файл.");
+        try (InputStream source = input;
+             FileOutputStream output = new FileOutputStream(destination, false)) {
+            byte[] buffer = new byte[64 * 1024];
+            int count;
+            while ((count = source.read(buffer)) != -1) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IOException("Подготовка загрузки прервана.");
+                }
+                output.write(buffer, 0, count);
+            }
+            output.flush();
+        }
+    }
+
+    private void uploadPickedFiles(ArrayList<Uri> uris) {
+        if (uris == null || uris.isEmpty() || !folderNavigationMode
+                || client == null || currentFolderUrl == null) return;
+        final ArrayList<Uri> files = new ArrayList<>(uris);
+        final String destinationFolder = currentFolderUrl;
+        showProgress("Подготавливаю загрузку…");
+        worker.execute(() -> {
+            int uploaded = 0;
+            ArrayList<String> errors = new ArrayList<>();
+            for (int index = 0; index < files.size(); index++) {
+                Uri uri = files.get(index);
+                File temporaryFile = null;
+                String fileName = getPickedFileName(uri);
+                try {
+                    String mimeType = getContentResolver().getType(uri);
+                    if (!WebDavClient.isSupportedMediaFile(fileName)) {
+                        if (fileName.lastIndexOf('.') < 0 && mimeType != null
+                                && (mimeType.startsWith("image/") || mimeType.startsWith("video/"))) {
+                            String extension = MimeTypeMap.getSingleton()
+                                    .getExtensionFromMimeType(mimeType);
+                            if (extension != null && !extension.trim().isEmpty()) {
+                                fileName += "." + extension.trim();
+                            }
+                        }
+                    }
+                    if (!WebDavClient.isSupportedMediaFile(fileName)) {
+                        throw new IOException("Поддерживаются фото и видео поддерживаемых форматов.");
+                    }
+
+                    temporaryFile = File.createTempFile(
+                            "mailcloud-upload-", ".tmp", getCacheDir());
+                    final int fileNumber = index + 1;
+                    final String labelName = fileName;
+                    runOnUiThread(() -> setProgressLabel(
+                            "Подготавливаю файл " + fileNumber + " из " + files.size()
+                                    + ": " + labelName));
+                    copyPickedFileToCache(uri, temporaryFile);
+
+                    final int[] lastPercent = {-1};
+                    client.uploadFile(destinationFolder, fileName, temporaryFile, mimeType,
+                            (sentBytes, totalBytes) -> {
+                                int percent = totalBytes <= 0L ? 100
+                                        : (int) Math.min(100L, sentBytes * 100L / totalBytes);
+                                if (percent == lastPercent[0]) return;
+                                lastPercent[0] = percent;
+                                runOnUiThread(() -> setProgressLabel(
+                                        "Загружаю " + fileNumber + " из " + files.size()
+                                                + ": " + labelName + " • " + percent + "%"));
+                            });
+                    uploaded++;
+                } catch (Exception exception) {
+                    String message = exception.getMessage();
+                    errors.add(fileName + ": "
+                            + (message == null || message.trim().isEmpty()
+                            ? "ошибка загрузки" : message));
+                } finally {
+                    if (temporaryFile != null && temporaryFile.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        temporaryFile.delete();
+                    }
+                }
+            }
+
+            final int uploadedCount = uploaded;
+            final int totalCount = files.size();
+            final ArrayList<String> failures = errors;
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                selected.clear();
+                mediaPage = 0;
+                loadedCloudFolderUrl = null;
+                cloudFolderEntries.clear();
+                cloudFolderMedia.clear();
+                showCalendar();
+                String message = "Загружено: " + uploadedCount + " из " + totalCount;
+                if (!failures.isEmpty()) {
+                    message += ". Ошибок: " + failures.size() + " — " + failures.get(0);
+                }
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            });
+        });
+    }
+
+    private void loadCloudFolderMediaPage() {
+        media.clear();
+        long total = cloudFolderMedia.size();
+        if (total <= 0L) {
+            mediaPage = 0;
+            hasMoreMedia = false;
+            return;
+        }
+        long offset = (long) mediaPage * MEDIA_PAGE_SIZE;
+        if (offset >= total && mediaPage > 0) {
+            mediaPage = (int) ((total - 1L) / MEDIA_PAGE_SIZE);
+            offset = (long) mediaPage * MEDIA_PAGE_SIZE;
+        }
+        int start = (int) offset;
+        int end = (int) Math.min(total, offset + MEDIA_PAGE_SIZE);
+        media.addAll(cloudFolderMedia.subList(start, end));
+        hasMoreMedia = end < total;
+    }
+
+    private void openCloudFolder(WebDavClient.CloudEntry folder) {
+        if (folder == null || !folder.directory) return;
+        folderUrlHistory.add(currentFolderUrl);
+        folderNameHistory.add(currentFolderName);
+        currentFolderUrl = folder.url;
+        currentFolderName = folder.name;
+        level = 5;
+        mediaPage = 0;
+        selected.clear();
+        loadedCloudFolderUrl = null;
+        cloudFolderEntries.clear();
+        cloudFolderMedia.clear();
+        cloudFolderRequestToken++;
+        cloudFolderLoading = false;
+        showCalendar();
+    }
+
+    private void toggleNavigationMode() {
+        if (client == null) return;
+        sameDayYearsMode = false;
+        folderNavigationMode = !folderNavigationMode;
+        getPreferences(Context.MODE_PRIVATE).edit()
+                .putBoolean("folder_navigation_mode", folderNavigationMode)
+                .apply();
+        selected.clear();
+        mediaPage = 0;
+        if (folderNavigationMode) {
+            currentFolderUrl = client.rootUrl();
+            currentFolderName = "Облако Mail.ru";
+            folderUrlHistory.clear();
+            folderNameHistory.clear();
+            cloudFolderEntries.clear();
+            cloudFolderMedia.clear();
+            loadedCloudFolderUrl = null;
+            cloudFolderRequestToken++;
+            cloudFolderLoading = false;
+            level = 0;
+            showCalendar();
+        } else {
+            cloudFolderRequestToken++;
+            cloudFolderLoading = false;
+            loadedCloudFolderUrl = null;
+            folderUrlHistory.clear();
+            folderNameHistory.clear();
+            level = 0;
+            showLatestDay();
+        }
+    }
+
+    private void refreshCurrentCloudFolder() {
+        if (!folderNavigationMode || client == null || currentFolderUrl == null) return;
+        selected.clear();
+        mediaPage = 0;
+        cloudFolderRequestToken++;
+        cloudFolderLoading = false;
+        loadedCloudFolderUrl = null;
+        cloudFolderEntries.clear();
+        cloudFolderMedia.clear();
+        showCalendar();
+    }
+
+    private void renderUndatedEntry() {
+        long count = indexDatabase.countUndatedFiles(filter);
+        if (count <= 0L) return;
+        TextView card = calendarCard("Файлы без даты", count + " фото и видео • открыть");
+        card.setOnClickListener(v -> {
+            selected.clear();
+            level = 4;
+            mediaPage = 0;
+            galleryFocusUrl = null;
+            galleryScrollY = 0;
+            showCalendar();
+        });
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.bottomMargin = dp(8);
+        content.addView(card, lp);
+    }
+
+    private void renderYears(Map<Integer, Long> counts) {
+        if (counts.isEmpty()) {
+            if (indexDatabase.countUndatedFiles(filter) <= 0L) {
+                content.addView(text("В облаке пока нет медиафайлов.", 18, MUTED, false));
+            }
+            return;
+        }
+        ArrayList<View> cards = new ArrayList<>();
+        for (Map.Entry<Integer, Long> entry : counts.entrySet()) {
+            final int year = entry.getKey();
+            TextView card = calendarCard(String.valueOf(year), entry.getValue() + " файлов");
+            card.setOnClickListener(v -> {
+                selectedYear = year;
+                level = 1;
+                showCalendar();
+            });
+            cards.add(card);
+        }
+        addGrid(cards, 3, false);
+    }
+
+    private void renderMonths(Map<Integer, Long> counts) {
+        String[] names = {"", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+                "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"};
+        ArrayList<View> cards = new ArrayList<>();
+        for (int month = 1; month <= 12; month++) {
+            long count = counts.containsKey(month) ? counts.get(month) : 0L;
+            if (count == 0L) continue;
+            final int chosen = month;
+            TextView card = calendarCard(names[month], count + " файлов");
+            card.setOnClickListener(v -> {
+                selectedMonth = chosen;
+                level = 2;
+                showCalendar();
+            });
+            cards.add(card);
+        }
+        if (cards.isEmpty()) content.addView(text("В этом году файлов нет.", 17, MUTED, false));
+        else addGrid(cards, BuildConfig.IS_MOBILE ? 2 : 4, true);
+    }
+
+    private void renderDays(Map<Integer, Long> counts) {
+        String monthName = new DateFormatSymbols(new Locale("ru")).getMonths()[selectedMonth - 1];
+        ArrayList<View> cards = new ArrayList<>();
+        for (int day = 1; day <= 31; day++) {
+            long count = counts.containsKey(day) ? counts.get(day) : 0L;
+            if (count == 0L) continue;
+            final int chosen = day;
+            TextView card = calendarCard(day + " " + monthName, count + " файлов");
+            card.setOnClickListener(v -> {
+                selectedDay = chosen;
+                level = 3;
+                mediaPage = 0;
+                galleryScrollY = 0;
+                galleryFocusUrl = null;
+                showCalendar();
+            });
+            cards.add(card);
+        }
+        if (cards.isEmpty()) content.addView(text("В этом месяце файлов нет.", 17, MUTED, false));
+        else addGrid(cards, BuildConfig.IS_MOBILE ? 2 : 4, true);
+    }
+
+    private void renderMedia() {
+        ArrayList<View> cards = new ArrayList<>();
+        for (WebDavClient.MediaFile item : media) cards.add(mediaCard(item));
+        if (cards.isEmpty() && mediaPage == 0) {
+            String emptyMessage;
+            if (level == 4) {
+                emptyMessage = "Файлов без даты не найдено.";
+            } else {
+                long undatedCount = indexDatabase.countUndatedFiles(filter);
+                emptyMessage = undatedCount > 0L
+                        ? "В этот день файлов нет. Ещё " + undatedCount
+                                + " файлов без даты доступны в разделе выше."
+                        : "В этот день файлов нет.";
+            }
+            content.addView(text(emptyMessage, 17, MUTED, false));
+        } else if (!cards.isEmpty()) {
+            addGrid(cards, BuildConfig.IS_MOBILE ? 3 : 4);
+        }
+        if (hasMoreMedia) {
+            TextView more = calendarCard("Показать ещё", "Следующие " + MEDIA_PAGE_SIZE + " файлов");
+            more.setOnClickListener(v -> {
+                mediaPage++;
+                showCalendar();
+            });
+            LinearLayout.LayoutParams lp = matchWrap();
+            lp.topMargin = dp(8);
+            content.addView(more, lp);
+        }
+    }
+
+    private long[] selectedDayBounds() {
+        Calendar start = Calendar.getInstance();
+        start.set(Calendar.DAY_OF_MONTH, 1);
+        start.set(Calendar.YEAR, selectedYear);
+        start.set(Calendar.MONTH, selectedMonth - 1);
+        start.set(Calendar.DAY_OF_MONTH, selectedDay);
+        start.set(Calendar.HOUR_OF_DAY, 0);
+        start.set(Calendar.MINUTE, 0);
+        start.set(Calendar.SECOND, 0);
+        start.set(Calendar.MILLISECOND, 0);
+        long from = start.getTimeInMillis();
+        Calendar end = (Calendar) start.clone();
+        end.add(Calendar.DAY_OF_MONTH, 1);
+        return new long[]{from, end.getTimeInMillis()};
+    }
+
+    private void loadMediaPage() {
+        long from = 0L;
+        long to = 0L;
+        long total;
+        if (level == 4) {
+            total = indexDatabase.countUndatedFiles(filter);
+        } else {
+            total = indexDatabase.countFilesForDay(
+                    selectedYear, selectedMonth, selectedDay, filter);
+        }
+        if (total <= 0L) {
+            mediaPage = 0;
+            media.clear();
+            hasMoreMedia = false;
+            return;
+        }
+        long offset = (long) mediaPage * MEDIA_PAGE_SIZE;
+        if (offset >= total && mediaPage > 0) {
+            mediaPage = (int) ((total - 1L) / MEDIA_PAGE_SIZE);
+            offset = (long) mediaPage * MEDIA_PAGE_SIZE;
+        }
+        media.clear();
+        if (level == 4) {
+            media.addAll(indexDatabase.loadUndatedFiles(filter, MEDIA_PAGE_SIZE, offset));
+        } else {
+            media.addAll(indexDatabase.loadFilesForDay(
+                    selectedYear, selectedMonth, selectedDay, filter, MEDIA_PAGE_SIZE, offset));
+        }
+        hasMoreMedia = offset + media.size() < total;
+    }
+
+    private View mediaCard(WebDavClient.MediaFile item) {
+        FrameLayout card = new FrameLayout(this);
+        card.setTag(item.url);
+        mediaCardViews.put(item.url, card);
+        card.setBackground(round(selected.contains(item.url) ? ACCENT : PANEL,
+                BuildConfig.IS_MOBILE ? 14 : 12));
+        card.setClipToOutline(true);
+        card.setFocusable(true);
+        card.setClickable(true);
+        boolean itemSelected = selected.contains(item.url);
+        applyFocusStyle(card,
+                itemSelected ? ACCENT : PANEL,
+                itemSelected ? 0xFF347DD0 : 0xFF315783,
+                BuildConfig.IS_MOBILE ? 14 : 12);
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.VERTICAL);
+        inner.setPadding(dp(BuildConfig.IS_MOBILE ? 4 : 5),
+                dp(BuildConfig.IS_MOBILE ? 4 : 5),
+                dp(BuildConfig.IS_MOBILE ? 4 : 5),
+                dp(BuildConfig.IS_MOBILE ? 5 : 5));
+        ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        image.setBackgroundColor(Color.rgb(38, 48, 65));
+        String key = item.url;
+        image.setTag(key);
+        mediaThumbnailViews.put(key, image);
+        mediaItemsByUrl.put(key, item);
+        Bitmap cachedThumbnail = thumbnailCache.get(key);
+        if (cachedThumbnail != null && !cachedThumbnail.isRecycled()) {
+            image.setImageBitmap(cachedThumbnail);
+        }
+        inner.addView(image, new LinearLayout.LayoutParams(-1,
+                dp(BuildConfig.IS_MOBILE ? 124 : 112)));
+        TextView name = text(item.video ? "▶ " + item.name : item.name,
+                BuildConfig.IS_MOBILE ? 11 : 12, TEXT, false);
+        if (BuildConfig.IS_MOBILE) {
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            name.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
+        } else {
+            name.setMaxLines(2);
+        }
+        name.setPadding(dp(3), dp(6), dp(3), dp(2));
+        inner.addView(name);
+        TextView date = text(item.size > 0 ? readableSize(item.size) : "",
+                BuildConfig.IS_MOBILE ? 10 : 11, MUTED, false);
+        date.setPadding(dp(4), 0, dp(4), dp(2));
+        inner.addView(date);
+        card.addView(inner, new FrameLayout.LayoutParams(-1, -2));
+        if (item.video) {
+            TextView play = text("▶", 25, TEXT, true);
+            play.setGravity(Gravity.CENTER);
+            play.setBackground(round(0x99000000, 50));
+            card.addView(play, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER));
+        }
+        TextView check = text("✓", 19, TEXT, true);
+        check.setGravity(Gravity.CENTER);
+        check.setBackground(round(ACCENT, 40));
+        check.setVisibility(itemSelected ? View.VISIBLE : View.GONE);
+        card.addView(check, new FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP | Gravity.RIGHT));
+        mediaSelectionCheckViews.put(item.url, check);
+
+        card.setOnClickListener(v -> {
+            rememberGalleryState(item.url);
+            if (!selected.isEmpty()) {
+                toggleSelected(item);
+                updateMediaCardSelectionUi(item);
+            } else {
+                openViewer(item);
+            }
+        });
+        card.setOnLongClickListener(v -> {
+            rememberGalleryState(item.url);
+            toggleSelected(item);
+            updateMediaCardSelectionUi(item);
+            return true;
+        });
+        return card;
+    }
+
+    private void updateMediaCardSelectionUi(WebDavClient.MediaFile item) {
+        boolean itemSelected = selected.contains(item.url);
+        View card = mediaCardViews.get(item.url);
+        if (card != null) {
+            applyFocusStyle(card,
+                    itemSelected ? ACCENT : PANEL,
+                    itemSelected ? 0xFF347DD0 : 0xFF315783,
+                    BuildConfig.IS_MOBILE ? 14 : 12);
+        }
+        TextView check = mediaSelectionCheckViews.get(item.url);
+        if (check != null) {
+            check.setVisibility(itemSelected ? View.VISIBLE : View.GONE);
+        }
+        updateSelectionToolbar();
+    }
+
+    private boolean isThumbnailGalleryLevel() {
+        if (folderNavigationMode) {
+            // The folder browser displays media at the root (level 0) and
+            // inside folders (level 5); both use the same thumbnail pipeline.
+            return level == 0 || level == 5;
+        }
+        return level == 3 || level == 4;
+    }
+
+    private void scheduleVisibleThumbnailLoads() {
+        if (!isThumbnailGalleryLevel() || galleryScrollView == null || showingViewer) {
+            uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
+            return;
+        }
+
+        galleryScrollView.post(this::loadVisiblePhotoThumbnails);
+        uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
+        uiHandler.postDelayed(delayedVideoThumbnailRunnable, VIDEO_THUMBNAIL_IDLE_DELAY_MS);
+    }
+
+    private boolean isCardNearViewport(View card, boolean prefetch) {
+        if (galleryScrollView == null || card == null || card.getHeight() <= 0) return false;
+
+        int[] viewportLocation = new int[2];
+        int[] cardLocation = new int[2];
+        galleryScrollView.getLocationOnScreen(viewportLocation);
+        card.getLocationOnScreen(cardLocation);
+
+        int viewportTop = viewportLocation[1];
+        int viewportBottom = viewportTop + galleryScrollView.getHeight();
+        int cardTop = cardLocation[1];
+        int cardBottom = cardTop + card.getHeight();
+        int margin = prefetch ? dp(180) : 0;
+
+        return cardBottom >= viewportTop - margin
+                && cardTop <= viewportBottom + margin;
+    }
+
+    private void loadVisiblePhotoThumbnails() {
+        if (!isThumbnailGalleryLevel() || galleryScrollView == null || showingViewer) return;
+
+        // Photos in the visible area and the next row are loaded first.
+        for (WebDavClient.MediaFile item : media) {
+            if (item.video) continue;
+            View card = mediaCardViews.get(item.url);
+            if (!isCardNearViewport(card, true)) continue;
+            requestGalleryThumbnail(item);
+        }
+    }
+
+    private void loadNextVisibleVideoThumbnail() {
+        if (!isThumbnailGalleryLevel() || galleryScrollView == null || showingViewer
+                || videoThumbnailInFlight) return;
+
+        // Remote video metadata extraction can be expensive. Do one visible
+        // video at a time, only after the gallery has been idle.
+        for (WebDavClient.MediaFile item : media) {
+            if (!item.video) continue;
+            View card = mediaCardViews.get(item.url);
+            if (!isCardNearViewport(card, false)) continue;
+            if (thumbnailCache.get(item.url) != null
+                    || thumbnailLoadsRequested.contains(item.url)) continue;
+            requestGalleryThumbnail(item);
+            return;
+        }
+    }
+
+    private void requestGalleryThumbnail(WebDavClient.MediaFile item) {
+        if (item == null || thumbnailLoadsRequested.contains(item.url)) return;
+
+        Bitmap cached = thumbnailCache.get(item.url);
+        if (cached != null && !cached.isRecycled()) {
+            ImageView image = mediaThumbnailViews.get(item.url);
+            if (image != null && item.url.equals(image.getTag())) {
+                image.setImageBitmap(cached);
+            }
+            return;
+        }
+
+        thumbnailLoadsRequested.add(item.url);
+        final long requestGeneration = thumbnailGeneration;
+        final boolean video = item.video;
+        if (video) {
+            videoThumbnailInFlight = true;
+            activeVideoThumbnailUrl = item.url;
+        }
+
+        Future<?> task = thumbnails.submit(() -> {
+            Bitmap bitmap = null;
+            try {
+                if (video) {
+                    bitmap = loadVideoThumbnail(item.url);
+                } else {
+                    byte[] bytes = client.download(item.url, THUMBNAIL_DOWNLOAD_LIMIT);
+                    bitmap = decodeThumbnail(bytes);
+                    // A few formats need more header/container data to decode.
+                    if (bitmap == null && bytes.length >= THUMBNAIL_DOWNLOAD_LIMIT) {
+                        bytes = client.download(item.url, 12 * 1024 * 1024);
+                        bitmap = decodeThumbnail(bytes);
+                    }
+                }
+            } catch (Exception ignored) { }
+
+            final Bitmap loadedBitmap = bitmap;
+            runOnUiThread(() -> {
+                if (loadedBitmap != null && !loadedBitmap.isRecycled()) {
+                    thumbnailCache.put(item.url, loadedBitmap);
+                }
+
+                if (requestGeneration != thumbnailGeneration) return;
+
+                thumbnailLoadsRequested.remove(item.url);
+                thumbnailTasks.remove(item.url);
+
+                if (loadedBitmap != null && !loadedBitmap.isRecycled()) {
+                    ImageView target = mediaThumbnailViews.get(item.url);
+                    if (target != null && item.url.equals(target.getTag())) {
+                        target.setImageBitmap(loadedBitmap);
+                    }
+                }
+
+                if (video && item.url.equals(activeVideoThumbnailUrl)) {
+                    videoThumbnailInFlight = false;
+                    activeVideoThumbnailUrl = null;
+                    if (!showingViewer && isThumbnailGalleryLevel()) {
+                        uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
+                        uiHandler.postDelayed(delayedVideoThumbnailRunnable, 500L);
+                    }
+                }
+            });
+        });
+        thumbnailTasks.put(item.url, task);
+    }
+
+    private void cancelViewerImageLoad() {
+        if (viewerImageLoad != null) {
+            viewerImageLoad.cancel(true);
+            viewerImageLoad = null;
+        }
+    }
+
+    private void openViewer(WebDavClient.MediaFile item) {
+        if (item == null) return;
+
+        uiHandler.removeCallbacks(delayedVideoThumbnailRunnable);
+        if (activeVideoThumbnailUrl != null) {
+            Future<?> videoTask = thumbnailTasks.get(activeVideoThumbnailUrl);
+            if (videoTask != null) videoTask.cancel(true);
+        }
+        cancelViewerImageLoad();
+        uiHandler.removeCallbacks(slideshowAdvanceRunnable);
+        slideshowScheduledMediaUrl = null;
+        long requestToken = ++viewerOpenRequestToken;
+
+        if (showingViewer && currentViewer != null && viewerMediaContainer != null) {
+            captureViewerFrameAndOpen(item, requestToken);
+        } else {
+            openViewer(item, null, requestToken);
+        }
+    }
+
+    /**
+     * Keeps the last rendered frame visible while the next file is fetched or
+     * the video decoder prepares its first frame. Photo views can be captured
+     * synchronously; SurfaceView video output is captured with PixelCopy.
+     */
+    private void captureViewerFrameAndOpen(WebDavClient.MediaFile nextItem, long requestToken) {
+        FrameLayout previousContainer = viewerMediaContainer;
+        if (previousContainer == null || previousContainer.getWidth() <= 0
+                || previousContainer.getHeight() <= 0) {
+            openViewer(nextItem, null, requestToken);
+            return;
+        }
+
+        if (currentViewer == null || !currentViewer.video) {
+            openViewer(nextItem, captureViewerFrame(previousContainer), requestToken);
+            return;
+        }
+
+        int width = previousContainer.getWidth();
+        int height = previousContainer.getHeight();
+        int[] location = new int[2];
+        previousContainer.getLocationInWindow(location);
+        Rect sourceRect = new Rect(
+                location[0], location[1],
+                location[0] + width, location[1] + height);
+
+        View decor = getWindow().getDecorView();
+        Rect windowBounds = new Rect(0, 0, decor.getWidth(), decor.getHeight());
+        if (!sourceRect.intersect(windowBounds) || sourceRect.isEmpty()) {
+            openViewer(nextItem, captureViewerFrame(previousContainer), requestToken);
+            return;
+        }
+
+        Bitmap frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        try {
+            PixelCopy.request(getWindow(), sourceRect, frame, copyResult -> {
+                if (requestToken != viewerOpenRequestToken) {
+                    if (!frame.isRecycled()) frame.recycle();
+                    return;
+                }
+                if (copyResult == PixelCopy.SUCCESS) {
+                    openViewer(nextItem, frame, requestToken);
+                } else {
+                    if (!frame.isRecycled()) frame.recycle();
+                    openViewer(nextItem, captureViewerFrame(previousContainer), requestToken);
+                }
+            }, uiHandler);
+        } catch (RuntimeException exception) {
+            if (!frame.isRecycled()) frame.recycle();
+            openViewer(nextItem, captureViewerFrame(previousContainer), requestToken);
+        }
+    }
+
+    private Bitmap captureViewerFrame(View view) {
+        if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0) return null;
+        Bitmap frame = null;
+        try {
+            frame = Bitmap.createBitmap(
+                    view.getWidth(), view.getHeight(), Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(frame);
+            view.draw(canvas);
+            return frame;
+        } catch (RuntimeException exception) {
+            if (frame != null && !frame.isRecycled()) frame.recycle();
+            return null;
+        }
+    }
+
+    private void openViewer(
+            WebDavClient.MediaFile item,
+            Bitmap previousFrame,
+            long requestToken) {
+        if (requestToken != viewerOpenRequestToken || item == null) {
+            if (previousFrame != null && !previousFrame.isRecycled()) previousFrame.recycle();
+            return;
+        }
+
+        rememberGalleryState(item.url);
+        currentViewerMediaReady = false;
+        releaseVideoPlayer();
+        clearViewerTransitionOverlay();
+        showingViewer = true;
+        currentViewer = item;
+        currentViewerNeedsTransition = slideshowActive && slideshowTransitionPending;
+        slideshowTransitionPending = false;
+        currentViewerIndex = media.indexOf(item);
+        currentViewerRotation = indexDatabase.getRotation(item.url);
+        viewerToolbarVisible = false;
+        viewerDeleteDialog = null;
+
+        root = newRoot();
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(BuildConfig.IS_MOBILE
+                ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        int toolbarHorizontalPadding = BuildConfig.IS_MOBILE ? 4 : 10;
+        int toolbarVerticalPadding = BuildConfig.IS_MOBILE ? 4 : 6;
+        bar.setPadding(
+                dp(toolbarHorizontalPadding), dp(toolbarVerticalPadding),
+                dp(toolbarHorizontalPadding), dp(toolbarVerticalPadding));
+        bar.setBackgroundColor(PANEL);
+        bar.setVisibility(View.GONE);
+        viewerToolbar = bar;
+
+        LinearLayout headerRow = bar;
+        LinearLayout actionsRow = bar;
+        if (BuildConfig.IS_MOBILE) {
+            headerRow = new LinearLayout(this);
+            headerRow.setGravity(Gravity.CENTER_VERTICAL);
+            bar.addView(headerRow, new LinearLayout.LayoutParams(-1, dp(40)));
+
+            actionsRow = new LinearLayout(this);
+            actionsRow.setGravity(Gravity.CENTER_VERTICAL);
+            bar.addView(actionsRow, new LinearLayout.LayoutParams(-1, dp(40)));
+        }
+
+        viewerBackAction = compactToolbarAction("‹ Назад");
+        headerRow.addView(viewerBackAction);
+        viewerBackAction.setOnClickListener(v -> returnToGallery());
+
+        TextView title = text(item.name, BuildConfig.IS_MOBILE ? 12 : 13, TEXT, true);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+                0, dp(BuildConfig.IS_MOBILE ? 36 : 44), 1f);
+        titleParams.leftMargin = dp(8);
+        titleParams.rightMargin = dp(6);
+        headerRow.addView(title, titleParams);
+
+        viewerRotateAction = compactToolbarAction("↻ 90°");
+        headerRow.addView(viewerRotateAction);
+        viewerRotateAction.setOnClickListener(v -> rotateViewerItem());
+
+        viewerSlideshowAction = compactToolbarAction("▶ Слайд");
+        addViewerToolbarAction(actionsRow, viewerSlideshowAction);
+        viewerSlideshowAction.setOnClickListener(v -> toggleSlideshow());
+        viewerSlideshowAction.setOnLongClickListener(v -> {
+            showSlideshowSpeedDialog();
+            return true;
+        });
+
+        viewerRadioPreviousAction = compactToolbarAction("◀ Радио");
+        addViewerToolbarAction(actionsRow, viewerRadioPreviousAction);
+        viewerRadioPreviousAction.setOnClickListener(v -> changeRadioStation(-1));
+
+        viewerRadioToggleAction = compactToolbarAction("▶ Радио");
+        addViewerToolbarAction(actionsRow, viewerRadioToggleAction);
+        viewerRadioToggleAction.setOnClickListener(v -> toggleRadioPlayback());
+        viewerRadioToggleAction.setOnLongClickListener(v -> {
+            showRadioStationDialog();
+            return true;
+        });
+
+        viewerRadioNextAction = compactToolbarAction("Радио ▶");
+        addViewerToolbarAction(actionsRow, viewerRadioNextAction);
+        viewerRadioNextAction.setOnClickListener(v -> changeRadioStation(1));
+
+        viewerDownloadAction = compactToolbarAction("↓ Скачать");
+        viewerDownloadAction.setContentDescription("Скачать файл в Загрузки");
+        addViewerToolbarAction(actionsRow, viewerDownloadAction);
+        viewerDownloadAction.setOnClickListener(v -> downloadCurrentViewerMedia());
+
+        viewerDeleteAction = compactToolbarAction("Удалить");
+        addViewerToolbarAction(actionsRow, viewerDeleteAction);
+        viewerDeleteAction.setOnClickListener(v -> confirmDeleteViewerItem());
+
+        if (BuildConfig.IS_MOBILE) {
+            page.addView(bar, matchWrap());
+        } else {
+            page.addView(bar);
+        }
+
+        viewerMediaContainer = BuildConfig.IS_MOBILE
+                ? new ViewerGestureFrameLayout(this)
+                : new FrameLayout(this);
+        viewerMediaContainer.setBackgroundColor(Color.BLACK);
+        page.addView(viewerMediaContainer, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        if (item.video) {
+            videoPlayerView = createVideoPlayerView();
+            viewerContent = videoPlayerView;
+            viewerMediaContainer.addView(videoPlayerView,
+                    new FrameLayout.LayoutParams(-1, -1));
+
+            startViewerVideoPlayer(item, 0L, true);
+        } else {
+            ImageView image = new ImageView(this);
+            image.setBackgroundColor(Color.BLACK);
+            image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            image.setFocusable(true);
+            image.setFocusableInTouchMode(true);
+            image.setContentDescription(item.name);
+            image.setOnClickListener(v -> setViewerToolbarVisible(true));
+            viewerContent = image;
+            viewerMediaContainer.addView(image, new FrameLayout.LayoutParams(-1, -1));
+            viewerImageLoad = viewerLoader.submit(() -> {
+                try {
+                    byte[] bytes = client.download(item.url, 32 * 1024 * 1024);
+                    Bitmap bitmap = decodeViewerImage(bytes);
+                    runOnUiThread(() -> {
+                        if (!showingViewer || currentViewer != item || viewerContent != image) return;
+                        viewerImageLoad = null;
+                        if (bitmap != null) {
+                            image.setImageBitmap(bitmap);
+                            applyViewerRotation();
+                        } else {
+                            Toast.makeText(this, "Не удалось декодировать фото: " + item.name,
+                                    Toast.LENGTH_LONG).show();
+                        }
+                        onViewerMediaReady(image);
+                    });
+                } catch (Exception exception) {
+                    boolean confirmedMissing = false;
+                    String errorMessage = exception.getMessage();
+                    if (errorMessage != null && errorMessage.contains("(404)")) {
+                        try {
+                            confirmedMissing = !client.resourceExists(item.url);
+                        } catch (IOException ignored) {
+                            // Keep the original error when the verification request itself fails.
+                        }
+                    }
+                    final boolean resourceMissing = confirmedMissing;
+                    runOnUiThread(() -> {
+                        if (showingViewer && currentViewer == item) {
+                            viewerImageLoad = null;
+                            if (resourceMissing) {
+                                handleMissingViewerItem(item);
+                                return;
+                            }
+                            Toast.makeText(this, "Ошибка загрузки фото: " + exception.getMessage(), Toast.LENGTH_LONG).show();
+                            onViewerMediaFailed();
+                        }
+                    });
+                }
+            });
+        }
+
+        if (previousFrame != null && !previousFrame.isRecycled()) {
+            showViewerTransitionOverlay(previousFrame);
+        }
+        root.addView(page, new LinearLayout.LayoutParams(-1, -1));
+        if (viewerMediaContainer != null) {
+            viewerMediaContainer.post(this::applyViewerRotation);
+        }
+        if (viewerContent != null) viewerContent.requestFocus();
+        updateViewerToolbarActions();
+    }
+
+
+    private void startViewerVideoPlayer(
+            WebDavClient.MediaFile item,
+            long positionMs,
+            boolean playWhenReady) {
+        if (!showingViewer || currentViewer != item || videoPlayerView == null) return;
+
+        currentViewerMediaReady = false;
+        uiHandler.removeCallbacks(slideshowAdvanceRunnable);
+        slideshowScheduledMediaUrl = null;
+
+        ExoPlayer previousPlayer = videoPlayer;
+        videoPlayer = null;
+        videoPlayerView.setPlayer(null);
+        if (previousPlayer != null) {
+            previousPlayer.release();
+        }
+
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Authorization", client.authorizationHeader());
+        headers.put("User-Agent", getMailCloudUserAgent());
+
+        OkHttpClient playbackHttp = new OkHttpClient.Builder()
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
+                .build();
+
+        DataSource.Factory dataSourceFactory = new OkHttpDataSource.Factory(playbackHttp)
+                .setUserAgent(getMailCloudUserAgent())
+                .setDefaultRequestProperties(headers);
+        DefaultMediaSourceFactory mediaSourceFactory =
+                new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory);
+
+        ManualRotationRenderersFactory renderersFactory =
+                new ManualRotationRenderersFactory(this, () -> currentViewerRotation);
+        ExoPlayer player = new ExoPlayer.Builder(this, renderersFactory)
+                .setMediaSourceFactory(mediaSourceFactory)
+                .build();
+        videoPlayer = player;
+        player.setRepeatMode(Player.REPEAT_MODE_OFF);
+
+        player.addListener(new Player.Listener() {
+            @Override
+            public void onRenderedFirstFrame() {
+                if (videoPlayer == player && showingViewer && currentViewer == item
+                        && videoPlayerView != null) {
+                    onViewerMediaReady(videoPlayerView);
+                }
+            }
+
+            @Override
+            public void onVideoSizeChanged(VideoSize videoSize) {
+                if (videoPlayer == player && showingViewer && currentViewer == item
+                        && videoPlayerView != null) {
+                    videoPlayerView.post(MainActivity.this::applyVideoPlayerAspectRatio);
+                }
+            }
+
+            @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                if (videoPlayer == player && playbackState == Player.STATE_ENDED
+                        && showingViewer && currentViewer == item) {
+                    advanceSlideshowAfterVideo();
+                }
+            }
+
+            @Override
+            public void onPlayerError(PlaybackException error) {
+                if (videoPlayer != player || !showingViewer || currentViewer != item) return;
+                if (videoPlayerView != null) {
+                    onViewerMediaFailed();
+                }
+                String detail = error.getMessage();
+                Throwable cause = error.getCause();
+                if (cause != null && cause.getMessage() != null) {
+                    detail = (detail == null ? "" : detail + "\n") + cause.getMessage();
+                }
+                String errorText = (detail == null || detail.trim().isEmpty())
+                        ? "Проверь формат, кодек и доступ к файлу в облаке."
+                        : detail;
+                if (slideshowActive) {
+                    Toast.makeText(MainActivity.this,
+                            "Видео пропущено: " + errorText,
+                            Toast.LENGTH_LONG).show();
+                    advanceSlideshowAfterVideo();
+                } else {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("Не удалось воспроизвести видео")
+                            .setMessage(errorText + "\n\nЕсли файл использует неподдерживаемый кодек, телевизор не сможет его декодировать.")
+                            .setPositiveButton("ОК", null)
+                            .show();
+                }
+            }
+        });
+
+        videoPlayerView.setPlayer(player);
+        player.setMediaItem(MediaItem.fromUri(item.url));
+        if (positionMs > 0L) {
+            player.seekTo(positionMs);
+        }
+        player.setPlayWhenReady(playWhenReady);
+        player.prepare();
+    }
+
+    private PlayerView createVideoPlayerView() {
+        // SurfaceView keeps the decoder on Android TV's efficient direct-output path.
+        // Manual rotation is applied to decoded frames without replacing this view.
+        PlayerView playerView = new PlayerView(this);
+        playerView.setBackgroundColor(Color.TRANSPARENT);
+        playerView.setShutterBackgroundColor(Color.TRANSPARENT);
+        playerView.setUseController(false);
+        playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
+        playerView.setFocusable(true);
+        playerView.setFocusableInTouchMode(true);
+        return playerView;
+    }
+
+    private void applyVideoPlayerAspectRatio() {
+        if (videoPlayer == null || videoPlayerView == null
+                || currentViewer == null || !currentViewer.video) return;
+
+        VideoSize size = videoPlayer.getVideoSize();
+        if (size.width <= 0 || size.height <= 0) return;
+
+        // The custom MediaCodec renderer reports dimensions after hardware rotation.
+        float aspectRatio = (size.width * size.pixelWidthHeightRatio) / size.height;
+
+        AspectRatioFrameLayout contentFrame =
+                videoPlayerView.findViewById(androidx.media3.ui.R.id.exo_content_frame);
+        if (contentFrame != null) {
+            contentFrame.setAspectRatio(aspectRatio);
+        }
+    }
+
+
+    /**
+     * Removes a confirmed stale WebDAV entry from the local index and continues
+     * at the same position in the refreshed page. The cloud file itself is never
+     * modified; a 404 is verified with HEAD/PROPFIND before this method is called.
+     */
+    private void handleMissingViewerItem(WebDavClient.MediaFile missingItem) {
+        if (!showingViewer || currentViewer != missingItem) return;
+
+        if (folderNavigationMode) {
+            cloudFolderMedia.removeIf(item -> item.url.equals(missingItem.url));
+            cloudFolderEntries.removeIf(item -> item.url.equals(missingItem.url));
+            loadCloudFolderMediaPage();
+            if (!media.isEmpty()) {
+                int nextIndex = Math.min(Math.max(0, currentViewerIndex), media.size() - 1);
+                openViewer(media.get(nextIndex));
+            } else {
+                Toast.makeText(this, "Файл удалён из папки. Других файлов нет.",
+                        Toast.LENGTH_SHORT).show();
+                showCalendar();
+            }
+            return;
+        }
+
+        int missingIndex = media.indexOf(missingItem);
+        indexDatabase.removeUrls(Collections.singletonList(missingItem.url));
+        selected.remove(missingItem.url);
+
+        if (missingIndex >= 0) {
+            loadMediaPage();
+            if (!media.isEmpty()) {
+                int nextIndex = Math.min(missingIndex, media.size() - 1);
+                openViewer(media.get(nextIndex));
+                Toast.makeText(this,
+                        "Файл больше не найден в облаке. Перешёл к следующему.",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+        }
+
+        if (navigateAdjacentDay(1) || navigateAdjacentDay(-1)) {
+            Toast.makeText(this,
+                    "Файл больше не найден в облаке. Перешёл к следующему доступному дню.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        Toast.makeText(this,
+                "Файл больше не найден в облаке. Устаревшая запись удалена из индекса.",
+                Toast.LENGTH_LONG).show();
+        galleryFocusUrl = null;
+        stopSlideshow();
+        showCalendar();
+    }
+
+    private void onViewerMediaReady(View view) {
+        if (!showingViewer || currentViewer == null) return;
+        currentViewerMediaReady = true;
+        applyViewerTransitionIfNeeded(view);
+        fadeViewerTransitionOverlay();
+        scheduleSlideshowAdvance();
+    }
+
+    private void onViewerMediaFailed() {
+        if (!showingViewer || currentViewer == null) return;
+        // Keep the previous frame visible on a failed load instead of exposing
+        // the black placeholder. Slideshow can still move past the failed file.
+        currentViewerMediaReady = true;
+        if (slideshowActive && !currentViewer.video) {
+            scheduleSlideshowAdvance();
+        }
+    }
+
+    private void applyViewerTransitionIfNeeded(View view) {
+        // The previous frame overlay now provides the transition. Do not start
+        // old random transforms from a transparent/black starting frame.
+        currentViewerNeedsTransition = false;
+    }
+
+    private void showViewerTransitionOverlay(Bitmap frame) {
+        if (viewerMediaContainer == null || frame == null || frame.isRecycled()) return;
+        ImageView overlay = new ImageView(this);
+        overlay.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        overlay.setImageBitmap(frame);
+        overlay.setFocusable(false);
+        overlay.setClickable(false);
+        viewerMediaContainer.addView(overlay,
+                new FrameLayout.LayoutParams(-1, -1));
+        overlay.bringToFront();
+        viewerTransitionOverlay = overlay;
+    }
+
+    private void fadeViewerTransitionOverlay() {
+        ImageView overlay = viewerTransitionOverlay;
+        if (overlay == null) return;
+
+        overlay.animate().cancel();
+        overlay.animate()
+                .alpha(0f)
+                .setDuration(320L)
+                .withEndAction(() -> removeViewerTransitionOverlay(overlay))
+                .start();
+    }
+
+    private void clearViewerTransitionOverlay() {
+        ImageView overlay = viewerTransitionOverlay;
+        if (overlay != null) {
+            removeViewerTransitionOverlay(overlay);
+        }
+    }
+
+    private void removeViewerTransitionOverlay(ImageView overlay) {
+        if (overlay == null) return;
+        overlay.animate().cancel();
+        if (viewerTransitionOverlay == overlay) viewerTransitionOverlay = null;
+        android.graphics.drawable.Drawable drawable = overlay.getDrawable();
+        overlay.setImageDrawable(null);
+        if (overlay.getParent() instanceof FrameLayout) {
+            ((FrameLayout) overlay.getParent()).removeView(overlay);
+        }
+        if (drawable instanceof BitmapDrawable) {
+            Bitmap bitmap = ((BitmapDrawable) drawable).getBitmap();
+            if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+        }
+    }
+
+    private void rotateViewerItem() {
+        if (!showingViewer || currentViewer == null) return;
+        currentViewerRotation = (currentViewerRotation + 90) % 360;
+        indexDatabase.setRotation(currentViewer.url, currentViewerRotation);
+        if (currentViewer.video) {
+            long positionMs = videoPlayer != null ? videoPlayer.getCurrentPosition() : 0L;
+            boolean playWhenReady = videoPlayer != null && videoPlayer.getPlayWhenReady();
+            startViewerVideoPlayer(currentViewer, positionMs, playWhenReady);
+        } else {
+            applyViewerRotation();
+        }
+        Toast.makeText(this, "Поворот: " + currentViewerRotation + "°", Toast.LENGTH_SHORT).show();
+    }
+
+    private void applyViewerRotation() {
+        if (viewerMediaContainer == null || viewerContent == null
+                || (currentViewer != null && currentViewer.video)) return;
+        int containerWidth = viewerMediaContainer.getWidth();
+        int containerHeight = viewerMediaContainer.getHeight();
+        if (containerWidth <= 0 || containerHeight <= 0) return;
+
+        boolean quarterTurn = currentViewerRotation % 180 != 0;
+        int childWidth = quarterTurn ? containerHeight : containerWidth;
+        int childHeight = quarterTurn ? containerWidth : containerHeight;
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                childWidth, childHeight, Gravity.CENTER);
+        viewerContent.setLayoutParams(params);
+        viewerContent.setRotation(currentViewerRotation);
+    }
+
+    private void clearViewerReferences() {
+        clearViewerTransitionOverlay();
+        viewerToolbar = null;
+        viewerContent = null;
+        viewerBackAction = null;
+        viewerRotateAction = null;
+        viewerSlideshowAction = null;
+        viewerRadioPreviousAction = null;
+        viewerRadioToggleAction = null;
+        viewerRadioNextAction = null;
+        viewerDownloadAction = null;
+        viewerDeleteAction = null;
+        viewerMediaContainer = null;
+        currentViewerNeedsTransition = false;
+        currentViewerRotation = 0;
+        viewerToolbarVisible = false;
+        currentViewer = null;
+        currentViewerIndex = -1;
+        viewerDeleteDialog = null;
+    }
+
+    private void setViewerToolbarVisible(boolean visible) {
+        if (!showingViewer || viewerToolbar == null) return;
+        viewerToolbarVisible = visible;
+        viewerToolbar.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (visible && viewerBackAction != null) {
+            viewerBackAction.requestFocus();
+        } else if (viewerContent != null) {
+            viewerContent.requestFocus();
+        }
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        int action = event.getAction();
-        int kc = event.getKeyCode();
+        int keyCode = event.getKeyCode();
+        boolean radioPlayKey = keyCode == KeyEvent.KEYCODE_DPAD_CENTER
+                || keyCode == KeyEvent.KEYCODE_ENTER
+                || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
 
-        if (action == KeyEvent.ACTION_DOWN) {
-            switch (kc) {
-                case KeyEvent.KEYCODE_DPAD_LEFT:
-                    swipe(-1);
-                    return true;
-                case KeyEvent.KEYCODE_DPAD_RIGHT:
-                    swipe(1);
-                    return true;
+        if (showingViewer && slideshowKeyPressed && radioPlayKey) {
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                uiHandler.removeCallbacks(slideshowLongPressRunnable);
+                boolean wasLongPress = slideshowLongPressTriggered;
+                slideshowKeyPressed = false;
+                slideshowLongPressTriggered = false;
+                if (!wasLongPress) toggleSlideshow();
+            }
+            return true;
+        }
+
+        if (showingViewer && radioKeyPressed && radioPlayKey) {
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                uiHandler.removeCallbacks(radioLongPressRunnable);
+                boolean wasLongPress = radioLongPressTriggered;
+                radioKeyPressed = false;
+                radioLongPressTriggered = false;
+                if (!wasLongPress) toggleRadioPlayback();
+            }
+            return true;
+        }
+
+        if (showingViewer && slideshowSpeedDialog != null && slideshowSpeedDialog.isShowing()) {
+            return super.dispatchKeyEvent(event);
+        }
+        if (showingViewer && radioStationDialog != null && radioStationDialog.isShowing()) {
+            return super.dispatchKeyEvent(event);
+        }
+        if (showingViewer && viewerDeleteDialog != null && viewerDeleteDialog.isShowing()) {
+            return super.dispatchKeyEvent(event);
+        }
+
+        if (showingViewer && viewerToolbarVisible
+                && viewerSlideshowAction != null
+                && viewerSlideshowAction.isFocused()
+                && radioPlayKey
+                && event.getAction() == KeyEvent.ACTION_DOWN
+                && event.getRepeatCount() == 0
+                && !slideshowKeyPressed) {
+            slideshowKeyPressed = true;
+            slideshowLongPressTriggered = false;
+            uiHandler.removeCallbacks(slideshowLongPressRunnable);
+            uiHandler.postDelayed(slideshowLongPressRunnable, RADIO_LONG_PRESS_MS);
+            return true;
+        }
+
+        if (showingViewer && viewerToolbarVisible
+                && viewerRadioToggleAction != null
+                && viewerRadioToggleAction.isFocused()
+                && radioPlayKey
+                && event.getAction() == KeyEvent.ACTION_DOWN) {
+            radioKeyPressed = true;
+            radioLongPressTriggered = false;
+            uiHandler.removeCallbacks(radioLongPressRunnable);
+            uiHandler.postDelayed(radioLongPressRunnable, RADIO_LONG_PRESS_MS);
+            return true;
+        }
+
+        if (showingViewer && event.getAction() == KeyEvent.ACTION_DOWN) {
+            boolean toolbarHasFocus = viewerToolbarVisible
+                    && viewerToolbar != null
+                    && viewerToolbar.hasFocus();
+            switch (event.getKeyCode()) {
                 case KeyEvent.KEYCODE_DPAD_UP:
-                    startScroll(-SCROLL_STEP);
+                    if (event.getRepeatCount() == 0) {
+                        handleViewerRemoteAction(KeyEvent.KEYCODE_DPAD_UP);
+                    }
                     return true;
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                    if (!toolbarHasFocus) {
+                        if (event.getRepeatCount() == 0) {
+                            handleViewerRemoteAction(KeyEvent.KEYCODE_DPAD_LEFT);
+                        }
+                        return true;
+                    }
+                    break;
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    if (!toolbarHasFocus) {
+                        if (event.getRepeatCount() == 0) {
+                            handleViewerRemoteAction(KeyEvent.KEYCODE_DPAD_RIGHT);
+                        }
+                        return true;
+                    }
+                    break;
                 case KeyEvent.KEYCODE_DPAD_DOWN:
-                    startScroll(SCROLL_STEP);
+                    if (event.getRepeatCount() == 0) {
+                        handleViewerRemoteAction(KeyEvent.KEYCODE_DPAD_DOWN);
+                    }
                     return true;
                 case KeyEvent.KEYCODE_DPAD_CENTER:
                 case KeyEvent.KEYCODE_ENTER:
                 case KeyEvent.KEYCODE_NUMPAD_ENTER:
-                    clickFocused();
-                    return true;
-                case KeyEvent.KEYCODE_MENU:
-                    toggleButtons();
-                    return true;
-                case KeyEvent.KEYCODE_BACK:
-                    handleBack();
-                    return true;
-                default:
-                    if (isMedia(kc)) {
-                        web.dispatchKeyEvent(event);
+                    if (!toolbarHasFocus) {
+                        if (videoPlayer != null) {
+                            if (videoPlayer.isPlaying()) videoPlayer.pause();
+                            else videoPlayer.play();
+                        } else {
+                            setViewerToolbarVisible(true);
+                        }
                         return true;
                     }
-            }
-        } else if (action == KeyEvent.ACTION_UP) {
-            if (kc == KeyEvent.KEYCODE_DPAD_UP || kc == KeyEvent.KEYCODE_DPAD_DOWN) {
-                stopScroll();
-                return true;
-            }
-            if (isMedia(kc)) {
-                web.dispatchKeyEvent(event);
-                return true;
+                    break;
             }
         }
-
         return super.dispatchKeyEvent(event);
     }
 
-    private void handleBack() {
-        web.evaluateJavascript("window.__tvEscape&&window.__tvEscape()", null);
-        if (web != null && web.canGoBack()) {
-            web.goBack();
-        } else {
-            finish();
+    private void navigateViewer(int direction) {
+        if (!showingViewer || currentViewer == null || currentViewerIndex < 0) return;
+
+        int target = currentViewerIndex + direction;
+        if (target >= 0 && target < media.size()) {
+            openViewer(media.get(target));
+            return;
         }
-    }
 
-    private void toggleButtons() {
-        buttonsVisible = !buttonsVisible;
-        int v = buttonsVisible ? View.VISIBLE : View.INVISIBLE;
-        btnLeft.setVisibility(v);
-        btnRight.setVisibility(v);
-    }
-
-    private void startScroll(int step) {
-        stopScroll();
-        scrollRunnable = new Runnable() {
-            @Override
-            public void run() {
-                if (web != null) {
-                    web.evaluateJavascript("window.scrollBy(0," + step + ")", null);
-                    handler.postDelayed(this, SCROLL_REPEAT_DELAY);
+        if (folderNavigationMode) {
+            if (direction > 0 && hasMoreMedia) {
+                mediaPage++;
+                loadCloudFolderMediaPage();
+                if (!media.isEmpty()) {
+                    openViewer(media.get(0));
+                    return;
+                }
+            } else if (direction < 0 && mediaPage > 0) {
+                mediaPage--;
+                loadCloudFolderMediaPage();
+                if (!media.isEmpty()) {
+                    openViewer(media.get(media.size() - 1));
+                    return;
                 }
             }
-        };
-        handler.post(scrollRunnable);
+            Toast.makeText(this,
+                    direction > 0 ? "В папке больше нет файлов." : "Это самый новый файл в папке.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        if (direction > 0 && hasMoreMedia) {
+            mediaPage++;
+            loadMediaPage();
+            if (!media.isEmpty()) {
+                // Pages are oldest-first, so the first item is the next one.
+                openViewer(media.get(0));
+                return;
+            }
+        } else if (direction < 0 && mediaPage > 0) {
+            mediaPage--;
+            loadMediaPage();
+            if (!media.isEmpty()) {
+                // Going backwards enters the previous page at its latest item.
+                openViewer(media.get(media.size() - 1));
+                return;
+            }
+        }
+
+        if (navigateAdjacentDay(direction)) return;
+
+        String boundaryMessage;
+        if (sameDayYearsMode) {
+            boundaryMessage = direction > 0
+                    ? "Нет более поздних лет с файлами за " + sameDayDay + " "
+                            + monthName(sameDayMonth) + "."
+                    : "Нет более ранних лет с файлами за " + sameDayDay + " "
+                            + monthName(sameDayMonth) + ".";
+        } else {
+            boundaryMessage = direction > 0
+                    ? "Нет более новых дней с медиа."
+                    : "Нет более ранних дней с медиа.";
+        }
+        Toast.makeText(this, boundaryMessage, Toast.LENGTH_SHORT).show();
     }
 
-    private void stopScroll() {
-        if (scrollRunnable != null) {
-            handler.removeCallbacks(scrollRunnable);
-            scrollRunnable = null;
+    private boolean navigateAdjacentDay(int direction) {
+        return navigateAdjacentDay(direction, false);
+    }
+
+    private boolean navigateAdjacentDay(int direction, boolean slideshowTransition) {
+        if (level != 3 || selectedYear <= 0 || selectedMonth <= 0 || selectedDay <= 0) {
+            return false;
+        }
+
+        if (sameDayYearsMode) {
+            return navigateAdjacentSameDayYear(direction, slideshowTransition);
+        }
+
+        // Use the same local calendar-day key as the calendar and gallery SQL.
+        // Forward opens the nearest newer day; backward opens the nearest older day.
+        boolean older = direction < 0;
+        long adjacentTimestamp = indexDatabase.getAdjacentDayTimestamp(
+                selectedYear, selectedMonth, selectedDay, filter, older);
+        if (adjacentTimestamp <= 0L) return false;
+
+        Calendar adjacent = Calendar.getInstance();
+        adjacent.setTimeInMillis(adjacentTimestamp);
+        selectedYear = adjacent.get(Calendar.YEAR);
+        selectedMonth = adjacent.get(Calendar.MONTH) + 1;
+        selectedDay = adjacent.get(Calendar.DAY_OF_MONTH);
+        level = 3;
+        mediaPage = 0;
+        loadMediaPage();
+
+        if (media.isEmpty()) return false;
+        // Forward opens the first (oldest) item of the next day. Backward opens
+        // the last (newest) item of the previous day to preserve time direction.
+        slideshowTransitionPending = slideshowTransition && slideshowActive;
+        WebDavClient.MediaFile boundaryItem = direction > 0
+                ? media.get(0) : media.get(media.size() - 1);
+        openViewer(boundaryItem);
+        return true;
+    }
+
+    private boolean navigateAdjacentSameDayYear(int direction, boolean slideshowTransition) {
+        if (sameDayMonth <= 0 || sameDayDay <= 0 || selectedYear <= 0) return false;
+
+        int adjacentYear = indexDatabase.getAdjacentSameDayYear(
+                sameDayMonth, sameDayDay, selectedYear, filter, direction < 0);
+        if (adjacentYear <= 0) return false;
+
+        selectedYear = adjacentYear;
+        selectedMonth = sameDayMonth;
+        selectedDay = sameDayDay;
+        level = 3;
+        mediaPage = 0;
+        loadMediaPage();
+        if (media.isEmpty()) return false;
+
+        // Files within each date are ordered oldest-first. Moving forward starts
+        // at the first file of the next matching year; moving backward at its last.
+        slideshowTransitionPending = slideshowTransition && slideshowActive;
+        WebDavClient.MediaFile boundaryItem = direction > 0
+                ? media.get(0) : media.get(media.size() - 1);
+        openViewer(boundaryItem);
+        return true;
+    }
+
+    private void confirmDeleteViewerItem() {
+        if (!showingViewer || currentViewer == null
+                || (viewerDeleteDialog != null && viewerDeleteDialog.isShowing())) return;
+
+        WebDavClient.MediaFile item = currentViewer;
+        boolean[] accepted = {false};
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Удалить файл?")
+                .setMessage("Удалить «" + item.name + "» из облака Mail.ru?")
+                .setPositiveButton("ОК", (dialogInterface, which) -> {
+                    accepted[0] = true;
+                    deleteFiles(Collections.singletonList(item.url));
+                })
+                .setNegativeButton("Отмена", null)
+                .create();
+        viewerDeleteDialog = dialog;
+        dialog.setOnShowListener(ignored -> {
+            Button ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            Button cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+            if (ok != null) {
+                ok.setFocusable(true);
+                ok.setFocusableInTouchMode(true);
+                applyFocusStyle(ok, 0xFF35465F, 0xFF315783, 8);
+                GradientDrawable selectedButton = new GradientDrawable();
+                selectedButton.setColor(0xFF315783);
+                selectedButton.setCornerRadius(dp(8));
+                selectedButton.setStroke(dp(3), 0xFFB8DCFF);
+                ok.setBackground(selectedButton);
+                ok.setTextColor(TEXT);
+                ok.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                ok.setElevation(dp(4));
+                ok.post(ok::requestFocus);
+            }
+            if (cancel != null) {
+                applyFocusStyle(cancel, 0xFF35465F, 0xFF315783, 8);
+            }
+        });
+        dialog.setOnDismissListener(ignored -> {
+            if (viewerDeleteDialog == dialog) viewerDeleteDialog = null;
+            if (!accepted[0] && showingViewer && viewerContent != null) {
+                viewerContent.requestFocus();
+            }
+        });
+        dialog.show();
+    }
+
+    private Bitmap loadVideoThumbnail(String videoUrl) {
+        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Authorization", client.authorizationHeader());
+        headers.put("User-Agent", getMailCloudUserAgent());
+        try {
+            // MediaMetadataRetriever requests the video with the same WebDAV credentials
+            // and extracts a real sync frame. Do not feed an MP4/MKV container to BitmapFactory.
+            retriever.setDataSource(videoUrl, headers);
+            Bitmap frame = retriever.getScaledFrameAtTime(
+                    1_000_000L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    640,
+                    360);
+            if (frame == null) {
+                frame = retriever.getScaledFrameAtTime(
+                        0L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        640,
+                        360);
+            }
+            return frame;
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            try {
+                retriever.release();
+            } catch (Exception ignored) { }
         }
     }
 
-    private static boolean isMedia(int keyCode) {
-        for (int k : MEDIA_KEYS) {
-            if (k == keyCode) return true;
+    private void releaseVideoPlayer() {
+        if (videoPlayerView != null) {
+            videoPlayerView.setPlayer(null);
+            videoPlayerView = null;
         }
-        return false;
+        if (videoPlayer != null) {
+            videoPlayer.release();
+            videoPlayer = null;
+        }
+    }
+
+    private void toggleSelected(WebDavClient.MediaFile item) {
+        if (selected.contains(item.url)) selected.remove(item.url);
+        else selected.add(item.url);
+    }
+
+    private void downloadSelectedMedia() {
+        if (selected.isEmpty()) return;
+        ArrayList<WebDavClient.MediaFile> files;
+        if (folderNavigationMode) {
+            files = new ArrayList<>();
+            for (WebDavClient.MediaFile item : cloudFolderMedia) {
+                if (selected.contains(item.url)) files.add(item);
+            }
+        } else {
+            files = indexDatabase.loadFilesByUrls(new ArrayList<>(selected));
+        }
+        if (files.isEmpty()) {
+            Toast.makeText(this, "Не удалось найти выбранные файлы в текущем списке.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        downloadMediaFiles(files);
+    }
+
+    private void downloadCurrentViewerMedia() {
+        if (!showingViewer || currentViewer == null) return;
+        downloadMediaFiles(Collections.singletonList(currentViewer));
+    }
+
+    private void downloadMediaFiles(List<WebDavClient.MediaFile> files) {
+        if (files == null || files.isEmpty()) return;
+        if (downloadInProgress) {
+            Toast.makeText(this, "Скачивание уже выполняется.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        ArrayList<WebDavClient.MediaFile> copy = new ArrayList<>(files);
+        downloadInProgress = true;
+        Toast.makeText(this, "Скачиваю: " + copy.size() + " файл(ов)…", Toast.LENGTH_SHORT).show();
+        worker.execute(() -> {
+            int saved = 0;
+            ArrayList<String> errors = new ArrayList<>();
+            for (WebDavClient.MediaFile item : copy) {
+                try {
+                    saveMediaToDownloads(item);
+                    saved++;
+                } catch (Exception exception) {
+                    String message = exception.getMessage();
+                    errors.add(item.name + ": " +
+                            (message == null || message.trim().isEmpty() ? "ошибка скачивания" : message));
+                }
+            }
+
+            final int savedCount = saved;
+            final int totalCount = copy.size();
+            final ArrayList<String> failures = errors;
+            runOnUiThread(() -> {
+                downloadInProgress = false;
+                if (isFinishing()) return;
+                if (failures.isEmpty()) {
+                    Toast.makeText(this,
+                            "Сохранено в Загрузки/MailCloud: " + savedCount,
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    String detail = failures.get(0);
+                    if (failures.size() > 1) detail += "\nИ ещё ошибок: " + (failures.size() - 1);
+                    Toast.makeText(this,
+                            "Скачано: " + savedCount + " из " + totalCount + ". " + detail,
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        });
+    }
+
+    private void saveMediaToDownloads(WebDavClient.MediaFile item) throws IOException {
+        String displayName = item.name == null ? "MailCloud-file" : item.name.trim();
+        displayName = displayName.replace("/", "_").replace("\\", "_");
+        if (displayName.isEmpty()) displayName = "MailCloud-file";
+        String mimeType = getMediaMimeType(displayName, item.video);
+
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+        values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH,
+                Environment.DIRECTORY_DOWNLOADS + "/MailCloud");
+        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+        Uri destination = getContentResolver().insert(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        if (destination == null) throw new IOException("Android не создал файл в папке Загрузки");
+
+        boolean completed = false;
+        try {
+            OutputStream output = getContentResolver().openOutputStream(destination, "w");
+            if (output == null) throw new IOException("Не удалось открыть файл для записи");
+            try (OutputStream stream = output) {
+                client.downloadTo(item.url, stream, null);
+            }
+
+            ContentValues ready = new ContentValues();
+            ready.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            getContentResolver().update(destination, ready, null, null);
+            completed = true;
+        } finally {
+            if (!completed) getContentResolver().delete(destination, null, null);
+        }
+    }
+
+    private String getMediaMimeType(String name, boolean video) {
+        int dot = name.lastIndexOf('.');
+        if (dot >= 0 && dot < name.length() - 1) {
+            String extension = name.substring(dot + 1).toLowerCase(Locale.ROOT);
+            String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+            if (mime != null) return mime;
+        }
+        return video ? "video/mp4" : "image/jpeg";
+    }
+
+    private void showSettingsDialog() {
+        ArrayList<String> actions = new ArrayList<>();
+        actions.add("Поиск дублей");
+        actions.add("Проверить обновления приложения");
+        actions.add("Обновить список");
+
+        // Date tools stay available in both calendar and cloud-folder modes.
+        // When nothing is selected, an opened viewer item is used as the target.
+        actions.add("Установить дату съёмки из даты создания файла");
+        actions.add("Изменить год, месяц и день вручную");
+
+        new AlertDialog.Builder(this)
+                .setTitle("Настройки")
+                .setItems(actions.toArray(new String[0]), (dialog, which) -> {
+                    if (which == 0) {
+                        startDuplicateSearch();
+                        return;
+                    }
+                    if (which == 1) {
+                        checkForAppUpdate();
+                        return;
+                    }
+                    if (which == 2) {
+                        if (folderNavigationMode) refreshCurrentCloudFolder();
+                        else startRefresh();
+                        return;
+                    }
+                    ArrayList<WebDavClient.MediaFile> targets = getDateEditTargets();
+                    if (targets.isEmpty()) {
+                        Toast.makeText(this,
+                                "Открой фотографию или выдели одну либо несколько фотографий.",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    if (which == 3) confirmDateUpdate(targets, true, 0L);
+                    else if (which == 4) showManualCaptureDatePicker(targets);
+                })
+                .setNegativeButton("Закрыть", null)
+                .show();
+    }
+
+    private ArrayList<WebDavClient.MediaFile> getDateEditTargets() {
+        if (!selected.isEmpty()) {
+            if (folderNavigationMode) {
+                ArrayList<WebDavClient.MediaFile> targets = new ArrayList<>();
+                for (WebDavClient.MediaFile item : cloudFolderMedia) {
+                    if (selected.contains(item.url)) targets.add(item);
+                }
+                return targets;
+            }
+            return indexDatabase.loadFilesByUrls(new ArrayList<>(selected));
+        }
+        if (showingViewer && currentViewer != null) {
+            return new ArrayList<>(Collections.singletonList(currentViewer));
+        }
+        return new ArrayList<>();
+    }
+
+    private void showManualCaptureDatePicker(List<WebDavClient.MediaFile> targets) {
+        Calendar initial = Calendar.getInstance();
+        // Missing capture date is epoch zero. Default to 01.10.2026, not 01.01.1970.
+        long savedCaptureDate = targets.get(0).dateTaken;
+        if (savedCaptureDate > 86400000L) {
+            initial.setTimeInMillis(savedCaptureDate);
+        } else {
+            initial.set(2026, Calendar.OCTOBER, 1, 12, 0, 0);
+            initial.set(Calendar.MILLISECOND, 0);
+        }
+
+        DatePickerDialog picker = new DatePickerDialog(this,
+                (view, year, month, dayOfMonth) -> {
+                    Calendar chosen = Calendar.getInstance();
+                    chosen.set(year, month, dayOfMonth, 12, 0, 0);
+                    chosen.set(Calendar.MILLISECOND, 0);
+                    confirmDateUpdate(targets, false, chosen.getTimeInMillis());
+                },
+                initial.get(Calendar.YEAR),
+                initial.get(Calendar.MONTH),
+                initial.get(Calendar.DAY_OF_MONTH));
+        picker.setTitle("Дата съёмки");
+        picker.show();
+    }
+
+    private void confirmDateUpdate(List<WebDavClient.MediaFile> targets,
+                                   boolean useCreationDate, long manualDate) {
+        int writable = 0;
+        int skipped = 0;
+        WebDavClient.MediaFile onlyPhoto = null;
+        for (WebDavClient.MediaFile item : targets) {
+            if (supportsExifWrite(item)) {
+                writable++;
+                onlyPhoto = item;
+            } else {
+                skipped++;
+            }
+        }
+        if (writable == 0) {
+            Toast.makeText(this,
+                    "Поддерживаются JPEG, PNG и WebP. Видео и другие форматы пропускаются.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        String message;
+        if (useCreationDate) {
+            message = "Установить дату создания файла как дату съёмки в EXIF для " +
+                    writable + " фотографий?";
+        } else {
+            String newDate = formatDisplayDate(manualDate);
+            if (writable == 1) {
+                String oldDate = onlyPhoto == null ? "01.01.1970" :
+                        formatDisplayDate(onlyPhoto.dateTaken);
+                message = "Меняем дату съёмки с " + oldDate + " на " + newDate + "?";
+            } else {
+                message = "Меняем дату съёмки у " + writable + " фотографий на " +
+                        newDate + "?\nВремя каждой фотографии будет сохранено.";
+            }
+        }
+        if (skipped > 0) message += "\nПропускаемые файлы: " + skipped +
+                " (видео и неподдерживаемые форматы).";
+
+        new AlertDialog.Builder(this)
+                .setTitle(useCreationDate ? "Дата создания файла" : "Изменение даты")
+                .setMessage(message)
+                .setNegativeButton("Нет", null)
+                .setPositiveButton("Да", (dialog, which) ->
+                        runCaptureDateUpdate(new ArrayList<>(targets), useCreationDate, manualDate))
+                .show();
+    }
+
+    private boolean supportsExifWrite(WebDavClient.MediaFile item) {
+        if (item == null || item.video || item.name == null) return false;
+        String lower = item.name.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                || lower.endsWith(".png") || lower.endsWith(".webp");
+    }
+
+    private void runCaptureDateUpdate(List<WebDavClient.MediaFile> targets,
+                                      boolean useCreationDate, long manualDate) {
+        if (!maintenanceActive.compareAndSet(false, true)) {
+            Toast.makeText(this, "Другая операция с файлами уже выполняется.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        maintenanceCancelRequested = false;
+        maintenanceCancellation = new WebDavClient.CancellationToken();
+        showMaintenanceProgress("Изменение даты съёмки", targets.size());
+
+        mediaMaintenanceWorker.execute(() -> {
+            int changed = 0;
+            int skipped = 0;
+            int failed = 0;
+            String firstError = null;
+            String firstSkip = null;
+            int processed = 0;
+            for (WebDavClient.MediaFile item : targets) {
+                if (maintenanceCancelRequested || Thread.currentThread().isInterrupted()) break;
+                processed++;
+                if (!supportsExifWrite(item)) {
+                    skipped++;
+                    continue;
+                }
+                try {
+                    DateUpdateOutcome outcome = updateExifDate(item, useCreationDate, manualDate);
+                    if (outcome.changed) changed++;
+                    else if (outcome.skipped) {
+                        skipped++;
+                        if (firstSkip == null) firstSkip = outcome.error;
+                    } else {
+                        failed++;
+                        if (firstError == null) firstError = outcome.error;
+                    }
+                } catch (Exception exception) {
+                    failed++;
+                    if (firstError == null) firstError = exception.getMessage();
+                }
+                updateMaintenanceProgress(processed, targets.size(),
+                        "Изменено: " + changed + " • пропущено: " + skipped + " • ошибок: " + failed);
+            }
+
+            final int changedCount = changed;
+            final int skippedCount = skipped;
+            final int failedCount = failed;
+            final String error = firstError;
+            final String skip = firstSkip;
+            final boolean cancelled = maintenanceCancelRequested;
+            runOnUiThread(() -> {
+                finishMaintenanceOperation();
+                selected.clear();
+                if (!isFinishing()) {
+                    if (folderNavigationMode) refreshCurrentCloudFolder();
+                    else showCalendar();
+                }
+                String result = "Изменено: " + changedCount +
+                        "\nПропущено: " + skippedCount +
+                        "\nОшибок: " + failedCount;
+                if (cancelled) result += "\nОперация остановлена пользователем.";
+                if (skip != null && !skip.trim().isEmpty()) result += "\n\nПричина пропуска: " + skip;
+                if (error != null && !error.trim().isEmpty()) result += "\n\nПервая ошибка: " + error;
+                if (!isFinishing()) {
+                    new AlertDialog.Builder(this)
+                            .setTitle("Обработка даты съёмки")
+                            .setMessage(result)
+                            .setPositiveButton("ОК", null)
+                            .show();
+                }
+            });
+        });
+    }
+
+    private DateUpdateOutcome updateExifDate(WebDavClient.MediaFile item,
+                                              boolean useCreationDate, long manualDate)
+            throws IOException {
+        WebDavClient.RemoteMetadata remote = client.getRemoteMetadata(item.url);
+        if (useCreationDate && remote.createdAt <= 0L) {
+            return new DateUpdateOutcome(false, true,
+                    "Mail.ru не сообщил DAV:creationdate для " + item.name);
+        }
+
+        String lower = item.name.toLowerCase(Locale.ROOT);
+        int dot = lower.lastIndexOf('.');
+        String extension = dot >= 0 ? lower.substring(dot) : ".jpg";
+        File temp = File.createTempFile("mailcloud-exif-", extension, getCacheDir());
+        try {
+            try (FileOutputStream output = new FileOutputStream(temp)) {
+                client.downloadTo(item.url, output, null);
+            }
+
+            ExifInterface exif = new ExifInterface(temp.getAbsolutePath());
+            String oldDate = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL);
+            long fallbackTime = item.dateTaken > 0L ? item.dateTaken :
+                    (remote.createdAt > 0L ? remote.createdAt : remote.modifiedAt);
+            long targetTimestamp = useCreationDate
+                    ? remote.createdAt
+                    : mergeManualDate(manualDate, oldDate, fallbackTime);
+            if (targetTimestamp <= 0L) {
+                return new DateUpdateOutcome(false, true,
+                        "Не удалось определить целевую дату: " + item.name);
+            }
+
+            String newExifDate = formatExifDate(targetTimestamp);
+            if (newExifDate.equals(oldDate)) {
+                indexDatabase.updateCaptureMetadata(item.url, targetTimestamp, item.size,
+                        remote.modifiedAt);
+                return new DateUpdateOutcome(false, true, null);
+            }
+
+            exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, newExifDate);
+            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, newExifDate);
+            exif.setAttribute(ExifInterface.TAG_DATETIME, newExifDate);
+            String offset = new SimpleDateFormat("XXX", Locale.US)
+                    .format(new java.util.Date(targetTimestamp));
+            exif.setAttribute("OffsetTimeOriginal", offset);
+            exif.setAttribute("OffsetTimeDigitized", offset);
+            exif.setAttribute("OffsetTime", offset);
+            exif.saveAttributes();
+
+            ExifInterface verification = new ExifInterface(temp.getAbsolutePath());
+            String verified = verification.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL);
+            if (!newExifDate.equals(verified)) {
+                throw new IOException("Не удалось проверить сохранённую дату EXIF: " + item.name);
+            }
+
+            client.replaceFile(item.url, temp, remote);
+            indexDatabase.updateCaptureMetadata(item.url, targetTimestamp, temp.length(),
+                    System.currentTimeMillis());
+            return new DateUpdateOutcome(true, false, null);
+        } finally {
+            // Upload only after the new EXIF has been saved and verified.
+            //noinspection ResultOfMethodCallIgnored
+            temp.delete();
+        }
+    }
+
+    private long mergeManualDate(long selectedDay, String originalExifDate, long fallbackTimestamp) {
+        Calendar target = Calendar.getInstance();
+        target.setTimeInMillis(selectedDay);
+        Calendar timeSource = Calendar.getInstance();
+        long sourceTimestamp = parseExifDate(originalExifDate);
+        if (sourceTimestamp <= 0L) sourceTimestamp = fallbackTimestamp;
+        if (sourceTimestamp > 0L) timeSource.setTimeInMillis(sourceTimestamp);
+        else timeSource.set(1970, Calendar.JANUARY, 1, 0, 0, 0);
+
+        target.set(Calendar.HOUR_OF_DAY, timeSource.get(Calendar.HOUR_OF_DAY));
+        target.set(Calendar.MINUTE, timeSource.get(Calendar.MINUTE));
+        target.set(Calendar.SECOND, timeSource.get(Calendar.SECOND));
+        target.set(Calendar.MILLISECOND, 0);
+        return target.getTimeInMillis();
+    }
+
+    private long parseExifDate(String value) {
+        if (value == null || value.trim().isEmpty()) return 0L;
+        SimpleDateFormat format = new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US);
+        format.setLenient(false);
+        try {
+            java.util.Date parsed = format.parse(value.trim());
+            return parsed == null ? 0L : parsed.getTime();
+        } catch (ParseException ignored) {
+            return 0L;
+        }
+    }
+
+    private String formatExifDate(long timestamp) {
+        return new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US)
+                .format(new java.util.Date(timestamp));
+    }
+
+    private String formatDisplayDate(long timestamp) {
+        if (timestamp <= 0L) return "01.01.1970";
+        return new SimpleDateFormat("dd.MM.yyyy", Locale.getDefault())
+                .format(new java.util.Date(timestamp));
+    }
+
+    private void showMaintenanceProgress(String title, int max) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            dismissMaintenanceProgress();
+            ProgressDialog dialog = new ProgressDialog(this);
+            dialog.setTitle(title);
+            dialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+            dialog.setIndeterminate(max <= 0);
+            if (max > 0) dialog.setMax(max);
+            dialog.setProgress(0);
+            dialog.setCancelable(false);
+            dialog.setButton(DialogInterface.BUTTON_NEGATIVE, "Отмена",
+                    (opened, which) -> {
+                        maintenanceCancelRequested = true;
+                        WebDavClient.CancellationToken token = maintenanceCancellation;
+                        if (token != null) token.cancel();
+                    });
+            maintenanceProgressDialog = dialog;
+            dialog.show();
+        });
+    }
+
+    private void updateMaintenanceProgress(int current, int max, String message) {
+        runOnUiThread(() -> {
+            if (maintenanceProgressDialog == null || !maintenanceProgressDialog.isShowing()) return;
+            maintenanceProgressDialog.setIndeterminate(false);
+            maintenanceProgressDialog.setMax(Math.max(1, max));
+            maintenanceProgressDialog.setProgress(Math.min(current, Math.max(1, max)));
+            maintenanceProgressDialog.setMessage(message);
+        });
+    }
+
+    private void dismissMaintenanceProgress() {
+        if (maintenanceProgressDialog != null) {
+            if (maintenanceProgressDialog.isShowing()) maintenanceProgressDialog.dismiss();
+            maintenanceProgressDialog = null;
+        }
+    }
+
+    private void finishMaintenanceOperation() {
+        maintenanceActive.set(false);
+        maintenanceCancellation = null;
+        dismissMaintenanceProgress();
+    }
+
+    private void confirmDelete(List<String> urls) {
+        if (urls == null || urls.isEmpty()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Удалить файлы?")
+                .setMessage("Будет удалено: " + urls.size() + ". Файлы будут удалены из облака Mail.ru.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Удалить", (dialog, which) -> deleteFiles(urls))
+                .show();
+    }
+
+    private void startDuplicateSearch() {
+        if (client == null || indexDatabase == null) {
+            Toast.makeText(this, "Сначала подключись к облаку Mail.ru.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!maintenanceActive.compareAndSet(false, true)) {
+            Toast.makeText(this, "Другая операция с файлами уже выполняется.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        maintenanceCancelRequested = false;
+        maintenanceCancellation = new WebDavClient.CancellationToken();
+        showMaintenanceProgress("Поиск возможных дублей", 0);
+
+        mediaMaintenanceWorker.execute(() -> {
+            try {
+                List<WebDavClient.MediaFile> allFiles = indexDatabase.loadAllFiles();
+                Map<Long, ArrayList<WebDavClient.MediaFile>> bySize = new TreeMap<>();
+                for (WebDavClient.MediaFile item : allFiles) {
+                    if (maintenanceCancelRequested) break;
+                    if (item.size <= 0L) continue;
+                    bySize.computeIfAbsent(item.size, ignored -> new ArrayList<>()).add(item);
+                }
+
+                ArrayList<ArrayList<WebDavClient.MediaFile>> candidates = new ArrayList<>();
+                long candidateBytes = 0L;
+                int candidateCount = 0;
+                for (ArrayList<WebDavClient.MediaFile> group : bySize.values()) {
+                    if (group.size() < 2) continue;
+                    candidates.add(group);
+                    candidateCount += group.size();
+                    for (WebDavClient.MediaFile item : group) {
+                        if (Long.MAX_VALUE - candidateBytes < item.size) candidateBytes = Long.MAX_VALUE;
+                        else candidateBytes += item.size;
+                    }
+                }
+
+                final int count = candidateCount;
+                final long bytes = candidateBytes;
+                runOnUiThread(() -> {
+                    dismissMaintenanceProgress();
+                    if (isFinishing() || isDestroyed()) {
+                        finishMaintenanceOperation();
+                        return;
+                    }
+                    if (maintenanceCancelRequested) {
+                        finishMaintenanceOperation();
+                        Toast.makeText(this, "Поиск дублей отменён.", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (count == 0) {
+                        finishMaintenanceOperation();
+                        new AlertDialog.Builder(this)
+                                .setTitle("Поиск дублей")
+                                .setMessage("Файлов одинакового размера не найдено. Дубли отсутствуют.")
+                                .setPositiveButton("ОК", null)
+                                .show();
+                        return;
+                    }
+
+                    String message = "Файлов-кандидатов: " + count +
+                            "\nОбщий объём для точной проверки: до " + readableSize(bytes) +
+                            "\n\nРазмер используется только для предварительной фильтрации. "
+                            + "Затем будет проверено полное содержимое каждого кандидата по SHA-256. "
+                            + "Никакие файлы автоматически не удаляются.";
+                    AlertDialog candidateDialog = new AlertDialog.Builder(this)
+                            .setTitle("Проверить дубли")
+                            .setMessage(message)
+                            .setNegativeButton("Отмена", (dialog, which) -> finishMaintenanceOperation())
+                            .setPositiveButton("Начать поиск",
+                                    (dialog, which) -> hashDuplicateCandidates(candidates, count))
+                            .create();
+                    candidateDialog.setOnCancelListener(dialog -> finishMaintenanceOperation());
+                    candidateDialog.show();
+                });
+            } catch (Exception exception) {
+                runOnUiThread(() -> {
+                    finishMaintenanceOperation();
+                    if (!isFinishing()) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Ошибка поиска дублей")
+                                .setMessage(exception.getMessage() == null
+                                        ? "Не удалось прочитать локальный индекс." : exception.getMessage())
+                                .setPositiveButton("ОК", null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void hashDuplicateCandidates(List<ArrayList<WebDavClient.MediaFile>> candidates,
+                                         int candidateCount) {
+        if (maintenanceCancelRequested) {
+            finishMaintenanceOperation();
+            return;
+        }
+        showMaintenanceProgress("Сравнение полного содержимого", candidateCount);
+        mediaMaintenanceWorker.execute(() -> {
+            Map<String, ArrayList<WebDavClient.MediaFile>> byHash = new HashMap<>();
+            int processed = 0;
+            int errors = 0;
+
+            for (ArrayList<WebDavClient.MediaFile> sameSize : candidates) {
+                for (WebDavClient.MediaFile item : sameSize) {
+                    if (maintenanceCancelRequested ||
+                            (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) break;
+                    try {
+                        String hash = client.sha256(item.url, maintenanceCancellation);
+                        String key = item.size + ":" + hash;
+                        byHash.computeIfAbsent(key, ignored -> new ArrayList<>()).add(item);
+                    } catch (IOException exception) {
+                        if (maintenanceCancelRequested) break;
+                        errors++;
+                    } catch (Exception exception) {
+                        errors++;
+                    }
+                    processed++;
+                    if (processed % 2 == 0 || processed == candidateCount) {
+                        updateMaintenanceProgress(processed, candidateCount,
+                                "Проверено: " + processed + " из " + candidateCount +
+                                        " • ошибок чтения: " + errors);
+                    }
+                }
+                if (maintenanceCancelRequested ||
+                        (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) break;
+            }
+
+            ArrayList<DuplicateGroup> duplicates = new ArrayList<>();
+            for (Map.Entry<String, ArrayList<WebDavClient.MediaFile>> entry : byHash.entrySet()) {
+                if (entry.getValue().size() > 1) {
+                    String key = entry.getKey();
+                    duplicates.add(new DuplicateGroup(entry.getValue().get(0).size,
+                            key.substring(key.indexOf(':') + 1), entry.getValue()));
+                }
+            }
+            duplicates.sort((left, right) -> {
+                int countCompare = Integer.compare(right.files.size(), left.files.size());
+                return countCompare != 0 ? countCompare : Long.compare(right.size, left.size);
+            });
+
+            final int checked = processed;
+            final int failed = errors;
+            final boolean cancelled = maintenanceCancelRequested ||
+                    (maintenanceCancellation != null && maintenanceCancellation.isCancelled());
+            runOnUiThread(() -> {
+                dismissMaintenanceProgress();
+                maintenanceCancellation = null;
+                maintenanceActive.set(false);
+                if (isFinishing() || isDestroyed()) return;
+                if (cancelled) {
+                    Toast.makeText(this, "Поиск дублей остановлен. Удалений не выполнялось.",
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    showDuplicateResults(duplicates, checked, failed);
+                }
+            });
+        });
+    }
+
+    private void showDuplicateResults(List<DuplicateGroup> groups, int checkedFiles, int errors) {
+        if (groups == null || groups.isEmpty()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Дубли не найдены")
+                    .setMessage("Проверено файлов: " + checkedFiles +
+                            "\nОшибок чтения: " + errors +
+                            "\nПолное содержимое кандидатов сравнивалось по SHA-256.")
+                    .setPositiveButton("ОК", null)
+                    .show();
+            return;
+        }
+
+        LinearLayout report = new LinearLayout(this);
+        report.setOrientation(LinearLayout.VERTICAL);
+        report.setPadding(dp(12), dp(8), dp(12), dp(8));
+        TextView summary = text("Групп точных дублей: " + groups.size() +
+                "\nЛишних копий: " + duplicateCopyCount(groups) +
+                "\nОшибок чтения: " + errors +
+                "\nВ каждой группе первая копия оставляется.",
+                14, TEXT, false);
+        report.addView(summary, matchWrap());
+
+        int shownGroups = Math.min(groups.size(), 100);
+        for (int groupIndex = 0; groupIndex < shownGroups; groupIndex++) {
+            DuplicateGroup group = groups.get(groupIndex);
+            ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group.files);
+            TextView title = text("\nГруппа " + (groupIndex + 1) + " • " +
+                    sorted.size() + " файлов • " + readableSize(group.size),
+                    14, 0xFF8FBCFF, true);
+            report.addView(title, matchWrap());
+            int shownFiles = Math.min(sorted.size(), 12);
+            for (int fileIndex = 0; fileIndex < shownFiles; fileIndex++) {
+                WebDavClient.MediaFile item = sorted.get(fileIndex);
+                String role = fileIndex == 0 ? "ОСТАВИТЬ" : "КОПИЯ";
+                TextView row = text(role + "  " + item.name, 12,
+                        fileIndex == 0 ? MUTED : TEXT, fileIndex == 0);
+                row.setMaxLines(2);
+                row.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                row.setPadding(dp(8), dp(5), dp(8), dp(5));
+                report.addView(row, matchWrap());
+            }
+            if (sorted.size() > shownFiles) {
+                report.addView(text("… ещё " + (sorted.size() - shownFiles) + " файлов",
+                        11, MUTED, false), matchWrap());
+            }
+        }
+        if (groups.size() > shownGroups) {
+            report.addView(text("Показаны первые " + shownGroups + " групп.",
+                    12, MUTED, false), matchWrap());
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        scroll.addView(report);
+        new AlertDialog.Builder(this)
+                .setTitle("Найдены одинаковые файлы")
+                .setView(scroll)
+                .setNegativeButton("Закрыть", null)
+                .setPositiveButton("Выбрать копии", (dialog, which) -> {
+                    selected.clear();
+                    for (DuplicateGroup group : groups) {
+                        ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group.files);
+                        for (int i = 1; i < sorted.size(); i++) selected.add(sorted.get(i).url);
+                    }
+                    ArrayList<String> duplicateUrls = new ArrayList<>(selected);
+                    showCalendar();
+                    confirmDelete(duplicateUrls);
+                })
+                .show();
+    }
+
+    private int duplicateCopyCount(List<DuplicateGroup> groups) {
+        int count = 0;
+        for (DuplicateGroup group : groups) count += Math.max(0, group.files.size() - 1);
+        return count;
+    }
+
+    private ArrayList<WebDavClient.MediaFile> sortedDuplicateFiles(List<WebDavClient.MediaFile> files) {
+        ArrayList<WebDavClient.MediaFile> sorted = new ArrayList<>(files);
+        sorted.sort((left, right) -> {
+            long leftTime = left.createdAt > 0L ? left.createdAt : left.modifiedAt;
+            long rightTime = right.createdAt > 0L ? right.createdAt : right.modifiedAt;
+            int compare = Long.compare(leftTime, rightTime);
+            return compare != 0 ? compare : left.url.compareToIgnoreCase(right.url);
+        });
+        return sorted;
+    }
+
+    private void deleteFiles(List<String> urls) {
+        stopSlideshow();
+        final boolean wasViewerDeletion = showingViewer
+                && currentViewer != null
+                && urls.contains(currentViewer.url);
+        final int deletedViewerIndex = currentViewerIndex;
+        final String deletedViewerUrl = wasViewerDeletion ? currentViewer.url : null;
+
+        showingViewer = false;
+        clearViewerReferences();
+        releaseVideoPlayer();
+        showProgress("Удаляю файлы из облака…");
+        ArrayList<String> copy = new ArrayList<>(urls);
+        worker.execute(() -> {
+            ArrayList<String> deletedUrls = new ArrayList<>();
+            String error = null;
+            for (String url : copy) {
+                try {
+                    client.delete(url);
+                    synchronized (deletedUrlsDuringBackgroundSync) {
+                        deletedUrlsDuringBackgroundSync.add(url);
+                    }
+                    deletedUrls.add(url);
+                } catch (Exception exception) {
+                    error = exception.getMessage();
+                }
+            }
+            media.removeIf(item -> deletedUrls.contains(item.url));
+            indexDatabase.removeUrls(deletedUrls);
+            final int count = deletedUrls.size();
+            final String lastError = error;
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                selected.clear();
+
+                if (folderNavigationMode) {
+                    if (!deletedUrls.isEmpty()) {
+                        cloudFolderMedia.removeIf(item -> deletedUrls.contains(item.url));
+                        cloudFolderEntries.removeIf(item -> deletedUrls.contains(item.url));
+                    }
+                    if (wasViewerDeletion) {
+                        loadCloudFolderMediaPage();
+                        if (media.isEmpty() && mediaPage > 0) {
+                            mediaPage--;
+                            loadCloudFolderMediaPage();
+                        }
+                        if (count == 0 && deletedViewerUrl != null) {
+                            for (int i = 0; i < media.size(); i++) {
+                                if (deletedViewerUrl.equals(media.get(i).url)) {
+                                    Toast.makeText(this,
+                                            "Не удалось удалить файл: " + lastError,
+                                            Toast.LENGTH_LONG).show();
+                                    openViewer(media.get(i));
+                                    return;
+                                }
+                            }
+                        }
+                        if (!media.isEmpty()) {
+                            int nextIndex = Math.min(Math.max(0, deletedViewerIndex), media.size() - 1);
+                            if (lastError != null) {
+                                Toast.makeText(this, "Удалено: " + count + ". Ошибка: " + lastError,
+                                        Toast.LENGTH_LONG).show();
+                            } else {
+                                Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
+                            }
+                            openViewer(media.get(nextIndex));
+                            return;
+                        }
+                    }
+                    if (lastError != null) {
+                        Toast.makeText(this, "Удалено: " + count + ". Ошибка: " + lastError,
+                                Toast.LENGTH_LONG).show();
+                    } else {
+                        Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
+                    }
+                    showCalendar();
+                    return;
+                }
+
+                if (wasViewerDeletion) {
+                    int oldPage = mediaPage;
+                    loadMediaPage();
+
+                    if (count == 0 && deletedViewerUrl != null) {
+                        for (int i = 0; i < media.size(); i++) {
+                            if (deletedViewerUrl.equals(media.get(i).url)) {
+                                Toast.makeText(this,
+                                        "Не удалось удалить файл: " + lastError,
+                                        Toast.LENGTH_LONG).show();
+                                openViewer(media.get(i));
+                                return;
+                            }
+                        }
+                    }
+
+                    if (media.isEmpty() && mediaPage > 0) {
+                        mediaPage--;
+                        loadMediaPage();
+                    }
+
+                    if (!media.isEmpty()) {
+                        int nextIndex;
+                        if (mediaPage < oldPage) {
+                            nextIndex = media.size() - 1;
+                        } else {
+                            nextIndex = Math.min(
+                                    Math.max(0, deletedViewerIndex),
+                                    media.size() - 1);
+                        }
+
+                        if (lastError != null) {
+                            Toast.makeText(this,
+                                    "Удалено: " + count + ". Ошибка: " + lastError,
+                                    Toast.LENGTH_LONG).show();
+                        } else {
+                            Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
+                        }
+                        openViewer(media.get(nextIndex));
+                        return;
+                    }
+
+                    if (navigateAdjacentDay(1) || navigateAdjacentDay(-1)) {
+                        if (lastError != null) {
+                            Toast.makeText(this,
+                                    "Удалено: " + count + ". Ошибка: " + lastError,
+                                    Toast.LENGTH_LONG).show();
+                        } else {
+                            Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
+                        }
+                        return;
+                    }
+                }
+
+                if (lastError != null) {
+                    Toast.makeText(this, "Удалено: " + count + ". Ошибка: " + lastError, Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(this, "Удалено: " + count, Toast.LENGTH_SHORT).show();
+                }
+                showCalendar();
+            });
+        });
+    }
+
+    private void loadRadioStations() {
+        if (radioStationsLoaded) return;
+        try {
+            radioStations.addAll(RadioStation.load(this));
+            radioStationsLoaded = true;
+            if (!radioStations.isEmpty()) {
+                radioStationIndex = Math.floorMod(radioStationIndex, radioStations.size());
+            }
+        } catch (Exception exception) {
+            radioStationsLoaded = true;
+            Toast.makeText(this, "Не удалось загрузить список радио: " + exception.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void ensureRadioPlayer() {
+        if (radioPlayer != null) return;
+        radioPlayer = new ExoPlayer.Builder(this).build();
+        radioPlayer.addListener(new Player.Listener() {
+            @Override
+            public void onPlayerError(PlaybackException error) {
+                radioLoading = false;
+                radioPlayRequested = false;
+                updateViewerToolbarActions();
+                String message = error.getMessage();
+                Toast.makeText(MainActivity.this,
+                        "Радио не удалось запустить" +
+                                (message == null ? "" : ": " + message),
+                        Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    private void startRadioPlayback() {
+        loadRadioStations();
+        if (radioStations.isEmpty()) {
+            Toast.makeText(this, "В списке радио нет станций.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (radioPlayRequested || (radioPlayer != null && radioPlayer.isPlaying())) return;
+        playRadioStation(radioStationIndex);
+    }
+
+    private void playRadioStation(int index) {
+        loadRadioStations();
+        if (radioStations.isEmpty()) return;
+        radioStationIndex = Math.floorMod(index, radioStations.size());
+        getPreferences(Context.MODE_PRIVATE).edit()
+                .putInt("radio_index", radioStationIndex)
+                .apply();
+
+        RadioStation station = radioStations.get(radioStationIndex);
+        long requestToken = ++radioRequestToken;
+        radioPlayRequested = true;
+        radioLoading = true;
+        updateViewerToolbarActions();
+
+        radioWorker.execute(() -> {
+            String playableUrl = null;
+            String error = null;
+            try {
+                playableUrl = resolveRadioStreamUrl(station.url);
+            } catch (Exception exception) {
+                error = exception.getMessage();
+            }
+            final String resultUrl = playableUrl;
+            final String resultError = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || requestToken != radioRequestToken) return;
+                radioLoading = false;
+                if (resultUrl == null || resultUrl.trim().isEmpty()) {
+                    radioPlayRequested = false;
+                    updateViewerToolbarActions();
+                    Toast.makeText(this,
+                            "Не удалось открыть «" + station.name + "»: " + resultError,
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                ensureRadioPlayer();
+                radioPlayer.setMediaItem(MediaItem.fromUri(resultUrl));
+                radioPlayer.prepare();
+                radioPlayer.play();
+                radioPlayRequested = true;
+                updateViewerToolbarActions();
+                Toast.makeText(this, "Радио: " + station.name, Toast.LENGTH_SHORT).show();
+            });
+        });
+    }
+
+    private String resolveRadioStreamUrl(String sourceUrl) throws IOException {
+        String path = Uri.parse(sourceUrl).getPath();
+        String lowerPath = path == null ? "" : path.toLowerCase(Locale.US);
+        boolean isPlaylist = lowerPath.endsWith(".pls")
+                || lowerPath.endsWith(".m3u")
+                || lowerPath.endsWith(".asx")
+                || lowerPath.endsWith(".wax");
+        if (!isPlaylist) return sourceUrl;
+
+        Request request = new Request.Builder()
+                .url(sourceUrl)
+                .header("User-Agent", getMailCloudUserAgent())
+                .get()
+                .build();
+        String body;
+        try (Response response = radioHttpClient.newCall(request).execute()) {
+            if (!response.isSuccessful() || response.body() == null) {
+                throw new IOException("HTTP " + response.code());
+            }
+            body = response.body().string();
+        }
+
+        String candidate = null;
+        Matcher pls = Pattern.compile("(?im)^\\s*File\\d+\\s*=\\s*(\\S+)").matcher(body);
+        if (pls.find()) candidate = pls.group(1).trim();
+
+        if (candidate == null && (lowerPath.endsWith(".asx") || lowerPath.endsWith(".wax"))) {
+            Matcher asx = Pattern.compile("(?is)<ref[^>]+href\\s*=\\s*['\"]([^'\"]+)['\"]")
+                    .matcher(body);
+            if (asx.find()) candidate = asx.group(1).trim();
+        }
+
+        if (candidate == null) {
+            for (String line : body.split("\\r?\\n")) {
+                String value = line.trim();
+                if (value.isEmpty() || value.startsWith("#") || value.startsWith(";")) continue;
+                if (value.startsWith("http://") || value.startsWith("https://")) {
+                    candidate = value;
+                    break;
+                }
+            }
+        }
+        if (candidate == null) throw new IOException("плейлист не содержит прямой ссылки на поток");
+        try {
+            return new URI(sourceUrl).resolve(candidate).toString();
+        } catch (Exception exception) {
+            throw new IOException("неверная ссылка на поток", exception);
+        }
+    }
+
+    private void handleRadioLongPress() {
+        if (!radioKeyPressed || !showingViewer || !viewerToolbarVisible
+                || viewerRadioToggleAction == null || !viewerRadioToggleAction.isFocused()) return;
+        radioLongPressTriggered = true;
+        showRadioStationDialog();
+    }
+
+    private void handleSlideshowLongPress() {
+        if (!slideshowKeyPressed || !showingViewer || !viewerToolbarVisible
+                || viewerSlideshowAction == null || !viewerSlideshowAction.isFocused()) return;
+        slideshowLongPressTriggered = true;
+        showSlideshowSpeedDialog();
+    }
+
+    private int getSlideshowIntervalSeconds() {
+        SharedPreferences preferences = getPreferences(Context.MODE_PRIVATE);
+        int saved = preferences.getInt(
+                PREF_SLIDESHOW_INTERVAL_SECONDS, DEFAULT_SLIDESHOW_INTERVAL_SECONDS);
+        for (int option : SLIDESHOW_INTERVAL_OPTIONS_SECONDS) {
+            if (option == saved) return saved;
+        }
+        return DEFAULT_SLIDESHOW_INTERVAL_SECONDS;
+    }
+
+    private void showSlideshowSpeedDialog() {
+        if (!showingViewer || (slideshowSpeedDialog != null && slideshowSpeedDialog.isShowing())) {
+            return;
+        }
+
+        String[] labels = new String[SLIDESHOW_INTERVAL_OPTIONS_SECONDS.length];
+        int selectedIndex = 0;
+        int currentSeconds = getSlideshowIntervalSeconds();
+        for (int i = 0; i < SLIDESHOW_INTERVAL_OPTIONS_SECONDS.length; i++) {
+            int seconds = SLIDESHOW_INTERVAL_OPTIONS_SECONDS[i];
+            labels[i] = seconds + (seconds == 3 ? " секунды" : " секунд");
+            if (seconds == currentSeconds) selectedIndex = i;
+        }
+        final int initialSelectedIndex = selectedIndex;
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Скорость слайдшоу")
+                .setSingleChoiceItems(labels, selectedIndex, (opened, which) -> {
+                    int seconds = SLIDESHOW_INTERVAL_OPTIONS_SECONDS[which];
+                    getPreferences(Context.MODE_PRIVATE).edit()
+                            .putInt(PREF_SLIDESHOW_INTERVAL_SECONDS, seconds)
+                            .apply();
+
+                    // Apply the new interval immediately to the current photo.
+                    // A video already playing is never interrupted by this setting.
+                    if (slideshowActive && showingViewer && currentViewer != null
+                            && !currentViewer.video) {
+                        uiHandler.removeCallbacks(slideshowAdvanceRunnable);
+                        slideshowScheduledMediaUrl = null;
+                        scheduleSlideshowAdvance();
+                    }
+                    Toast.makeText(this, "Интервал слайдшоу: " + seconds + " с",
+                            Toast.LENGTH_SHORT).show();
+                    opened.dismiss();
+                })
+                .setNegativeButton("Закрыть", (opened, which) -> opened.dismiss())
+                .create();
+        slideshowSpeedDialog = dialog;
+        dialog.setOnShowListener(ignored -> {
+            ListView list = dialog.getListView();
+            if (list != null) {
+                list.setSelection(initialSelectedIndex);
+                list.requestFocus();
+            }
+        });
+        dialog.setOnDismissListener(ignored -> {
+            if (slideshowSpeedDialog == dialog) slideshowSpeedDialog = null;
+            if (showingViewer && viewerSlideshowAction != null && viewerToolbarVisible) {
+                viewerSlideshowAction.requestFocus();
+            }
+        });
+        dialog.show();
+    }
+
+    private void showRadioStationDialog() {
+        if (!showingViewer || (radioStationDialog != null && radioStationDialog.isShowing())) return;
+        loadRadioStations();
+        if (radioStations.isEmpty()) {
+            Toast.makeText(this, "Список радиостанций пуст.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        String[] stationNames = new String[radioStations.size()];
+        for (int i = 0; i < radioStations.size(); i++) {
+            stationNames[i] = radioStations.get(i).name;
+        }
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Выбрать радиостанцию")
+                .setSingleChoiceItems(stationNames, radioStationIndex, (opened, which) -> {
+                    opened.dismiss();
+                    playRadioStation(which);
+                })
+                .setNegativeButton("Закрыть", (opened, which) -> opened.dismiss())
+                .create();
+        radioStationDialog = dialog;
+        dialog.setOnShowListener(ignored -> {
+            ListView list = dialog.getListView();
+            if (list != null) {
+                list.setSelection(radioStationIndex);
+                list.requestFocus();
+            }
+        });
+        dialog.setOnDismissListener(ignored -> {
+            if (radioStationDialog == dialog) radioStationDialog = null;
+            if (showingViewer && viewerRadioToggleAction != null && viewerToolbarVisible) {
+                viewerRadioToggleAction.requestFocus();
+            }
+        });
+        dialog.show();
+    }
+
+    private void changeRadioStation(int offset) {
+        loadRadioStations();
+        if (radioStations.isEmpty()) return;
+        playRadioStation(radioStationIndex + offset);
+    }
+
+    private void stopRadioPlayback() {
+        radioRequestToken++;
+        radioLoading = false;
+        radioPlayRequested = false;
+        if (radioPlayer != null) {
+            radioPlayer.pause();
+            radioPlayer.stop();
+        }
+        updateViewerToolbarActions();
+    }
+
+    private void toggleRadioPlayback() {
+        if (radioPlayRequested || radioLoading || (radioPlayer != null && radioPlayer.isPlaying())) {
+            stopRadioPlayback();
+            stopSlideshow();
+        } else {
+            startRadioPlayback();
+        }
+    }
+
+    private void updateViewerToolbarActions() {
+        if (viewerSlideshowAction != null) {
+            viewerSlideshowAction.setText(slideshowActive ? "Ⅱ Слайд" : "▶ Слайд");
+        }
+        if (viewerRadioToggleAction != null) {
+            viewerRadioToggleAction.setText(radioPlayRequested || radioLoading ? "Ⅱ Радио" : "▶ Радио");
+        }
+    }
+
+    private void toggleSlideshow() {
+        if (slideshowActive) {
+            stopSlideshow();
+        } else {
+            startSlideshow();
+        }
+    }
+
+    private void startSlideshow() {
+        if (!showingViewer || currentViewer == null) return;
+        slideshowActive = true;
+        startRadioPlayback();
+        updateViewerToolbarActions();
+        // If the user starts the slideshow after the current video has already
+        // reached STATE_ENDED, that callback has already been delivered. Advance
+        // immediately instead of waiting for an event that will never repeat.
+        if (currentViewer.video && videoPlayer != null
+                && videoPlayer.getPlaybackState() == Player.STATE_ENDED) {
+            advanceSlideshowAfterVideo();
+            return;
+        }
+
+        // Photos use the configured interval. Videos advance only after
+        // ExoPlayer reports STATE_ENDED.
+        scheduleSlideshowAdvance();
+    }
+
+    private void stopSlideshow() {
+        uiHandler.removeCallbacks(slideshowAdvanceRunnable);
+        slideshowScheduledMediaUrl = null;
+        if (!slideshowActive) {
+            slideshowTransitionPending = false;
+            return;
+        }
+        slideshowActive = false;
+        slideshowTransitionPending = false;
+        currentViewerNeedsTransition = false;
+        updateViewerToolbarActions();
+    }
+
+    private void scheduleSlideshowAdvance() {
+        if (!slideshowActive || !showingViewer || currentViewer == null
+                || !currentViewerMediaReady || currentViewer.video) return;
+
+        // A player can report more than one rendered-first-frame event for the
+        // same item. Do not restart the timer for that item.
+        String mediaUrl = currentViewer.url;
+        if (mediaUrl.equals(slideshowScheduledMediaUrl)) return;
+
+        uiHandler.removeCallbacks(slideshowAdvanceRunnable);
+        slideshowScheduledMediaUrl = mediaUrl;
+        uiHandler.postDelayed(slideshowAdvanceRunnable,
+                getSlideshowIntervalSeconds() * 1000L);
+    }
+
+    private void advanceSlideshowAfterVideo() {
+        if (!slideshowActive || !showingViewer || currentViewer == null
+                || !currentViewer.video) return;
+        slideshowScheduledMediaUrl = currentViewer.url;
+        advanceSlideshow();
+    }
+
+    private void advanceSlideshow() {
+        if (!slideshowActive || !showingViewer || currentViewer == null) return;
+        if (slideshowScheduledMediaUrl == null
+                || !slideshowScheduledMediaUrl.equals(currentViewer.url)) return;
+
+        // openViewer() releases the completed or failed video when moving to
+        // the next item. Videos are never stopped by the photo timer.
+        slideshowScheduledMediaUrl = null;
+
+        if (currentViewerIndex >= 0 && currentViewerIndex + 1 < media.size()) {
+            slideshowTransitionPending = true;
+            openViewer(media.get(currentViewerIndex + 1));
+            return;
+        }
+
+        if (hasMoreMedia) {
+            mediaPage++;
+            if (folderNavigationMode) loadCloudFolderMediaPage();
+            else loadMediaPage();
+            if (!media.isEmpty()) {
+                slideshowTransitionPending = true;
+                openViewer(media.get(0));
+                return;
+            }
+        }
+
+        if (folderNavigationMode) {
+            stopSlideshow();
+            Toast.makeText(this, "В папке больше нет файлов для слайдшоу.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        if (navigateAdjacentDay(1, true)) return;
+
+        if (sameDayYearsMode) {
+            stopSlideshow();
+            Toast.makeText(this,
+                    "В этот день больше нет файлов за последующие годы.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        long earliest = indexDatabase.getEarliestTimestamp(filter);
+        if (earliest > 0L) {
+            Calendar firstDay = Calendar.getInstance();
+            firstDay.setTimeInMillis(earliest);
+            selectedYear = firstDay.get(Calendar.YEAR);
+            selectedMonth = firstDay.get(Calendar.MONTH) + 1;
+            selectedDay = firstDay.get(Calendar.DAY_OF_MONTH);
+            level = 3;
+            mediaPage = 0;
+            loadMediaPage();
+            if (!media.isEmpty()) {
+                slideshowTransitionPending = true;
+                openViewer(media.get(0));
+                return;
+            }
+        }
+
+        stopSlideshow();
+        Toast.makeText(this, "В библиотеке больше нет медиа для слайдшоу.", Toast.LENGTH_SHORT).show();
+    }
+
+    private void scheduleAutomaticAppUpdateCheck() {
+        if (!automaticAppUpdateCheckStarted.compareAndSet(false, true)) return;
+        updateChecker.execute(() -> {
+            try {
+                GithubAppUpdater.UpdateInfo update = GithubAppUpdater.findUpdate(this);
+                if (update == null) return;
+                runOnUiThread(() -> showAvailableUpdateDialog(update));
+            } catch (Exception ignored) {
+                // Startup checks are deliberately silent when offline or GitHub is unavailable.
+                // The user can still run the manual check from the Settings menu.
+            }
+        });
+    }
+
+    private void checkForAppUpdate() {
+        Toast.makeText(this, "Проверяю обновления на GitHub…", Toast.LENGTH_SHORT).show();
+        updateChecker.execute(() -> {
+            try {
+                GithubAppUpdater.UpdateInfo update = GithubAppUpdater.findUpdate(this);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (update == null) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Обновления")
+                                .setMessage("Установлена последняя версия MailCloud. Новых опубликованных версий нет.")
+                                .setPositiveButton("ОК", null)
+                                .show();
+                        return;
+                    }
+                    showAvailableUpdateDialog(update);
+                });
+            } catch (Exception exception) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Не удалось проверить обновления")
+                                .setMessage(exception.getMessage() == null ? "Ошибка соединения с GitHub." : exception.getMessage())
+                                .setPositiveButton("ОК", null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void showAvailableUpdateDialog(GithubAppUpdater.UpdateInfo update) {
+        if (update == null || isFinishing() || isDestroyed()) return;
+        if (availableUpdateDialog != null && availableUpdateDialog.isShowing()) return;
+
+        StringBuilder message = new StringBuilder();
+        message.append("Установлена версия: ").append(GithubAppUpdater.currentVersion(this));
+        message.append("\nДоступна версия: ").append(update.versionName);
+        message.append("\nРазмер: ").append(readableSize(update.size));
+        if (update.releaseNotes != null && !update.releaseNotes.trim().isEmpty()) {
+            message.append("\n\n").append(update.releaseNotes.trim());
+        }
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Доступно обновление")
+                .setMessage(message.toString())
+                .setNegativeButton("Позже", null)
+                .setPositiveButton("Скачать и установить",
+                        (opened, which) -> downloadAndInstallUpdate(update))
+                .create();
+        availableUpdateDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            if (availableUpdateDialog == dialog) availableUpdateDialog = null;
+        });
+        dialog.show();
+    }
+
+    private void downloadAndInstallUpdate(GithubAppUpdater.UpdateInfo update) {
+        showProgress("Скачиваю обновление с GitHub…");
+        worker.execute(() -> {
+            try {
+                File apk = GithubAppUpdater.download(this, update, percent ->
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && percent >= 0) {
+                                setProgressLabel("Скачивание обновления: " + percent + "%");
+                            }
+                        }));
+                runOnUiThread(() -> {
+                    if (!isFinishing()) requestApkInstall(apk);
+                });
+            } catch (Exception exception) {
+                runOnUiThread(() -> {
+                    if (!isFinishing()) {
+                        showCalendar();
+                        Toast.makeText(this,
+                                "Не удалось скачать обновление: " + exception.getMessage(),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void requestApkInstall(File apk) {
+        pendingUpdateFile = apk;
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Разрешение на установку")
+                    .setMessage("Разреши этому приложению устанавливать обновления из неизвестных источников. После возврата откроется установка.")
+                    .setNegativeButton("Отмена", (dialog, which) -> pendingUpdateFile = null)
+                    .setPositiveButton("Открыть настройки", (dialog, which) -> {
+                        Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivityForResult(settings, UPDATE_PERMISSION_REQUEST);
+                    })
+                    .show();
+            return;
+        }
+        launchApkInstaller(apk);
+    }
+
+    private void launchApkInstaller(File apk) {
+        try {
+            Uri apkUri = FileProvider.getUriForFile(
+                    this, getPackageName() + ".fileprovider", apk);
+            Intent install = new Intent(Intent.ACTION_VIEW);
+            install.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(install);
+        } catch (Exception exception) {
+            Toast.makeText(this,
+                    "Не удалось открыть установщик: " + exception.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
     @Override
-    protected void onResume() {
-        super.onResume();
-        setImmersiveMode();
-        web.requestFocus();
-        reInjectAfterDelay();
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == FOLDER_UPLOAD_REQUEST) {
+            if (resultCode == RESULT_OK && data != null) {
+                ArrayList<Uri> uris = collectPickedFiles(data);
+                if (!uris.isEmpty()) {
+                    for (Uri uri : uris) {
+                        try {
+                            getContentResolver().takePersistableUriPermission(
+                                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        } catch (Exception ignored) {
+                            // Temporary read permission is sufficient for this immediate upload.
+                        }
+                    }
+                    uploadPickedFiles(uris);
+                }
+            }
+            return;
+        }
+        if (requestCode == UPDATE_PERMISSION_REQUEST) {
+            if (pendingUpdateFile != null && getPackageManager().canRequestPackageInstalls()) {
+                File apk = pendingUpdateFile;
+                pendingUpdateFile = null;
+                launchApkInstaller(apk);
+            } else {
+                pendingUpdateFile = null;
+                Toast.makeText(this,
+                        "Разрешение не предоставлено. Установка обновления отменена.",
+                        Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void startRefresh() {
+        if (folderNavigationMode) {
+            refreshCurrentCloudFolder();
+            return;
+        }
+        showProgress("Обновляю индекс облака…");
+        worker.execute(() -> {
+            final long metadataInteractionVersion = userInteractionVersion;
+            try {
+                final String syncToken = java.util.UUID.randomUUID().toString();
+                indexDatabase.beginSync(syncToken);
+                foregroundIndexScanInProgress = true;
+                metadataRefreshPending.set(false);
+                long scannedCount = client.scanIndex(
+                        batch -> indexAndEnqueueMetadata(
+                                batch, syncToken, metadataInteractionVersion),
+                        (folders, files, folder) ->
+                                runOnUiThread(() -> {
+                                    if (!isFinishing()) {
+                                        setProgressLabel("Папок: " + folders + " • медиа: " + files);
+                                    }
+                                }));
+                indexDatabase.finishSync(syncToken, scannedCount);
+                foregroundIndexScanInProgress = false;
+                runOnUiThread(() -> {
+                    if (isFinishing()) return;
+                    selected.clear();
+                    mediaPage = 0;
+                    showLatestDay();
+                    if (metadataRefreshPending.getAndSet(false)) {
+                        refreshCalendarAfterAutomaticSync(metadataInteractionVersion);
+                    }
+                });
+            } catch (Exception exception) {
+                foregroundIndexScanInProgress = false;
+                runOnUiThread(() -> showLogin("Не удалось обновить облако: " + exception.getMessage()));
+            }
+        });
+    }
+
+    private void navigateCalendarBack() {
+        selected.clear();
+        if (!folderNavigationMode && level == 3 && sameDayYearsMode) {
+            selectedMonth = sameDayMonth;
+            selectedDay = sameDayDay;
+            level = 6;
+            mediaPage = 0;
+            galleryFocusUrl = null;
+            galleryScrollY = 0;
+            showCalendar();
+            return;
+        }
+        if (!folderNavigationMode && level == 6) {
+            sameDayYearsMode = false;
+            level = 0;
+            mediaPage = 0;
+            showCalendar();
+            return;
+        }
+        if (folderNavigationMode) {
+            cloudFolderRequestToken++;
+            cloudFolderLoading = false;
+            loadedCloudFolderUrl = null;
+            cloudFolderEntries.clear();
+            cloudFolderMedia.clear();
+            mediaPage = 0;
+            if (!folderUrlHistory.isEmpty()) {
+                currentFolderUrl = folderUrlHistory.remove(folderUrlHistory.size() - 1);
+                currentFolderName = folderNameHistory.remove(folderNameHistory.size() - 1);
+                level = currentFolderUrl != null && client != null
+                        && currentFolderUrl.equals(client.rootUrl()) ? 0 : 5;
+                showCalendar();
+            } else {
+                folderNavigationMode = false;
+                getPreferences(Context.MODE_PRIVATE).edit()
+                        .putBoolean("folder_navigation_mode", false)
+                        .apply();
+                level = 0;
+                showLatestDay();
+            }
+            return;
+        }
+        if (level == 4) level = 0;
+        else level = Math.max(0, level - 1);
+        showCalendar();
+    }
+
+    private String levelTitle() {
+        if (folderNavigationMode) {
+            return level == 0 ? "Облако Mail.ru" : currentFolderName;
+        }
+        if (level == 6) return "В этот день";
+        if (level == 0) return "Облако Mail.ru";
+        if (level == 4) return "Без даты";
+        if (level == 1) return String.valueOf(selectedYear);
+        if (level == 2) return selectedYear + " • " + monthName(selectedMonth);
+        return selectedDay + " " + monthName(selectedMonth) + " " + selectedYear;
+    }
+
+    private static String monthName(int month) {
+        String[] names = {"", "января", "февраля", "марта", "апреля", "мая", "июня",
+                "июля", "августа", "сентября", "октября", "ноября", "декабря"};
+        return month >= 1 && month <= 12 ? names[month] : "";
+    }
+
+    private TextView calendarCard(String heading, String subtitle) {
+        TextView card = text(heading + "\n" + subtitle,
+                BuildConfig.IS_MOBILE ? 15 : 19, TEXT, true);
+        card.setGravity(Gravity.CENTER);
+        card.setPadding(
+                dp(BuildConfig.IS_MOBILE ? 8 : 10),
+                dp(BuildConfig.IS_MOBILE ? 14 : 20),
+                dp(BuildConfig.IS_MOBILE ? 8 : 10),
+                dp(BuildConfig.IS_MOBILE ? 14 : 20));
+        if (BuildConfig.IS_MOBILE) {
+            card.setMinHeight(dp(82));
+            card.setMaxLines(3);
+            card.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
+        }
+        card.setBackground(round(PANEL, 14));
+        card.setFocusable(true);
+        card.setClickable(true);
+        applyFocusStyle(card, PANEL, 0xFF315783, 14);
+        return card;
+    }
+
+    private void addGrid(List<View> cards, int columns) {
+        addGrid(cards, columns, false);
+    }
+
+    private void addGrid(List<View> cards, int columns, boolean highlightFirst) {
+        if (highlightFirst && !cards.isEmpty()) {
+            View first = cards.get(0);
+            first.setBackground(round(ACCENT, 14));
+            applyFocusStyle(first, ACCENT, 0xFF347DD0, 14);
+            first.setSelected(true);
+            first.setContentDescription("Первый доступный элемент, выбран");
+            first.post(() -> {
+                if (!BuildConfig.IS_MOBILE && first.isShown()) first.requestFocus();
+            });
+        }
+        for (int start = 0; start < cards.size(); start += columns) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.TOP);
+            LinearLayout.LayoutParams rowLp = matchWrap();
+            rowLp.bottomMargin = dp(BuildConfig.IS_MOBILE ? 12 : 10);
+            content.addView(row, rowLp);
+            for (int col = 0; col < columns; col++) {
+                int index = start + col;
+                if (index >= cards.size()) break;
+                LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(0, -2, 1);
+                cellLp.leftMargin = dp(BuildConfig.IS_MOBILE ? 4 : 5);
+                cellLp.rightMargin = dp(BuildConfig.IS_MOBILE ? 4 : 5);
+                row.addView(cards.get(index), cellLp);
+            }
+        }
+    }
+
+
+    private void handleViewerRemoteAction(int keyCode) {
+        if (!showingViewer || currentViewer == null) return;
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+                // On phones, swiping up always reveals the toolbar.
+                // The TV remote keeps its original toggle behavior.
+                setViewerToolbarVisible(BuildConfig.IS_MOBILE || !viewerToolbarVisible);
+                break;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                confirmDeleteViewerItem();
+                break;
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                navigateViewer(-1);
+                break;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                navigateViewer(1);
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * Intercepts only deliberate one-finger swipes in the media viewer.
+     * Taps, video controls and all TV/remote input continue through the
+     * original view hierarchy.
+     */
+    private final class ViewerGestureFrameLayout extends FrameLayout {
+        private static final int AXIS_NONE = 0;
+        private static final int AXIS_HORIZONTAL = 1;
+        private static final int AXIS_VERTICAL = 2;
+
+        private final float minimumSwipeDistance;
+        private float startX;
+        private float startY;
+        private int gestureAxis = AXIS_NONE;
+
+        ViewerGestureFrameLayout(Context context) {
+            super(context);
+            float touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+            minimumSwipeDistance = Math.max(dp(64), touchSlop * 4f);
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent event) {
+            if (!BuildConfig.IS_MOBILE || !showingViewer) return false;
+
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    startX = event.getX();
+                    startY = event.getY();
+                    gestureAxis = AXIS_NONE;
+                    return false;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    gestureAxis = AXIS_NONE;
+                    return false;
+                case MotionEvent.ACTION_MOVE:
+                    if (event.getPointerCount() != 1) return false;
+                    if (gestureAxis == AXIS_NONE) {
+                        float dx = event.getX() - startX;
+                        float dy = event.getY() - startY;
+                        float absX = Math.abs(dx);
+                        float absY = Math.abs(dy);
+                        if (absX >= minimumSwipeDistance && absX > absY * 1.2f) {
+                            gestureAxis = AXIS_HORIZONTAL;
+                        } else if (absY >= minimumSwipeDistance && absY > absX * 1.2f) {
+                            gestureAxis = AXIS_VERTICAL;
+                        }
+                    }
+                    return gestureAxis != AXIS_NONE;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    return gestureAxis != AXIS_NONE;
+                default:
+                    return gestureAxis != AXIS_NONE;
+            }
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            if (!BuildConfig.IS_MOBILE) return super.onTouchEvent(event);
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_MOVE:
+                    return gestureAxis != AXIS_NONE;
+                case MotionEvent.ACTION_UP:
+                    if (gestureAxis != AXIS_NONE) {
+                        float dx = event.getX() - startX;
+                        float dy = event.getY() - startY;
+                        int axis = gestureAxis;
+                        resetGesture();
+                        if (axis == AXIS_HORIZONTAL) {
+                            // Right-to-left: next item. Left-to-right: previous item.
+                            navigateViewer(dx < 0 ? 1 : -1);
+                        } else if (dy > 0) {
+                            // Top-to-bottom: reveal the viewer menu.
+                            setViewerToolbarVisible(true);
+                        } else {
+                            // Bottom-to-top: open the cloud-delete confirmation.
+                            confirmDeleteViewerItem();
+                        }
+                        return true;
+                    }
+                    return false;
+                case MotionEvent.ACTION_CANCEL:
+                    resetGesture();
+                    return true;
+                default:
+                    return gestureAxis != AXIS_NONE;
+            }
+        }
+
+        private void resetGesture() {
+            gestureAxis = AXIS_NONE;
+            startX = 0f;
+            startY = 0f;
+        }
+    }
+
+    private String getMailCloudUserAgent() {
+        return BuildConfig.IS_MOBILE ? "MailCloud-Mobile/1.0.31" : "MailCloud-TV/1.5.42";
+    }
+
+    private LinearLayout newRoot() {
+        LinearLayout view = new LinearLayout(this);
+        view.setOrientation(LinearLayout.VERTICAL);
+        view.setBackgroundColor(BG);
+        if (BuildConfig.IS_MOBILE) {
+            ViewCompat.setOnApplyWindowInsetsListener(view, (target, windowInsets) -> {
+                Insets safeInsets = windowInsets.getInsets(
+                        WindowInsetsCompat.Type.systemBars()
+                                | WindowInsetsCompat.Type.displayCutout());
+                target.setPadding(
+                        safeInsets.left, safeInsets.top,
+                        safeInsets.right, safeInsets.bottom);
+                return windowInsets;
+            });
+        }
+        setContentView(view);
+        if (BuildConfig.IS_MOBILE) {
+            ViewCompat.requestApplyInsets(view);
+        }
+        return view;
+    }
+
+    private void applyFocusStyle(View view, int normalColor, int focusedColor, int radius) {
+        view.setFocusable(true);
+        view.setOnFocusChangeListener((focusedView, hasFocus) ->
+                applyFocusAppearance(focusedView, hasFocus, normalColor, focusedColor, radius));
+        applyFocusAppearance(view, view.hasFocus(), normalColor, focusedColor, radius);
+    }
+
+    private void applyFocusAppearance(View view, boolean hasFocus,
+                                      int normalColor, int focusedColor, int radius) {
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(hasFocus ? focusedColor : normalColor);
+        background.setCornerRadius(dp(radius));
+        background.setStroke(
+                dp(hasFocus ? 3 : 1),
+                hasFocus ? 0xFFB8DCFF : 0xFF46566F);
+        view.setBackground(background);
+        view.setElevation(hasFocus ? dp(6) : 0f);
+    }
+
+    private TextView toolbarAction(String value) {
+        TextView view = text(value, 14, TEXT, true);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(dp(12), dp(8), dp(12), dp(8));
+        view.setBackground(round(0xFF35465F, 10));
+        view.setFocusable(true);
+        applyFocusStyle(view, 0xFF35465F, 0xFF315783, 10);
+        return view;
+    }
+
+    private Button button(String value) {
+        Button button = new Button(this);
+        button.setText(value);
+        button.setTextColor(TEXT);
+        button.setTextSize(16);
+        button.setAllCaps(false);
+        button.setBackground(round(ACCENT, 12));
+        button.setFocusable(true);
+        applyFocusStyle(button, ACCENT, 0xFF347DD0, 12);
+        return button;
+    }
+
+    private void addViewerToolbarAction(LinearLayout row, TextView action) {
+        if (BuildConfig.IS_MOBILE) {
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(36), 1f);
+            params.leftMargin = dp(1);
+            params.rightMargin = dp(1);
+            row.addView(action, params);
+        } else {
+            row.addView(action);
+        }
+    }
+
+    private TextView compactToolbarAction(String value) {
+        TextView view = toolbarAction(value);
+        view.setTextSize(BuildConfig.IS_MOBILE ? 10 : 11);
+        int horizontalPadding = BuildConfig.IS_MOBILE ? 2 : 7;
+        view.setPadding(dp(horizontalPadding), dp(7), dp(horizontalPadding), dp(7));
+        view.setSingleLine(true);
+        view.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        view.setMinWidth(0);
+        return view;
+    }
+
+    private TextView text(String value, int size, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        if (bold) view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        view.setGravity(Gravity.CENTER_VERTICAL);
+        return view;
+    }
+
+    private void styleInput(EditText input) {
+        input.setPadding(dp(14), dp(12), dp(14), dp(12));
+        input.setBackground(round(PANEL, 10));
+        input.setTextSize(16);
+        input.setSelectAllOnFocus(false);
+    }
+
+    private GradientDrawable round(int color, int radius) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(color);
+        drawable.setCornerRadius(dp(radius));
+        return drawable;
+    }
+
+    private LinearLayout.LayoutParams matchWrap() {
+        return new LinearLayout.LayoutParams(-1, -2);
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private String readableSize(long size) {
+        if (size < 1024) return size + " Б";
+        if (size < 1024 * 1024) return String.format(Locale.getDefault(), "%.1f КБ", size / 1024.0);
+        return String.format(Locale.getDefault(), "%.1f МБ", size / (1024.0 * 1024.0));
+    }
+
+    private Bitmap decodeViewerImage(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return null;
+
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+
+        int screenLong = Math.max(
+                getResources().getDisplayMetrics().widthPixels,
+                getResources().getDisplayMetrics().heightPixels);
+        int imageLong = Math.max(bounds.outWidth, bounds.outHeight);
+
+        int sample = 1;
+        while (imageLong / (sample * 2) >= screenLong) {
+            sample *= 2;
+        }
+
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = sample;
+        options.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        return applyExifOrientation(bitmap, bytes);
+    }
+
+    private Bitmap decodeThumbnail(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return null;
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        int sample = 1;
+        while (bounds.outWidth / sample > 640 || bounds.outHeight / sample > 640) sample *= 2;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = sample;
+        options.inPreferredConfig = Bitmap.Config.RGB_565;
+        Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        return applyExifOrientation(bitmap, bytes);
+    }
+
+    private Bitmap applyExifOrientation(Bitmap bitmap, byte[] bytes) {
+        if (bitmap == null || bytes == null || bytes.length == 0) return bitmap;
+
+        try {
+            ExifInterface exif = new ExifInterface(new ByteArrayInputStream(bytes));
+            int rotationDegrees = exif.getRotationDegrees();
+            boolean flipped = exif.isFlipped();
+            if (rotationDegrees == 0 && !flipped) return bitmap;
+
+            Matrix transform = new Matrix();
+            if (rotationDegrees != 0) transform.postRotate(rotationDegrees);
+            if (flipped) transform.postScale(-1f, 1f);
+
+            Bitmap oriented = Bitmap.createBitmap(
+                    bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), transform, true);
+            if (oriented != bitmap) bitmap.recycle();
+            return oriented;
+        } catch (IOException | RuntimeException ignored) {
+            // Some formats or damaged files may not contain readable EXIF data.
+            // Keep the decoded pixels rather than failing to display the image.
+            return bitmap;
+        }
+    }
+
+    private String encrypt(String value) {
+        if (value == null || value.isEmpty()) return "";
+        try {
+            KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            if (!store.containsAlias(KEY_ALIAS)) {
+                KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+                generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setRandomizedEncryptionRequired(true)
+                        .build());
+                generator.generateKey();
+            }
+            SecretKey key = (SecretKey) store.getKey(KEY_ALIAS, null);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, key);
+            byte[] encrypted = cipher.doFinal(value.getBytes(StandardCharsets.UTF_8));
+            byte[] iv = cipher.getIV();
+            return android.util.Base64.encodeToString(iv, android.util.Base64.NO_WRAP) + ":" +
+                    android.util.Base64.encodeToString(encrypted, android.util.Base64.NO_WRAP);
+        } catch (Exception exception) {
+            return "";
+        }
+    }
+
+    private String decrypt(String encoded) {
+        if (encoded == null || encoded.isEmpty()) return "";
+        try {
+            String[] parts = encoded.split(":", 2);
+            if (parts.length != 2) return "";
+            byte[] iv = android.util.Base64.decode(parts[0], android.util.Base64.NO_WRAP);
+            byte[] ciphertext = android.util.Base64.decode(parts[1], android.util.Base64.NO_WRAP);
+            KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            SecretKey key = (SecretKey) store.getKey(KEY_ALIAS, null);
+            if (key == null) return "";
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+            return new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
+        } catch (Exception exception) {
+            return "";
+        }
+    }
+
+    @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        userInteractionVersion++;
+    }
+
+    @Override
+    protected void onPause() {
+        if (showingViewer && currentViewer != null) {
+            galleryFocusUrl = currentViewer.url;
+        }
+        persistGalleryPosition();
+        super.onPause();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (showingViewer) {
+            returnToGallery();
+        } else if (folderNavigationMode || level > 0) {
+            navigateCalendarBack();
+        } else {
+            super.onBackPressed();
+        }
     }
 
     @Override
     protected void onDestroy() {
-        stopScroll();
-        handler.removeCallbacksAndMessages(null);
-        if (web != null) web.destroy();
+        persistGalleryPosition();
+        uiHandler.removeCallbacks(radioLongPressRunnable);
+        if (radioStationDialog != null && radioStationDialog.isShowing()) {
+            radioStationDialog.dismiss();
+        }
+        if (availableUpdateDialog != null && availableUpdateDialog.isShowing()) {
+            availableUpdateDialog.dismiss();
+        }
+        maintenanceCancelRequested = true;
+        if (maintenanceCancellation != null) maintenanceCancellation.cancel();
+        dismissMaintenanceProgress();
+        stopSlideshow();
+        stopRadioPlayback();
+        releaseVideoPlayer();
+        if (radioPlayer != null) {
+            radioPlayer.release();
+            radioPlayer = null;
+        }
+        uiHandler.removeCallbacksAndMessages(null);
+        cancelViewerImageLoad();
+        for (Future<?> task : thumbnailTasks.values()) task.cancel(true);
+        thumbnailTasks.clear();
+        radioWorker.shutdownNow();
+        mediaMaintenanceWorker.shutdownNow();
+        updateChecker.shutdownNow();
+        backgroundIndexer.shutdownNow();
+        mediaMetadataIndexer.shutdownNow();
+        worker.shutdownNow();
+        viewerLoader.shutdownNow();
+        thumbnails.shutdownNow();
+        if (indexDatabase != null) indexDatabase.close();
         super.onDestroy();
     }
 }
