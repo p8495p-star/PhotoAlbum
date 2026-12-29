@@ -34,6 +34,8 @@ final class MediaDateResolver {
             Pattern.CASE_INSENSITIVE);
     private static final Pattern PIXEL = Pattern.compile(
             "(?i)^PXL_(\\d{4})(\\d{2})(\\d{2})_(\\d{2})(\\d{2})(\\d{2})(\\d{0,3})");
+    private static final Pattern CAMERA_COMPACT = Pattern.compile(
+            "(?i)(?:^|[^A-Z0-9])(?:IMG|VID|MOV|DSC|CAM|DCIM|PHOTO|VIDEO)(\\d{4})(\\d{2})(\\d{2})(\\d{2})(\\d{2})(\\d{2})(?:[^0-9]|$)");
     private static final Pattern CAMERA = Pattern.compile(
             "(?i)(?:^|[^A-Z0-9])(?:IMG|VID|MOV|DSC|CAM|DCIM|PHOTO|VIDEO)[_-](\\d{4})(\\d{2})(\\d{2})[_-](\\d{2})(\\d{2})(\\d{2})(\\d{0,3})(?:[^0-9]|$)");
     private static final Pattern SCREENSHOT = Pattern.compile(
@@ -139,6 +141,19 @@ final class MediaDateResolver {
                 ? "Причина не указана." : message.replace('\n', ' ').replace('\r', ' ');
     }
 
+    /**
+     * Uses local filename and already indexed WebDAV timestamps when a metadata
+     * reader cannot provide a date. A null result means no trustworthy fallback
+     * exists and the caller should keep the metadata retry marker.
+     */
+    static DateInfo fromAvailableFallback(String filename, long createdAt, long modifiedAt) {
+        DateInfo info = fromFilename(filename);
+        if (info != null) return info;
+        if (createdAt > 0L) return new DateInfo(createdAt, "WEBDAV_CREATED");
+        if (modifiedAt > 0L) return new DateInfo(0L, "WEBDAV_MODIFIED");
+        return null;
+    }
+
     static DateInfo fromVideoMetadata(String value) {
         long time = parseFlexible(value);
         return time > 0L ? new DateInfo(time, "VIDEO_METADATA") : null;
@@ -150,6 +165,11 @@ final class MediaDateResolver {
         Matcher m = PIXEL.matcher(name);
         if (m.find()) {
             DateInfo d = groups(m, true, "FILENAME_PIXEL_UTC");
+            if (d != null) return d;
+        }
+        m = CAMERA_COMPACT.matcher(name);
+        if (m.find()) {
+            DateInfo d = groups(m, false, "FILENAME_COMPACT_TIMESTAMP");
             if (d != null) return d;
         }
         m = CAMERA.matcher(name);
