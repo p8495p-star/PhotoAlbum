@@ -1438,8 +1438,10 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         HashMap<String, String> hashes = new HashMap<>();
         String sql = "SELECT h.url, h.sha256 FROM " + TABLE_HASH_CACHE + " h"
                 + " INNER JOIN " + TABLE_MEDIA + " m ON m.url = h.url"
-                + " AND m.size = h.size AND m.modified_at = h.modified_at";
-        try (Cursor cursor = getReadableDatabase().rawQuery(sql, null)) {
+                + " AND m.size = h.size AND m.modified_at = h.modified_at"
+                + " WHERE h.sha256 != ?";
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                sql, new String[]{"!UNVERIFIABLE!"})) {
             while (cursor.moveToNext()) hashes.put(cursor.getString(0), cursor.getString(1));
         }
         return hashes;
@@ -1455,6 +1457,19 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             while (cursor.moveToNext()) etags.put(cursor.getString(0), cursor.getString(1));
         }
         return etags;
+    }
+
+    /** Remembers that the provider has no strong ETag, so this version cannot be auto-deleted. */
+    synchronized void markFileHashUnverifiable(WebDavClient.MediaFile item) {
+        if (item == null || item.url == null || item.url.isEmpty() || item.size <= 0L) return;
+        ContentValues values = new ContentValues();
+        values.put("url", item.url);
+        values.put("size", item.size);
+        values.put("modified_at", item.modifiedAt);
+        values.put("sha256", "!UNVERIFIABLE!");
+        values.put("etag", DuplicateDeletionSafety.UNSAFE_ETAG_MARKER);
+        getWritableDatabase().insertWithOnConflict(
+                TABLE_HASH_CACHE, null, values, SQLiteDatabase.CONFLICT_REPLACE);
     }
 
     synchronized void updateFileHash(WebDavClient.MediaFile item, String hash) {
