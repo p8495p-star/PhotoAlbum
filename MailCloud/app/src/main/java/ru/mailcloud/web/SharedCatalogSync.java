@@ -10,6 +10,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Append-only WebDAV change journal shared by MailCloud phone and TV.
@@ -23,8 +25,11 @@ final class SharedCatalogSync {
     static final String CATALOG_FOLDER = ".mailcloud-catalog";
     private static final String DEVICES_FOLDER = "devices";
     private static final String EVENTS_FOLDER = "events";
+    private static final String SNAPSHOTS_FOLDER = "snapshots";
     private static final int MAX_HEAD_BYTES = 8 * 1024;
-    private static final int MAX_EVENT_BYTES = 64 * 1024;
+    private static final int MAX_EVENT_BYTES = 256 * 1024;
+    private static final int MAX_SNAPSHOT_CHUNK_BYTES = 1024 * 1024;
+    private static final int SNAPSHOT_ITEMS_PER_CHUNK = 200;
     private static final int MAX_OUTBOX_BATCH = 250;
     private static final int MAX_PULL_PER_DEVICE_PER_SYNC = 500;
 
@@ -54,11 +59,17 @@ final class SharedCatalogSync {
         String root = ensureFolder(client, client.rootUrl(), CATALOG_FOLDER);
         String devicesRoot = ensureFolder(client, root, DEVICES_FOLDER);
         String eventsRoot = ensureFolder(client, root, EVENTS_FOLDER);
+        String snapshotsRoot = ensureFolder(client, root, SNAPSHOTS_FOLDER);
 
         ensureFolder(client, devicesRoot, deviceId);
         String ownEventsRoot = ensureFolder(client, eventsRoot, deviceId);
 
         int published = publishPendingEvents(client, database, deviceId, ownEventsRoot);
+        ensureOwnSnapshot(client, database, snapshotsRoot, deviceId);
+        // Changes can arrive while a one-time snapshot is being serialized/uploaded.
+        // They are sequenced after snapshot_sequence and remain replayable by new devices.
+        published += publishPendingEvents(client, database, deviceId, ownEventsRoot);
+
         long headSequence = database.getSharedCatalogPublishedSequence();
         publishHead(client, database, devicesRoot, deviceId, headSequence);
 
@@ -82,6 +93,174 @@ final class SharedCatalogSync {
 
         return new Result(published, pulled, applied, hasMore);
     }
+
+    /**
+     * Hydrates an empty installation from an already-published device snapshot.
+     * If no complete snapshot exists (or a chunk is damaged), the caller falls
+     * back to a normal full WebDAV scan. A partial import is always cleared.
+     */
+    static boolean bootstrapFromAnySnapshot(
+            WebDavClient client, MediaIndexDatabase database) throws IOException {
+        if (client == null || database == null || database.getFileCount() > 0L) return false;
+
+        String catalogRoot = childFolderUrl(client.rootUrl(), CATALOG_FOLDER);
+        if (!client.collectionExists(catalogRoot)) return false;
+        String devicesRoot = childFolderUrl(catalogRoot, DEVICES_FOLDER);
+        if (!client.collectionExists(devicesRoot)) return false;
+        String snapshotsRoot = childFolderUrl(catalogRoot, SNAPSHOTS_FOLDER);
+        String localDeviceId = database.getSharedCatalogDeviceId();
+
+        ArrayList<WebDavClient.CloudEntry> devices = client.listRawChildren(devicesRoot);
+        for (WebDavClient.CloudEntry device : devices) {
+            if (!device.directory || device.name == null
+                    || !isValidDeviceId(device.name) || device.name.equals(localDeviceId)) continue;
+
+            String remoteHeadUrl = childFileUrl(childFolderUrl(devicesRoot, device.name), "head.json");
+            if (!client.resourceExists(remoteHeadUrl)) continue;
+
+            try {
+                JSONObject head = new JSONObject(client.readTextFile(remoteHeadUrl, MAX_HEAD_BYTES));
+                if (head.optInt("schema", -1) != SharedCatalogEvent.SCHEMA_VERSION
+                        || !device.name.equals(head.optString("device_id", ""))
+                        || !head.optBoolean("snapshot_ready", false)) continue;
+
+                String snapshotId = head.optString("snapshot_id", "");
+                long snapshotSequence = head.optLong("snapshot_sequence", -1L);
+                int chunkCount = head.optInt("snapshot_chunks", 0);
+                long expectedItems = head.optLong("snapshot_items", -1L);
+                long latestSequence = head.optLong("latest_sequence", -1L);
+                if (!isValidDeviceId(snapshotId) || snapshotSequence < 0L
+                        || latestSequence < snapshotSequence
+                        || chunkCount <= 0 || chunkCount > 10000
+                        || expectedItems <= 0L || expectedItems > 1_000_000L) continue;
+
+                String deviceSnapshotsRoot = childFolderUrl(snapshotsRoot, device.name);
+                String snapshotFolder = childFolderUrl(deviceSnapshotsRoot, snapshotId);
+                long importedItems = 0L;
+
+                for (int chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++) {
+                    String chunkName = String.format(java.util.Locale.US, "%06d.json", chunkIndex);
+                    String chunkUrl = childFileUrl(snapshotFolder, chunkName);
+                    JSONObject chunk = new JSONObject(
+                            client.readTextFile(chunkUrl, MAX_SNAPSHOT_CHUNK_BYTES));
+                    if (chunk.optInt("schema", -1) != SharedCatalogEvent.SCHEMA_VERSION
+                            || !device.name.equals(chunk.optString("device_id", ""))
+                            || !snapshotId.equals(chunk.optString("snapshot_id", ""))
+                            || chunk.optInt("chunk_index", -1) != chunkIndex) {
+                        throw new IOException("Фрагмент снимка общего каталога не прошёл проверку.");
+                    }
+
+                    org.json.JSONArray array = chunk.getJSONArray("items");
+                    if (array.length() <= 0 || array.length() > SNAPSHOT_ITEMS_PER_CHUNK) {
+                        throw new IOException("Некорректный размер фрагмента снимка каталога.");
+                    }
+                    ArrayList<MediaIndexDatabase.CatalogSnapshotRecord> records =
+                            new ArrayList<>(array.length());
+                    for (int i = 0; i < array.length(); i++) {
+                        JSONObject item = array.getJSONObject(i);
+                        String url = item.getString("url");
+                        if (!client.isInsideRootResource(url)) {
+                            throw new IOException("Снимок каталога содержит адрес вне облака.");
+                        }
+                        WebDavClient.MediaFile media = new WebDavClient.MediaFile(
+                                url, item.getString("name"), item.optBoolean("is_video", false),
+                                item.optLong("size", 0L), item.optLong("modified_at", 0L),
+                                item.optLong("date_taken", 0L), item.optLong("created_at", 0L),
+                                item.optString("date_source", ""));
+                        int rotation = item.optInt("rotation_degrees", 0);
+                        Boolean screenshot = item.has("is_screenshot")
+                                ? item.getBoolean("is_screenshot") : null;
+                        String hash = item.has("sha256") ? item.getString("sha256") : null;
+                        records.add(new MediaIndexDatabase.CatalogSnapshotRecord(
+                                media, rotation, screenshot, hash));
+                    }
+                    database.applySharedCatalogSnapshotBatch(records);
+                    importedItems += records.size();
+                }
+
+                if (importedItems != expectedItems) {
+                    throw new IOException("Количество файлов в снимке общего каталога не совпало.");
+                }
+                database.finishSharedCatalogSnapshotImport(device.name, snapshotSequence);
+                return true;
+            } catch (Exception snapshotFailure) {
+                database.clearPartialSharedCatalogSnapshotImport();
+                android.util.Log.w("SharedCatalogSync",
+                        "Не удалось загрузить снимок устройства " + device.name
+                                + "; выполняется резервное полное сканирование.",
+                        snapshotFailure);
+            }
+        }
+        return false;
+    }
+
+    private static void ensureOwnSnapshot(
+            WebDavClient client,
+            MediaIndexDatabase database,
+            String snapshotsRoot,
+            String deviceId) throws IOException {
+        if (!database.isSharedCatalogSeeded()
+                || database.isSharedCatalogSnapshotImported()
+                || database.isSharedCatalogSnapshotPublished()) return;
+
+        String snapshotId = UUID.randomUUID().toString().replace("-", "");
+        long snapshotSequence = database.getSharedCatalogPublishedSequence();
+        String deviceSnapshotsRoot = ensureFolder(client, snapshotsRoot, deviceId);
+        String snapshotFolder = ensureFolder(client, deviceSnapshotsRoot, snapshotId);
+        String afterUrl = "";
+        int chunkIndex = 0;
+        long itemCount = 0L;
+
+        while (true) {
+            List<MediaIndexDatabase.CatalogSnapshotRecord> records =
+                    database.loadCatalogSnapshotPage(afterUrl, SNAPSHOT_ITEMS_PER_CHUNK);
+            if (records.isEmpty()) break;
+
+            JSONObject chunk = new JSONObject();
+            try {
+                chunk.put("schema", SharedCatalogEvent.SCHEMA_VERSION);
+                chunk.put("device_id", deviceId);
+                chunk.put("snapshot_id", snapshotId);
+                chunk.put("chunk_index", chunkIndex);
+                org.json.JSONArray array = new org.json.JSONArray();
+                for (MediaIndexDatabase.CatalogSnapshotRecord record : records) {
+                    WebDavClient.MediaFile media = record.media;
+                    JSONObject item = new JSONObject();
+                    item.put("url", media.url);
+                    item.put("name", media.name);
+                    item.put("is_video", media.video);
+                    item.put("size", media.size);
+                    item.put("modified_at", media.modifiedAt);
+                    item.put("created_at", media.createdAt);
+                    item.put("date_taken", media.dateTaken);
+                    item.put("date_source", media.dateSource);
+                    if (record.rotationDegrees != 0) item.put("rotation_degrees", record.rotationDegrees);
+                    if (record.screenshot != null) item.put("is_screenshot", record.screenshot);
+                    if (record.sha256 != null && !record.sha256.isEmpty()) item.put("sha256", record.sha256);
+                    array.put(item);
+                }
+                chunk.put("items", array);
+            } catch (JSONException exception) {
+                throw new IOException("Не удалось сформировать фрагмент снимка общего каталога.", exception);
+            }
+
+            String payload = chunk.toString();
+            if (payload.getBytes(StandardCharsets.UTF_8).length > MAX_SNAPSHOT_CHUNK_BYTES) {
+                throw new IOException("Фрагмент снимка общего каталога превысил допустимый размер.");
+            }
+            String chunkName = String.format(java.util.Locale.US, "%06d.json", chunkIndex);
+            client.putTextFile(childFileUrl(snapshotFolder, chunkName), payload, true);
+            chunkIndex++;
+            itemCount += records.size();
+            afterUrl = records.get(records.size() - 1).media.url;
+        }
+
+        if (itemCount <= 0L || chunkIndex <= 0) return;
+        database.markSharedCatalogSnapshotPublished(
+                snapshotId, snapshotSequence, chunkIndex, itemCount);
+    }
+
+
 
     private static final class PullResult {
         final int pulled;
@@ -149,6 +328,14 @@ final class SharedCatalogSync {
             head.put("schema", SharedCatalogEvent.SCHEMA_VERSION);
             head.put("device_id", deviceId);
             head.put("latest_sequence", Math.max(0L, latestSequence));
+            boolean snapshotReady = database.isSharedCatalogSnapshotPublished();
+            head.put("snapshot_ready", snapshotReady);
+            if (snapshotReady) {
+                head.put("snapshot_id", database.getSharedCatalogSnapshotId());
+                head.put("snapshot_sequence", database.getSharedCatalogSnapshotSequence());
+                head.put("snapshot_chunks", database.getSharedCatalogSnapshotChunkCount());
+                head.put("snapshot_items", database.getSharedCatalogSnapshotItemCount());
+            }
             head.put("updated_at", System.currentTimeMillis());
         } catch (JSONException impossible) {
             throw new IOException("Не удалось сформировать заголовок общего каталога.", impossible);
