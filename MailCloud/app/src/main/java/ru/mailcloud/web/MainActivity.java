@@ -936,6 +936,12 @@ public class MainActivity extends Activity {
         // cloud files at the same time.
         if (screenshotSearchRunning) {
             screenshotDeferredMediaMetadata.set(true);
+            // Close the small race where the search finishes immediately after
+            // this worker observes the running flag.
+            if (!screenshotSearchRunning
+                    && screenshotDeferredMediaMetadata.compareAndSet(true, false)) {
+                requestMetadataCalendarRefresh(userInteractionVersion);
+            }
             return false;
         }
         try {
@@ -1103,6 +1109,11 @@ public class MainActivity extends Activity {
     }
 
     private View makeScreenshotSearchBanner() {
+        screenshotSearchAction = null;
+        screenshotSearchNextAction = null;
+        screenshotSearchDismissAction = null;
+        screenshotSearchStatusView = null;
+        screenshotSearchProgressBar = null;
         if (!screenshotSearchRunning && !screenshotSearchFinished && !screenshotSearchFailed) {
             return null;
         }
@@ -6168,8 +6179,7 @@ public class MainActivity extends Activity {
                 screenshotSearchProgressMax = Math.max(1, selectedBatchSize);
                 screenshotSearchFound = found;
                 screenshotSearchRemainingCandidates = pendingCandidates;
-                screenshotDeferredMediaMetadata.set(false);
-                if (screenshotDeferredMediaMetadata.getAndSet(false)) {
+                if (screenshotDeferredMediaMetadata.compareAndSet(true, false)) {
                     requestMetadataCalendarRefresh(userInteractionVersion);
                 }
                 if (publishSharedEvents) requestSharedCatalogSync();
