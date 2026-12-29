@@ -584,6 +584,24 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             try {
                 client.testConnection();
+
+                // A clean installation can hydrate its local SQLite index from
+                // another device's completed catalogue snapshot. Only fall back
+                // to a full WebDAV scan when no valid snapshot is available.
+                if (SharedCatalogSync.bootstrapFromAnySnapshot(client, indexDatabase)) {
+                    if (BuildConfig.IS_MOBILE) runAutomaticUploadIfConfigured();
+                    long snapshotLatestTimestamp = indexDatabase.getLatestTimestamp("all");
+                    runOnUiThread(() -> {
+                        if (isFinishing()) return;
+                        selected.clear();
+                        filter = "all";
+                        mediaPage = 0;
+                        showLatestDay();
+                    });
+                    scheduleAutomaticIndexSync(snapshotLatestTimestamp);
+                    return;
+                }
+
                 if (BuildConfig.IS_MOBILE) runAutomaticUploadIfConfigured();
 
                 final String syncToken = java.util.UUID.randomUUID().toString();
