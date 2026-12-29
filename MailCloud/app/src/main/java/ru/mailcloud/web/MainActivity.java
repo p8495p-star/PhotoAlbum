@@ -2533,6 +2533,11 @@ public class MainActivity extends Activity {
                     entry.url, entry.name, entry.video, entry.size,
                     entry.modifiedAt, 0L, entry.createdAt, "");
             WebDavClient.MediaFile cached = cachedByUrl.get(entry.url);
+            if (cached == null) {
+                // The folder listing also contains files from other calendar days.
+                // Reuse their indexed metadata instead of treating every one as new.
+                cached = indexDatabase.getCachedDateFor(incoming);
+            }
             boolean changed = cached == null
                     || cached.size != incoming.size
                     || cached.modifiedAt != incoming.modifiedAt
