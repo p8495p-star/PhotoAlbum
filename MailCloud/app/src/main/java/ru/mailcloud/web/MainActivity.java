@@ -137,6 +137,7 @@ public class MainActivity extends Activity {
     private static final int MAX_FULL_HEIF_METADATA_BYTES = 12 * 1024 * 1024;
     private static final int MAX_MAINTENANCE_REVIEW_ITEMS = 100;
     private static final int METADATA_PREFIX_BYTES = 1024 * 1024;
+    private static final int SCREENSHOT_METADATA_PREFIX_BYTES = 256 * 1024;
     private static final int THUMBNAIL_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
     private static final int THUMBNAIL_CACHE_BYTES = 12 * 1024 * 1024;
     private static final long VIDEO_THUMBNAIL_IDLE_DELAY_MS = 1800L;
@@ -5839,6 +5840,7 @@ public class MainActivity extends Activity {
             boolean networkUnavailable = false;
             String fatalError = null;
             long startedAt = System.currentTimeMillis();
+            AtomicBoolean screenshotDnsErrorLogged = new AtomicBoolean(false);
             java.util.concurrent.atomic.AtomicLong downloadedBytes =
                     new java.util.concurrent.atomic.AtomicLong();
 
@@ -5887,7 +5889,7 @@ public class MainActivity extends Activity {
 
                 candidateCount = metadataCandidates.size();
                 if (cancelled) {
-                    indexDatabase.setScreenshotScanCursor("");
+                    // Preserve the saved cursor. No new EXIF work has been committed.
                 } else if (metadataCandidates.isEmpty()) {
                     // There is nothing left to classify in this pass.
                     indexDatabase.setScreenshotScanCursor("");
@@ -5930,7 +5932,8 @@ public class MainActivity extends Activity {
                                 Future<ScreenshotMetadataCheck> future = completion.submit(() -> {
                                     try {
                                         byte[] prefix = client.downloadMetadataPrefix(
-                                                item.url, METADATA_PREFIX_BYTES, maintenanceCancellation);
+                                                item.url, SCREENSHOT_METADATA_PREFIX_BYTES,
+                                            maintenanceCancellation);
                                         downloadedBytes.addAndGet(prefix.length);
                                         MediaDateResolver.ScreenshotInspection inspection =
                                                 MediaDateResolver.inspectScreenshotImage(prefix);
@@ -5976,8 +5979,10 @@ public class MainActivity extends Activity {
                                             return new ScreenshotMetadataCheck(item, false);
                                         }
                                         if (ScreenshotNetworkFailureClassifier.isNameResolutionFailure(networkFailure)) {
-                                            AppErrorLog.record("SCREENSHOT_DNS_UNAVAILABLE",
-                                                    "webdav.cloud.mail.ru", networkFailure);
+                                            if (screenshotDnsErrorLogged.compareAndSet(false, true)) {
+                                                AppErrorLog.record("SCREENSHOT_DNS_UNAVAILABLE",
+                                                        "webdav.cloud.mail.ru", networkFailure);
+                                            }
                                             WebDavClient.CancellationToken cancellation = maintenanceCancellation;
                                             if (cancellation != null) cancellation.cancel();
                                             screenshotNetworkUnavailable.set(true);
@@ -6197,7 +6202,7 @@ public class MainActivity extends Activity {
                             + "; найдено всего: " + found
                             + "; осталось без проверки: " + pendingCandidates
                             + ". После восстановления сети нажми «Повторить» — поиск продолжится с места остановки.";
-                    updateScreenshotSearchBanner();
+                    showCalendar();
                     Toast.makeText(this,
                             "Связь с облаком прервалась. Результаты сохранены; можно продолжить позже.",
                             Toast.LENGTH_LONG).show();
@@ -6210,7 +6215,7 @@ public class MainActivity extends Activity {
                     screenshotSearchError = error;
                     screenshotSearchStatus = "Ошибка поиска. Проверено в партии: "
                             + checkedInBatch + ". " + error;
-                    updateScreenshotSearchBanner();
+                    showCalendar();
                     Toast.makeText(this, "Поиск скриншотов завершился с ошибкой.",
                             Toast.LENGTH_LONG).show();
                     return;
@@ -6241,7 +6246,7 @@ public class MainActivity extends Activity {
                                     + "; осталось: " + pendingCandidates,
                             Toast.LENGTH_LONG).show();
                 }
-                updateScreenshotSearchBanner();
+                showCalendar();
             });
         });
     }
