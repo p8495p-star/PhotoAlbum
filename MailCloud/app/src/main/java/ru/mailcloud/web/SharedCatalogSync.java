@@ -254,14 +254,14 @@ final class SharedCatalogSync {
     private static String ensureFolder(
             WebDavClient client, String parentUrl, String folderName) throws IOException {
         String folderUrl = childFolderUrl(parentUrl, folderName);
-        if (client.resourceExists(folderUrl)) return folderUrl;
+        if (client.collectionExists(folderUrl)) return folderUrl;
         try {
             client.createFolder(parentUrl, folderName);
         } catch (IOException createFailure) {
             // Another request from the same account may have created it.
-            if (!client.resourceExists(folderUrl)) throw createFailure;
+            if (!client.collectionExists(folderUrl)) throw createFailure;
         }
-        if (!client.resourceExists(folderUrl)) {
+        if (!client.collectionExists(folderUrl)) {
             throw new IOException("Не удалось создать папку общего каталога: " + folderName);
         }
         return folderUrl;
