@@ -648,6 +648,7 @@ public class MainActivity extends Activity {
                 requestSharedCatalogSync();
             } catch (Exception exception) {
                 foregroundIndexScanInProgress = false;
+                AppErrorLog.record("CONNECT_AND_SCAN", "Подключение и первичное сканирование", exception);
                 runOnUiThread(() -> {
                     if (isFinishing()) return;
                     Toast.makeText(this,
@@ -768,6 +769,7 @@ public class MainActivity extends Activity {
                     runOnUiThread(() -> refreshCalendarAfterAutomaticSync(interactionVersionAtStart));
                 }
             } catch (Exception exception) {
+                AppErrorLog.record("BACKGROUND_INDEX_SYNC", "Инкрементальная синхронизация облака", exception);
                 if (!incrementalCompleted) {
                     runOnUiThread(() -> {
                         if (!isFinishing()) {
@@ -5689,6 +5691,17 @@ public class MainActivity extends Activity {
         });
     }
 
+    private static String classifyScreenshotNetworkFailure(IOException error) {
+        String message = error == null ? "" : String.valueOf(error.getMessage());
+        String lower = message.toLowerCase(Locale.ROOT);
+        if (error instanceof java.net.SocketTimeoutException
+                || error instanceof java.io.InterruptedIOException) return "SCREENSHOT_NETWORK_TIMEOUT";
+        if (lower.contains("http 404") || lower.contains("http 410")) return "SCREENSHOT_FILE_MISSING";
+        if (lower.contains("http 401") || lower.contains("http 403")) return "SCREENSHOT_HTTP_AUTH";
+        if (lower.contains("http 5")) return "SCREENSHOT_HTTP_SERVER";
+        return "SCREENSHOT_NETWORK_IO";
+    }
+
     private boolean flushScreenshotMetadataBatch(
             ArrayList<SharedCatalogEvent.ScreenshotResult> batch) {
         if (batch == null || batch.isEmpty()) return false;
@@ -5731,6 +5744,7 @@ public class MainActivity extends Activity {
             int scanned = 0;
             int metadataChecked = 0;
             int metadataErrors = 0;
+            int networkErrors = 0;
             boolean cancelled = false;
             String fatalError = null;
 
@@ -5796,24 +5810,40 @@ public class MainActivity extends Activity {
                                 try {
                                     byte[] prefix = client.downloadMetadataPrefix(
                                             item.url, METADATA_PREFIX_BYTES, maintenanceCancellation);
-                                    Boolean isScreenshot = MediaDateResolver.isScreenshotImage(prefix);
-                                    // Some HEIF containers place EXIF outside the first range.
-                                    // Retry with the complete file only for small HEIC/HEIF images.
-                                    if (isScreenshot == null
+                                    MediaDateResolver.ScreenshotInspection inspection =
+                                            MediaDateResolver.inspectScreenshotImage(prefix);
+                                    if (!inspection.isReadable()
                                             && MediaSearchFilters.isHeifName(item.name)
                                             && item.size > 0L
                                             && item.size <= MAX_FULL_HEIF_METADATA_BYTES) {
                                         byte[] completeFile = client.download(item.url,
                                                 (int) Math.min(item.size, MAX_FULL_HEIF_METADATA_BYTES),
                                                 maintenanceCancellation);
-                                        isScreenshot = MediaDateResolver.isScreenshotImage(completeFile);
+                                        inspection = MediaDateResolver.inspectScreenshotImage(completeFile);
                                     }
-                                    if (isScreenshot != null) {
-                                        indexDatabase.updateScreenshotMetadata(item, isScreenshot);
+                                    if (!inspection.isReadable()) {
+                                        String detail = inspection.errorCode + ": " + inspection.errorMessage;
+                                        AppErrorLog.recordMessage(
+                                                "SCREENSHOT_" + inspection.errorCode, item.name, detail);
+                                        return new ScreenshotMetadataCheck(item, null, "EXIF", detail);
                                     }
-                                    return new ScreenshotMetadataCheck(item, isScreenshot);
-                                } catch (Exception ignored) {
-                                    return new ScreenshotMetadataCheck(item, null);
+                                    indexDatabase.updateScreenshotMetadata(item, inspection.screenshot);
+                                    return new ScreenshotMetadataCheck(item, inspection.screenshot);
+                                } catch (IOException networkFailure) {
+                                    if (maintenanceCancelRequested
+                                            || (maintenanceCancellation != null
+                                                && maintenanceCancellation.isCancelled())) {
+                                        return new ScreenshotMetadataCheck(item, null, "CANCELLED", "Операция отменена.");
+                                    }
+                                    String category = classifyScreenshotNetworkFailure(networkFailure);
+                                    AppErrorLog.record(category, item.name, networkFailure);
+                                    return new ScreenshotMetadataCheck(item, null, "NETWORK",
+                                            category + ": " + String.valueOf(networkFailure.getMessage()));
+                                } catch (Exception failure) {
+                                    AppErrorLog.record("SCREENSHOT_METADATA_TASK", item.name, failure);
+                                    return new ScreenshotMetadataCheck(item, null, "APP",
+                                            failure.getClass().getSimpleName() + ": "
+                                                    + String.valueOf(failure.getMessage()));
                                 }
                             }));
                             active++;
@@ -5827,7 +5857,8 @@ public class MainActivity extends Activity {
                         try {
                             ScreenshotMetadataCheck check = completed.get();
                             if (check.screenshot == null) {
-                                metadataErrors++;
+                                if ("NETWORK".equals(check.errorType)) networkErrors++;
+                                else if (!"CANCELLED".equals(check.errorType)) metadataErrors++;
                             } else {
                                 if (check.screenshot && screenshotUrls.add(check.item.url)) {
                                     screenshots.add(check.item);
@@ -5839,8 +5870,17 @@ public class MainActivity extends Activity {
                                     shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
                                 }
                             }
-                        } catch (ExecutionException | java.util.concurrent.CancellationException exception) {
-                            if (!maintenanceCancelRequested) metadataErrors++;
+                        } catch (ExecutionException exception) {
+                            if (!maintenanceCancelRequested) {
+                                metadataErrors++;
+                                Throwable cause = exception.getCause() == null ? exception : exception.getCause();
+                                AppErrorLog.record("SCREENSHOT_METADATA_EXECUTION", "Фоновая задача EXIF", cause);
+                            }
+                        } catch (java.util.concurrent.CancellationException exception) {
+                            if (!maintenanceCancelRequested) {
+                                metadataErrors++;
+                                AppErrorLog.record("SCREENSHOT_METADATA_CANCELLED", "Фоновая задача EXIF", exception);
+                            }
                         }
 
                         metadataChecked++;
@@ -5849,7 +5889,8 @@ public class MainActivity extends Activity {
                             setScreenshotSearchProgress(metadataChecked, metadataCandidates.size(),
                                     screenshots.size(), "Проверка EXIF: " + metadataChecked + " из "
                                             + metadataCandidates.size() + " • найдено: "
-                                            + screenshots.size() + " • ошибок: " + metadataErrors);
+                                            + screenshots.size() + " • сеть: " + networkErrors
+                                            + " • EXIF/формат: " + metadataErrors);
                         }
                     }
                     cancelled = maintenanceCancelRequested
@@ -5860,6 +5901,7 @@ public class MainActivity extends Activity {
                 cancelled = true;
             } catch (Exception exception) {
                 fatalError = exception.getMessage();
+                AppErrorLog.record("SCREENSHOT_SEARCH", "Общий поиск скриншотов", exception);
             }
 
             shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
@@ -5876,6 +5918,7 @@ public class MainActivity extends Activity {
             final int checkedFiles = scanned;
             final int checkedMetadata = metadataChecked;
             final int unreadable = metadataErrors;
+            final int networkFailed = networkErrors;
             final boolean wasCancelled = cancelled || maintenanceCancelRequested;
             final String error = fatalError;
             runOnUiThread(() -> {
@@ -5914,10 +5957,12 @@ public class MainActivity extends Activity {
                 screenshotSearchFailed = false;
                 screenshotSearchStatus = found == 0
                         ? "Поиск завершён: скриншоты не найдены. Проверено изображений: "
-                                + checkedFiles + ", ошибок чтения: " + unreadable
+                                + checkedFiles + ", ошибок сети: " + networkFailed
+                                + ", ошибок EXIF/формата: " + unreadable
                         : "Поиск завершён: найдено " + found + ". Проверено изображений: "
                                 + checkedFiles + ", EXIF-проверок: " + checkedMetadata
-                                + ", ошибок чтения: " + unreadable
+                                + ", ошибок сети: " + networkFailed
+                                + ", ошибок EXIF/формата: " + unreadable
                                 + ". Для просмотра доступно до " + finalResults.size() + " файлов.";
                 updateScreenshotSearchBanner();
                 Toast.makeText(this, found == 0
@@ -5961,8 +6006,10 @@ public class MainActivity extends Activity {
                 } catch (IOException exception) {
                     if (maintenanceCancelRequested) break;
                     errors++;
+                    AppErrorLog.record("DUPLICATE_HASH_IO", item.name, exception);
                 } catch (Exception exception) {
                     errors++;
+                    AppErrorLog.record("DUPLICATE_HASH", item.name, exception);
                 }
                 processed++;
                 updateMaintenanceProgress(processed, candidateCount,
