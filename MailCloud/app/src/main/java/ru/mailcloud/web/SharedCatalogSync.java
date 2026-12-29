@@ -283,7 +283,7 @@ final class SharedCatalogSync {
                 throw new IOException("Фрагмент снимка общего каталога превысил допустимый размер.");
             }
             String chunkName = String.format(java.util.Locale.US, "%06d.json", chunkIndex);
-            client.putTextFile(childFileUrl(snapshotFolder, chunkName), payload, true);
+            client.putTextFile(childFileUrl(snapshotFolder, chunkName), payload, false);
             chunkIndex++;
             itemCount += records.size();
             afterUrl = records.get(records.size() - 1).media.url;
@@ -343,7 +343,7 @@ final class SharedCatalogSync {
 
                 String eventUrl = childFileUrl(
                         bucketUrl, SharedCatalogEvent.eventFileName(record.sequence));
-                client.putTextFile(eventUrl, record.payload, true);
+                client.putTextFile(eventUrl, record.payload, false);
                 database.markSharedCatalogEventPublished(record.sequence);
                 published++;
             }
