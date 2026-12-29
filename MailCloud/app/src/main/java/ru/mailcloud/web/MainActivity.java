@@ -141,6 +141,7 @@ public class MainActivity extends Activity {
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
     private static final int FOLDER_UPLOAD_REQUEST = 9302;
     private static final int AUTO_UPLOAD_TREE_REQUEST = 9303;
+    private static final int ERROR_LOG_EXPORT_REQUEST = 9304;
 
     private static final class DuplicateGroup {
         final long size;
@@ -157,10 +158,19 @@ public class MainActivity extends Activity {
     private static final class ScreenshotMetadataCheck {
         final WebDavClient.MediaFile item;
         final Boolean screenshot;
+        final String errorType;
+        final String errorMessage;
 
         ScreenshotMetadataCheck(WebDavClient.MediaFile item, Boolean screenshot) {
+            this(item, screenshot, null, null);
+        }
+
+        ScreenshotMetadataCheck(WebDavClient.MediaFile item, Boolean screenshot,
+                                String errorType, String errorMessage) {
             this.item = item;
             this.screenshot = screenshot;
+            this.errorType = errorType;
+            this.errorMessage = errorMessage;
         }
     }
 
@@ -437,6 +447,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        AppErrorLog.initialize(getApplicationContext());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (BuildConfig.IS_MOBILE) {
             WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
@@ -664,6 +675,7 @@ public class MainActivity extends Activity {
             if (result.hasMore) requestSharedCatalogSync();
             return result;
         } catch (Exception exception) {
+            AppErrorLog.record("SHARED_CATALOG_SYNC", ".mailcloud-catalog", exception);
             android.util.Log.w("MailCloud", "Синхронизация общего каталога отложена: "
                     + exception.getMessage());
             return null;
@@ -4485,6 +4497,10 @@ public class MainActivity extends Activity {
         actions.add("Установить дату съёмки из даты создания файла");
         actions.add("Изменить год, месяц и день вручную");
         final int dateToolsStartIndex = BuildConfig.IS_MOBILE ? 6 : 5;
+        final int sharedCatalogStatusIndex = actions.size();
+        actions.add("Общий каталог — статус");
+        final int errorLogIndex = actions.size();
+        actions.add("Ошибки — скачать журнал (" + AppErrorLog.getEntryCount(this) + ")");
 
         new AlertDialog.Builder(this)
                 .setTitle("Настройки")
@@ -4498,6 +4514,14 @@ public class MainActivity extends Activity {
                         return;
                     }
                     if (which == 4) { beginGalleryFolderPicker(); return; }
+                    if (which == sharedCatalogStatusIndex) {
+                        showSharedCatalogStatusDialog();
+                        return;
+                    }
+                    if (which == errorLogIndex) {
+                        requestErrorLogExport();
+                        return;
+                    }
                     if (BuildConfig.IS_MOBILE && which == 5) {
                         showAutoUploadSettingsDialog();
                         return;
@@ -4514,6 +4538,103 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("Закрыть", null)
                 .show();
+    }
+
+    private void requestErrorLogExport() {
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        String timestamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT)
+                .format(new java.util.Date());
+        intent.putExtra(Intent.EXTRA_TITLE, "MailCloud-errors-" + timestamp + ".log");
+        try {
+            startActivityForResult(intent, ERROR_LOG_EXPORT_REQUEST);
+        } catch (Exception exception) {
+            AppErrorLog.record("ERROR_LOG_EXPORT_OPEN", "Сохранение журнала ошибок", exception);
+            Toast.makeText(this,
+                    "Не удалось открыть сохранение файла: " + exception.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void showSharedCatalogStatusDialog() {
+        if (indexDatabase == null) return;
+        String lastSuccess = "ещё не синхронизировался";
+        long lastSuccessAt = indexDatabase.getSharedCatalogLastSuccessAt();
+        if (lastSuccessAt > 0L) {
+            lastSuccess = new SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.ROOT)
+                    .format(new java.util.Date(lastSuccessAt));
+        }
+        String snapshot = indexDatabase.isSharedCatalogSnapshotPublished()
+                ? "опубликован" : "ещё не опубликован";
+        String message = "Расположение в корне Mail.ru WebDAV:\n"
+                + "/.mailcloud-catalog/\n\n"
+                + "Это скрытая папка с журналами событий и частями снимка, а не один общий JSON-файл."
+                + "\n\nID этого устройства: " + indexDatabase.getSharedCatalogDeviceId()
+                + "\nСобытий ожидают отправки: " + indexDatabase.getSharedCatalogPendingEventCount()
+                + "\nСнимок этого устройства: " + snapshot
+                + "\nСнимок другого устройства импортирован: "
+                + (indexDatabase.isSharedCatalogSnapshotImported() ? "да" : "нет")
+                + "\nПоследняя успешная синхронизация: " + lastSuccess;
+        new AlertDialog.Builder(this)
+                .setTitle("Общий облачный каталог")
+                .setMessage(message)
+                .setPositiveButton("Синхронизировать сейчас",
+                        (dialog, which) -> synchronizeSharedCatalogNow())
+                .setNegativeButton("Закрыть", null)
+                .show();
+    }
+
+    private void synchronizeSharedCatalogNow() {
+        if (client == null || indexDatabase == null) {
+            Toast.makeText(this, "Сначала подключись к облаку Mail.ru.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this, "Проверяю общий каталог в облаке…",
+                Toast.LENGTH_SHORT).show();
+        try {
+            sharedCatalogWorker.execute(() -> {
+                try {
+                    SharedCatalogSync.Result result = runSharedCatalogSync();
+                    if (result.applied > 0) refreshAfterSharedCatalogChanges();
+                    String message = "Общий каталог синхронизирован."
+                            + "\nОтправлено событий: " + result.published
+                            + "\nПолучено событий: " + result.pulled
+                            + "\nПрименено изменений: " + result.applied
+                            + "\nОстались следующие события: " + (result.hasMore ? "да" : "нет")
+                            + "\nСобытий в локальной очереди: "
+                            + indexDatabase.getSharedCatalogPendingEventCount();
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            new AlertDialog.Builder(this)
+                                    .setTitle("Синхронизация завершена")
+                                    .setMessage(message)
+                                    .setPositiveButton("ОК", null)
+                                    .show();
+                        }
+                    });
+                } catch (Exception exception) {
+                    AppErrorLog.record("SHARED_CATALOG_MANUAL_SYNC", ".mailcloud-catalog", exception);
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            new AlertDialog.Builder(this)
+                                    .setTitle("Общий каталог недоступен")
+                                    .setMessage((exception.getMessage() == null
+                                            ? exception.getClass().getSimpleName()
+                                            : exception.getMessage())
+                                            + "\n\nПодробности записаны в журнал ошибок в настройках.")
+                                    .setPositiveButton("ОК", null)
+                                    .show();
+                        }
+                    });
+                }
+            });
+        } catch (RuntimeException rejected) {
+            AppErrorLog.record("SHARED_CATALOG_MANUAL_SYNC_QUEUE", ".mailcloud-catalog", rejected);
+            Toast.makeText(this, "Не удалось запустить синхронизацию общего каталога.",
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
     private void beginGalleryFolderPicker() {
@@ -5451,7 +5572,14 @@ public class MainActivity extends Activity {
                 int totalCandidateFiles = 0;
                 int totalUnverifiedCandidates = 0;
 
-                for (ArrayList<WebDavClient.MediaFile> group : bySize.values()) {
+                ArrayList<Map.Entry<Long, ArrayList<WebDavClient.MediaFile>>> orderedSizeGroups =
+                        new ArrayList<>(bySize.entrySet());
+                orderedSizeGroups.sort((left, right) -> {
+                    int countCompare = Integer.compare(right.getValue().size(), left.getValue().size());
+                    return countCompare != 0 ? countCompare : Long.compare(right.getKey(), left.getKey());
+                });
+                for (Map.Entry<Long, ArrayList<WebDavClient.MediaFile>> sizeEntry : orderedSizeGroups) {
+                    ArrayList<WebDavClient.MediaFile> group = sizeEntry.getValue();
                     if (group.size() < 2) continue;
                     ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group);
                     totalCandidateFiles += sorted.size();
@@ -5548,6 +5676,7 @@ public class MainActivity extends Activity {
                     candidateDialog.show();
                 });
             } catch (Exception exception) {
+                AppErrorLog.record("DUPLICATE_SCAN_PREPARATION", "Подготовка поиска дублей", exception);
                 runOnUiThread(() -> {
                     finishMaintenanceOperation();
                     if (!isFinishing()) new AlertDialog.Builder(this)
@@ -6703,6 +6832,23 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == ERROR_LOG_EXPORT_REQUEST) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                try {
+                    OutputStream destination = getContentResolver().openOutputStream(data.getData(), "wt");
+                    if (destination == null) throw new IOException("Не удалось открыть файл назначения.");
+                    AppErrorLog.copyTo(this, destination);
+                    Toast.makeText(this, "Журнал ошибок сохранён.",
+                            Toast.LENGTH_LONG).show();
+                } catch (Exception exception) {
+                    AppErrorLog.record("ERROR_LOG_EXPORT_WRITE", "Запись журнала ошибок", exception);
+                    Toast.makeText(this, "Не удалось сохранить журнал: "
+                                    + exception.getMessage(),
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+            return;
+        }
         if (requestCode == AUTO_UPLOAD_TREE_REQUEST) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 Uri treeUri = data.getData();
