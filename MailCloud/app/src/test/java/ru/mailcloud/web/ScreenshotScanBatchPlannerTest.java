@@ -27,7 +27,7 @@ public class ScreenshotScanBatchPlannerTest {
         assertEquals(2, batch.files.size());
         assertEquals("c.jpg", batch.files.get(0).url);
         assertEquals("d.jpg", batch.files.get(1).url);
-        assertEquals(2, batch.remainingAfterBatch);
+        assertEquals(1, batch.remainingAfterBatch);
         assertFalse(batch.wrappedToStart);
     }
 
