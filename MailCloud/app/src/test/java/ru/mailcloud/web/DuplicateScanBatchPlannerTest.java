@@ -55,16 +55,15 @@ public class DuplicateScanBatchPlannerTest {
     }
 
     @Test
-    public void doesNotSplitPairWhenOnlyOneSlotRemains() {
+    public void doesNotTakeSingleUncachedFileWhenOnlyOneSlotRemains() {
         List<List<String>> groups = Arrays.asList(
-                Arrays.asList("known-a"),
+                Arrays.asList("known-a", "known-b"),
                 Arrays.asList("new-b1", "new-b2"));
         List<Boolean> cached = Arrays.asList(true, false);
 
-        ArrayList<String> first = DuplicateScanBatchPlanner.firstBatchBySizeGroup(groups, cached, 2);
+        ArrayList<String> first = DuplicateScanBatchPlanner.firstBatchBySizeGroup(groups, cached, 3);
 
-        assertEquals(1, first.size());
-        assertEquals("known-a", first.get(0));
+        assertEquals(Arrays.asList("known-a", "known-b"), first);
     }
 
     @Test
