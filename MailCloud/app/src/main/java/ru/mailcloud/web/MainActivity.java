@@ -210,7 +210,7 @@ public class MainActivity extends Activity {
         thread.setDaemon(true);
         return thread;
     });
-    private final ExecutorService selectedDaySyncWorker = Executors.newSingleThreadExecutor(task -> {
+    private final ExecutorService selectedDaySyncWorker = Executors.newFixedThreadPool(2, task -> {
         Thread thread = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
             task.run();
@@ -656,6 +656,12 @@ public class MainActivity extends Activity {
 
     private void enqueueMediaDateEnrichment(
             List<WebDavClient.MediaFile> batch, long interactionVersionAtStart) {
+        enqueueMediaDateEnrichment(batch, interactionVersionAtStart, null);
+    }
+
+    private void enqueueMediaDateEnrichment(
+            List<WebDavClient.MediaFile> batch, long interactionVersionAtStart,
+            String selectedDayKeyForRefresh) {
         if (batch == null || batch.isEmpty() || mediaMetadataIndexer.isShutdown()) return;
 
         ArrayList<WebDavClient.MediaFile> pending = new ArrayList<>();
@@ -684,7 +690,13 @@ public class MainActivity extends Activity {
                 for (WebDavClient.MediaFile item : pending) {
                     metadataEnrichmentQueued.remove(item.url);
                 }
-                if (anyDateUpdated) requestMetadataCalendarRefresh(interactionVersionAtStart);
+                if (anyDateUpdated) {
+                    if (selectedDayKeyForRefresh != null) {
+                        requestSelectedDayMetadataCalendarRefresh(selectedDayKeyForRefresh);
+                    } else {
+                        requestMetadataCalendarRefresh(interactionVersionAtStart);
+                    }
+                }
             });
         } catch (RuntimeException rejected) {
             for (WebDavClient.MediaFile item : pending) metadataEnrichmentQueued.remove(item.url);
@@ -726,6 +738,19 @@ public class MainActivity extends Activity {
             } else {
                 refreshCalendarAfterAutomaticSync(interactionVersionAtStart);
             }
+        });
+    }
+
+    private void requestSelectedDayMetadataCalendarRefresh(String dayKey) {
+        runOnUiThread(() -> {
+            if (isFinishing() || showingViewer || folderNavigationMode || level != 3
+                    || !dayKey.equals(selectedDaySyncKey(selectedYear, selectedMonth, selectedDay))) {
+                return;
+            }
+            // Metadata can move a newly discovered photo to its actual EXIF date.
+            // Refresh only while that same day is still open; the position is saved
+            // by showCalendar() before rebuilding the gallery.
+            showCalendar();
         });
     }
 
@@ -2484,7 +2509,8 @@ public class MainActivity extends Activity {
             for (WebDavClient.MediaFile item : changedRemoteItems) {
                 result.changedUrls.add(item.url);
             }
-            enqueueMediaDateEnrichment(changedRemoteItems, interactionVersionAtStart);
+            enqueueMediaDateEnrichment(changedRemoteItems, interactionVersionAtStart,
+                    selectedDaySyncKey(year, month, day));
         }
 
         if (!result.staleUrls.isEmpty()) {
