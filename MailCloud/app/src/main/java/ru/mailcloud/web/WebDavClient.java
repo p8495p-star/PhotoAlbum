@@ -1153,6 +1153,10 @@ final class WebDavClient {
         }
     }
 
+    boolean isInsideRootResource(String value) {
+        return isInsideRoot(value);
+    }
+
     private boolean isInsideRoot(String value) {
         try {
             URL url = new URL(value);
