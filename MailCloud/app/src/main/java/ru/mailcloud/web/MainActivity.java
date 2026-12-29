@@ -105,6 +105,9 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.Executors;
@@ -207,7 +210,7 @@ public class MainActivity extends Activity {
         thread.setDaemon(true);
         return thread;
     });
-    private final ExecutorService selectedDaySyncWorker = Executors.newSingleThreadExecutor(task -> {
+    private final ExecutorService selectedDaySyncWorker = Executors.newFixedThreadPool(2, task -> {
         Thread thread = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
             task.run();
@@ -216,7 +219,18 @@ public class MainActivity extends Activity {
         return thread;
     });
     private final Set<String> selectedDaySyncQueued = ConcurrentHashMap.newKeySet();
+    private static final int MAX_PARALLEL_SELECTED_DAY_FOLDERS = 3;
+    private final ExecutorService selectedDayFolderSyncWorker =
+            Executors.newFixedThreadPool(MAX_PARALLEL_SELECTED_DAY_FOLDERS, task -> {
+                Thread thread = new Thread(() -> {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    task.run();
+                }, "mailcloud-day-folder-sync");
+                thread.setDaemon(true);
+                return thread;
+            });
     private String lastCompletedSelectedDaySyncKey;
+    private String renderedGalleryDayKey;
     private final ExecutorService mediaMetadataIndexer = Executors.newFixedThreadPool(2, task -> {
         Thread thread = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
@@ -642,6 +656,12 @@ public class MainActivity extends Activity {
 
     private void enqueueMediaDateEnrichment(
             List<WebDavClient.MediaFile> batch, long interactionVersionAtStart) {
+        enqueueMediaDateEnrichment(batch, interactionVersionAtStart, null);
+    }
+
+    private void enqueueMediaDateEnrichment(
+            List<WebDavClient.MediaFile> batch, long interactionVersionAtStart,
+            String selectedDayKeyForRefresh) {
         if (batch == null || batch.isEmpty() || mediaMetadataIndexer.isShutdown()) return;
 
         ArrayList<WebDavClient.MediaFile> pending = new ArrayList<>();
@@ -670,7 +690,13 @@ public class MainActivity extends Activity {
                 for (WebDavClient.MediaFile item : pending) {
                     metadataEnrichmentQueued.remove(item.url);
                 }
-                if (anyDateUpdated) requestMetadataCalendarRefresh(interactionVersionAtStart);
+                if (anyDateUpdated) {
+                    if (selectedDayKeyForRefresh != null) {
+                        requestSelectedDayMetadataCalendarRefresh(selectedDayKeyForRefresh);
+                    } else {
+                        requestMetadataCalendarRefresh(interactionVersionAtStart);
+                    }
+                }
             });
         } catch (RuntimeException rejected) {
             for (WebDavClient.MediaFile item : pending) metadataEnrichmentQueued.remove(item.url);
@@ -715,6 +741,19 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void requestSelectedDayMetadataCalendarRefresh(String dayKey) {
+        runOnUiThread(() -> {
+            if (isFinishing() || showingViewer || folderNavigationMode || level != 3
+                    || !dayKey.equals(selectedDaySyncKey(selectedYear, selectedMonth, selectedDay))) {
+                return;
+            }
+            // Metadata can move a newly discovered photo to its actual EXIF date.
+            // Refresh only while that same day is still open; the position is saved
+            // by showCalendar() before rebuilding the gallery.
+            showCalendar();
+        });
+    }
+
     private void upsertBackgroundBatchSafely(List<WebDavClient.MediaFile> batch) {
         synchronized (deletedUrlsDuringBackgroundSync) {
             ArrayList<WebDavClient.MediaFile> safeItems = new ArrayList<>(batch.size());
@@ -723,6 +762,13 @@ public class MainActivity extends Activity {
             }
             if (!safeItems.isEmpty()) indexDatabase.upsertBatchPreservingScanToken(safeItems);
         }
+    }
+
+    private static final class SelectedDayFolderSyncResult {
+        boolean failed;
+        final ArrayList<String> staleUrls = new ArrayList<>();
+        final ArrayList<WebDavClient.MediaFile> changedRemoteItems = new ArrayList<>();
+        int addedOrUpdated;
     }
 
     private static final class SelectedDaySyncResult {
@@ -822,6 +868,14 @@ public class MainActivity extends Activity {
     }
 
     private void showCalendar() {
+        // Only persist the position when the current view actually belongs to the
+        // selected day. Date-selection handlers reset the position before changing
+        // selectedDay, so the previous day's scroll must not leak into a new date.
+        if (level == 3 && renderedGalleryDayKey != null
+                && renderedGalleryDayKey.equals(
+                        selectedDaySyncKey(selectedYear, selectedMonth, selectedDay))) {
+            persistGalleryPosition();
+        }
         viewerOpenRequestToken++;
         clearViewerTransitionOverlay();
         releaseVideoPlayer();
@@ -840,17 +894,7 @@ public class MainActivity extends Activity {
         mediaThumbnailViews.clear();
         mediaItemsByUrl.clear();
         galleryScrollView = null;
-        if (!folderNavigationMode && level == 3 && client != null && indexDatabase != null) {
-            String dayKey = selectedDaySyncKey(selectedYear, selectedMonth, selectedDay);
-            boolean syncQueued = selectedDaySyncQueued.contains(dayKey);
-            if (SelectedDaySyncGate.shouldWait(
-                    level, folderNavigationMode, true,
-                    dayKey, lastCompletedSelectedDaySyncKey, syncQueued)) {
-                if (syncQueued) showSelectedDaySyncProgress();
-                else scheduleSelectedDaySync();
-                return;
-            }
-        } else if (folderNavigationMode || level != 3) {
+        if (folderNavigationMode || level != 3) {
             lastCompletedSelectedDaySyncKey = null;
         }
         if (level == 3 || level == 4) loadMediaPage();
@@ -879,7 +923,12 @@ public class MainActivity extends Activity {
         renderCalendarLevel();
         restoreGalleryPosition();
         persistGalleryPosition();
+        renderedGalleryDayKey = level == 3
+                ? selectedDaySyncKey(selectedYear, selectedMonth, selectedDay) : null;
         scheduleVisibleThumbnailLoads();
+        // The gallery is already visible from SQLite. Reconcile this day without
+        // keeping the user on a synchronization/progress screen.
+        scheduleSelectedDaySync();
     }
 
     private boolean restoreSavedGalleryPosition() {
@@ -2298,11 +2347,6 @@ public class MainActivity extends Activity {
         return String.format(Locale.US, "%04d-%02d-%02d", year, month, day);
     }
 
-    private void showSelectedDaySyncProgress() {
-        String dateLabel = selectedDay + " " + monthName(selectedMonth) + " " + selectedYear;
-        showProgress("Синхронизирую " + dateLabel + "…");
-    }
-
     private void scheduleSelectedDaySync() {
         if (folderNavigationMode || level != 3 || client == null || indexDatabase == null
                 || selectedYear <= 0 || selectedMonth <= 0 || selectedDay <= 0) return;
@@ -2311,16 +2355,14 @@ public class MainActivity extends Activity {
         final int month = selectedMonth;
         final int day = selectedDay;
         final String key = selectedDaySyncKey(year, month, day);
-        if (selectedDaySyncQueued.contains(key)) {
-            showSelectedDaySyncProgress();
-            return;
-        }
-        if (!selectedDaySyncQueued.add(key)) {
-            showSelectedDaySyncProgress();
-            return;
-        }
+        if (key.equals(lastCompletedSelectedDaySyncKey) || !selectedDaySyncQueued.add(key)) return;
 
-        showSelectedDaySyncProgress();
+        // Snapshot the currently loaded page on the UI thread. Its folders are
+        // checked first; the rest of the selected day follows in the background.
+        final ArrayList<String> visibleUrls = new ArrayList<>(media.size());
+        for (WebDavClient.MediaFile item : media) {
+            if (item != null && item.url != null) visibleUrls.add(item.url);
+        }
         final long interactionVersionAtStart = userInteractionVersion;
         try {
             selectedDaySyncWorker.execute(() -> {
@@ -2328,7 +2370,7 @@ public class MainActivity extends Activity {
                 Exception failure = null;
                 try {
                     result = synchronizeSelectedDay(
-                            year, month, day, interactionVersionAtStart);
+                            year, month, day, interactionVersionAtStart, visibleUrls);
                 } catch (Exception exception) {
                     failure = exception;
                 }
@@ -2339,37 +2381,37 @@ public class MainActivity extends Activity {
                     selectedDaySyncQueued.remove(key);
                     if (isFinishing()) return;
 
-                    boolean stillOnRequestedDay = !folderNavigationMode && !showingViewer
-                            && level == 3 && selectedYear == year
-                            && selectedMonth == month && selectedDay == day;
+                    boolean stillOnRequestedDay = !folderNavigationMode && level == 3
+                            && selectedYear == year && selectedMonth == month && selectedDay == day;
                     if (!stillOnRequestedDay) return;
 
-                    // Mark this date complete only on the UI thread, immediately
-                    // before rendering. Re-entering while the worker is active
-                    // continues to show the progress screen.
+                    // Mark completion even when the viewer is open. Returning from
+                    // the viewer will render the reconciled database without a
+                    // duplicate WebDAV pass.
                     lastCompletedSelectedDaySyncKey = key;
 
                     if (syncResult != null && syncResult.changed()) {
                         selected.removeAll(syncResult.staleUrls);
                         for (String url : syncResult.staleUrls) thumbnailCache.remove(url);
                         for (String url : syncResult.changedUrls) thumbnailCache.remove(url);
+                        if (galleryFocusUrl != null && syncResult.staleUrls.contains(galleryFocusUrl)) {
+                            galleryFocusUrl = null;
+                        }
+                        if (!showingViewer) {
+                            // Refresh only the same day. showCalendar() preserves
+                            // the scroll position and selected items still in the index.
+                            showCalendar();
+                        }
                     }
 
-                    // The gallery is built only after the WebDAV reconciliation
-                    // has finished (or failed and we deliberately fall back to cache).
-                    showCalendar();
-
-                    if (syncFailure != null) {
+                    if (showingViewer) return;
+                    if (syncFailure != null || (syncResult != null && syncResult.failedFolders > 0)) {
                         Toast.makeText(this,
-                                "Не удалось полностью обновить этот день. Показаны сохранённые данные.",
-                                Toast.LENGTH_SHORT).show();
-                    } else if (syncResult != null && syncResult.failedFolders > 0) {
-                        Toast.makeText(this,
-                                "Обновлены не все папки дня. Остальные данные сохранены.",
+                                "Не удалось обновить некоторые папки. Показаны сохранённые данные.",
                                 Toast.LENGTH_SHORT).show();
                     } else if (syncResult != null && syncResult.removed > 0) {
                         Toast.makeText(this,
-                                "Список дня обновлён. Устаревших файлов: " + syncResult.removed,
+                                "Галерея обновлена. Удалённых файлов: " + syncResult.removed,
                                 Toast.LENGTH_SHORT).show();
                     }
                 });
@@ -2377,22 +2419,21 @@ public class MainActivity extends Activity {
         } catch (RuntimeException rejected) {
             selectedDaySyncQueued.remove(key);
             runOnUiThread(() -> {
-                if (!isFinishing() && !folderNavigationMode && level == 3
-                        && selectedYear == year && selectedMonth == month && selectedDay == day) {
-                    lastCompletedSelectedDaySyncKey = key;
-                    showCalendar();
-                    Toast.makeText(this,
-                            "Синхронизация не запустилась. Показаны сохранённые данные.",
-                            Toast.LENGTH_SHORT).show();
-                }
+                if (isFinishing() || folderNavigationMode || level != 3
+                        || selectedYear != year || selectedMonth != month || selectedDay != day) return;
+                lastCompletedSelectedDaySyncKey = key;
+                Toast.makeText(this,
+                        "Синхронизация не запустилась. Показаны сохранённые данные.",
+                        Toast.LENGTH_SHORT).show();
             });
         }
     }
 
-    private static final long SELECTED_DAY_SYNC_TIMEOUT_MS = 15_000L;
+    private static final long SELECTED_DAY_FOLDER_TIMEOUT_MS = 10_000L;
 
     private SelectedDaySyncResult synchronizeSelectedDay(
-            int year, int month, int day, long interactionVersionAtStart) throws IOException {
+            int year, int month, int day, long interactionVersionAtStart,
+            List<String> visibleUrls) throws IOException {
         ArrayList<WebDavClient.MediaFile> cachedFiles =
                 indexDatabase.loadAllFilesForDay(year, month, day, "all");
         SelectedDaySyncResult result = new SelectedDaySyncResult();
@@ -2406,64 +2447,70 @@ public class MainActivity extends Activity {
             cachedByUrl.put(item.url, item);
         }
 
+        ArrayList<String> prioritizedUrls =
+                DaySyncPlanner.prioritizeVisibleUrls(visibleUrls, cachedUrls);
         Map<String, ArrayList<String>> urlsByFolder =
-                DaySyncPlanner.groupUrlsByParent(cachedUrls, client.rootUrl());
+                DaySyncPlanner.groupUrlsByParent(prioritizedUrls, client.rootUrl());
+        ArrayList<Map.Entry<String, ArrayList<String>>> folders =
+                new ArrayList<>(urlsByFolder.entrySet());
+        CompletionService<SelectedDayFolderSyncResult> completion =
+                new ExecutorCompletionService<>(selectedDayFolderSyncWorker);
+        ArrayList<Future<SelectedDayFolderSyncResult>> active = new ArrayList<>();
         ArrayList<WebDavClient.MediaFile> changedRemoteItems = new ArrayList<>();
-        long syncDeadline = SystemClock.elapsedRealtime() + SELECTED_DAY_SYNC_TIMEOUT_MS;
+        int nextFolder = 0;
+        int completedFolders = 0;
 
-        for (Map.Entry<String, ArrayList<String>> folder : urlsByFolder.entrySet()) {
-            if (Thread.currentThread().isInterrupted()) {
-                throw new IOException("Синхронизация дня прервана.");
+        // Keep only three listings in flight. LinkedHashMap order means folders
+        // represented on the visible page are checked before the rest of the day.
+        // Each remote call has its own timeout; the full-day sweep continues in the
+        // background and never delays opening or using the gallery.
+        while (completedFolders < folders.size()) {
+            while (active.size() < MAX_PARALLEL_SELECTED_DAY_FOLDERS
+                    && nextFolder < folders.size()) {
+                final Map.Entry<String, ArrayList<String>> folder = folders.get(nextFolder++);
+                final ArrayList<String> folderUrls = new ArrayList<>(folder.getValue());
+                active.add(completion.submit(() -> synchronizeSelectedDayFolder(
+                        folder.getKey(), folderUrls, cachedByUrl,
+                        SELECTED_DAY_FOLDER_TIMEOUT_MS)));
             }
 
-            long remainingTimeout = syncDeadline - SystemClock.elapsedRealtime();
-            if (remainingTimeout <= 0L) {
-                result.failedFolders++;
-                continue;
-            }
-
-            ArrayList<WebDavClient.CloudEntry> remoteEntries;
+            final Future<SelectedDayFolderSyncResult> completed;
             try {
-                remoteEntries = client.listFolderIfExists(folder.getKey(), remainingTimeout);
-            } catch (IOException exception) {
-                result.failedFolders++;
-                continue;
+                completed = completion.take();
+            } catch (InterruptedException interrupted) {
+                for (Future<?> task : active) task.cancel(true);
+                Thread.currentThread().interrupt();
+                throw new IOException("Синхронизация дня прервана.", interrupted);
             }
+            active.remove(completed);
+            completedFolders++;
 
-            if (remoteEntries == null) {
-                result.staleUrls.addAll(folder.getValue());
-                continue;
-            }
-
-            HashSet<String> remoteUrls = new HashSet<>();
-            for (WebDavClient.CloudEntry entry : remoteEntries) {
-                if (entry.directory || !WebDavClient.isSupportedMediaFile(entry.name)) continue;
-                remoteUrls.add(entry.url);
-
-                WebDavClient.MediaFile incoming = new WebDavClient.MediaFile(
-                        entry.url, entry.name, entry.video, entry.size,
-                        entry.modifiedAt, 0L, entry.createdAt, "");
-                WebDavClient.MediaFile cached = cachedByUrl.get(entry.url);
-                boolean changed = cached == null
-                        || cached.size != incoming.size
-                        || cached.modifiedAt != incoming.modifiedAt
-                        || cached.createdAt != incoming.createdAt
-                        || !cached.name.equals(incoming.name);
-                if (changed) {
-                    changedRemoteItems.add(incoming);
-                    result.changedUrls.add(incoming.url);
-                    result.addedOrUpdated++;
+            try {
+                SelectedDayFolderSyncResult folderResult = completed.get();
+                if (folderResult.failed) {
+                    result.failedFolders++;
+                } else {
+                    result.staleUrls.addAll(folderResult.staleUrls);
+                    changedRemoteItems.addAll(folderResult.changedRemoteItems);
+                    result.addedOrUpdated += folderResult.addedOrUpdated;
                 }
+            } catch (InterruptedException interrupted) {
+                for (Future<?> task : active) task.cancel(true);
+                Thread.currentThread().interrupt();
+                throw new IOException("Синхронизация дня прервана.", interrupted);
+            } catch (ExecutionException | RuntimeException exception) {
+                result.failedFolders++;
             }
-
-            result.staleUrls.addAll(
-                    DaySyncPlanner.findMissingUrls(folder.getValue(), remoteUrls));
         }
 
         if (!changedRemoteItems.isEmpty()) {
             ArrayList<WebDavClient.MediaFile> resolved = resolveDateBatch(changedRemoteItems);
             upsertBackgroundBatchSafely(resolved);
-            enqueueMediaDateEnrichment(changedRemoteItems, interactionVersionAtStart);
+            for (WebDavClient.MediaFile item : changedRemoteItems) {
+                result.changedUrls.add(item.url);
+            }
+            enqueueMediaDateEnrichment(changedRemoteItems, interactionVersionAtStart,
+                    selectedDaySyncKey(year, month, day));
         }
 
         if (!result.staleUrls.isEmpty()) {
@@ -2471,8 +2518,64 @@ public class MainActivity extends Activity {
             result.staleUrls.clear();
             result.staleUrls.addAll(uniqueStaleUrls);
             result.removed = result.staleUrls.size();
-            indexDatabase.removeUrls(result.staleUrls);
+            synchronized (deletedUrlsDuringBackgroundSync) {
+                if (automaticIndexSyncScheduled.get()) {
+                    deletedUrlsDuringBackgroundSync.addAll(result.staleUrls);
+                }
+                indexDatabase.removeUrls(result.staleUrls);
+            }
         }
+        return result;
+    }
+
+    private SelectedDayFolderSyncResult synchronizeSelectedDayFolder(
+            String folderUrl, List<String> cachedFolderUrls,
+            Map<String, WebDavClient.MediaFile> cachedByUrl, long timeoutMs) {
+        SelectedDayFolderSyncResult result = new SelectedDayFolderSyncResult();
+        if (Thread.currentThread().isInterrupted()) {
+            result.failed = true;
+            return result;
+        }
+        ArrayList<WebDavClient.CloudEntry> remoteEntries;
+        try {
+            remoteEntries = client.listFolderIfExists(folderUrl, timeoutMs);
+        } catch (IOException exception) {
+            result.failed = true;
+            return result;
+        }
+
+        if (remoteEntries == null) {
+            result.staleUrls.addAll(cachedFolderUrls);
+            return result;
+        }
+
+        HashSet<String> remoteUrls = new HashSet<>();
+        for (WebDavClient.CloudEntry entry : remoteEntries) {
+            if (entry.directory || !WebDavClient.isSupportedMediaFile(entry.name)) continue;
+            remoteUrls.add(entry.url);
+
+            WebDavClient.MediaFile incoming = new WebDavClient.MediaFile(
+                    entry.url, entry.name, entry.video, entry.size,
+                    entry.modifiedAt, 0L, entry.createdAt, "");
+            WebDavClient.MediaFile cached = cachedByUrl.get(entry.url);
+            if (cached == null) {
+                // The folder listing also contains files from other calendar days.
+                // Reuse their indexed metadata instead of treating every one as new.
+                cached = indexDatabase.getCachedDateFor(incoming);
+            }
+            boolean changed = cached == null
+                    || cached.size != incoming.size
+                    || cached.modifiedAt != incoming.modifiedAt
+                    || cached.createdAt != incoming.createdAt
+                    || !cached.name.equals(incoming.name);
+            if (changed) {
+                result.changedRemoteItems.add(incoming);
+                result.addedOrUpdated++;
+            }
+        }
+
+        result.staleUrls.addAll(
+                DaySyncPlanner.findMissingUrls(cachedFolderUrls, remoteUrls));
         return result;
     }
 
@@ -6571,6 +6674,7 @@ public class MainActivity extends Activity {
         updateChecker.shutdownNow();
         backgroundIndexer.shutdownNow();
         selectedDaySyncWorker.shutdownNow();
+        selectedDayFolderSyncWorker.shutdownNow();
         mediaMetadataIndexer.shutdownNow();
         worker.shutdownNow();
         viewerLoader.shutdownNow();
