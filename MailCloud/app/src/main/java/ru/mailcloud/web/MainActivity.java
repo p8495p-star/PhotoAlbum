@@ -966,7 +966,8 @@ public class MainActivity extends Activity {
             // A remote video reader can fail on an otherwise valid file. Preserve a
             // usable date from the filename/WebDAV entry, but do not hide image or
             // transport errors: those keep the retry marker and remain ERROR entries.
-            if (item != null && item.video) {
+            if (item != null && item.video
+                    && !ScreenshotNetworkFailureClassifier.isTransportUnavailableFailure(failure)) {
                 MediaDateResolver.DateInfo fallback = MediaDateResolver.fromAvailableFallback(
                         item.name, item.createdAt, item.modifiedAt);
                 if (fallback != null) {
