@@ -5873,6 +5873,8 @@ public class MainActivity extends Activity {
                                             item.url, METADATA_PREFIX_BYTES, maintenanceCancellation);
                                     MediaDateResolver.ScreenshotInspection inspection =
                                             MediaDateResolver.inspectScreenshotImage(prefix);
+                                    int metadataBytesRead = prefix.length;
+                                    boolean fullHeifFallbackUsed = false;
                                     if (!inspection.isReadable()
                                             && MediaSearchFilters.isHeifName(item.name)
                                             && item.size > 0L
@@ -5880,10 +5882,16 @@ public class MainActivity extends Activity {
                                         byte[] completeFile = client.download(item.url,
                                                 (int) Math.min(item.size, MAX_FULL_HEIF_METADATA_BYTES),
                                                 maintenanceCancellation);
+                                        metadataBytesRead = completeFile.length;
+                                        fullHeifFallbackUsed = true;
                                         inspection = MediaDateResolver.inspectScreenshotImage(completeFile);
                                     }
                                     if (!inspection.isReadable()) {
-                                        String detail = inspection.errorCode + ": " + inspection.errorMessage;
+                                        String detail = inspection.errorCode + ": " + inspection.errorMessage
+                                                + "; file_size_bytes=" + item.size
+                                                + "; file_modified_at_ms=" + item.modifiedAt
+                                                + "; metadata_bytes_read=" + metadataBytesRead
+                                                + "; full_heif_fallback=" + fullHeifFallbackUsed;
                                         AppErrorLog.recordMessage(
                                                 "SCREENSHOT_" + inspection.errorCode, item.name, detail);
                                         return new ScreenshotMetadataCheck(item, null, "EXIF", detail);
@@ -5895,6 +5903,14 @@ public class MainActivity extends Activity {
                                             || (maintenanceCancellation != null
                                                 && maintenanceCancellation.isCancelled())) {
                                         return new ScreenshotMetadataCheck(item, null, "CANCELLED", "Операция отменена.");
+                                    }
+                                    if (ScreenshotNetworkFailureClassifier.isResourceMissingFailure(networkFailure)) {
+                                        indexDatabase.updateScreenshotMetadata(item, false);
+                                        AppErrorLog.note("SCREENSHOT_FILE_MISSING", item.name
+                                                + "; size_bytes=" + item.size
+                                                + "; modified_at_ms=" + item.modifiedAt
+                                                + "; result=cached_as_not_screenshot");
+                                        return new ScreenshotMetadataCheck(item, false);
                                     }
                                     if (ScreenshotNetworkFailureClassifier.isNameResolutionFailure(networkFailure)) {
                                         if (screenshotHostUnavailable.compareAndSet(false, true)) {

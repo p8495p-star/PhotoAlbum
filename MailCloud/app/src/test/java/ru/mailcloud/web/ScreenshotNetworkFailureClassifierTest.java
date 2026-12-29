@@ -10,6 +10,27 @@ import static org.junit.Assert.assertTrue;
 
 public class ScreenshotNetworkFailureClassifierTest {
     @Test
+    public void recognizesDirectMissingWebDavResource() {
+        assertTrue(ScreenshotNetworkFailureClassifier.isResourceMissingFailure(
+                new WebDavClient.RemoteResourceNotFoundException("https://example.test/missing.jpg")));
+    }
+
+    @Test
+    public void recognizesMissingWebDavResourceInCauseChain() {
+        IOException wrapped = new IOException("request failed",
+                new IllegalStateException("resource disappeared",
+                        new WebDavClient.RemoteResourceNotFoundException("https://example.test/missing.jpg")));
+        assertTrue(ScreenshotNetworkFailureClassifier.isResourceMissingFailure(wrapped));
+    }
+
+    @Test
+    public void doesNotTreatOtherIoFailuresAsMissingResources() {
+        assertFalse(ScreenshotNetworkFailureClassifier.isResourceMissingFailure(
+                new IOException("HTTP 500")));
+        assertFalse(ScreenshotNetworkFailureClassifier.isResourceMissingFailure(null));
+    }
+
+    @Test
     public void recognizesDirectUnknownHostException() {
         assertTrue(ScreenshotNetworkFailureClassifier.isNameResolutionFailure(
                 new UnknownHostException("webdav.cloud.mail.ru")));

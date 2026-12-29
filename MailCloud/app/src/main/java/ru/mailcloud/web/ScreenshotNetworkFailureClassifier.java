@@ -10,6 +10,15 @@ final class ScreenshotNetworkFailureClassifier {
     private ScreenshotNetworkFailureClassifier() {
     }
 
+    static boolean isResourceMissingFailure(Throwable failure) {
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable current = failure; current != null && visited.add(current);
+             current = current.getCause()) {
+            if (current instanceof WebDavClient.RemoteResourceNotFoundException) return true;
+        }
+        return false;
+    }
+
     static boolean isNameResolutionFailure(Throwable failure) {
         Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Throwable current = failure; current != null && visited.add(current);
