@@ -12,8 +12,16 @@ final class AutoUploadFileFilter {
     }
 
     static boolean isAndroidTrashedEntry(String displayName) {
-        return displayName != null
-                && displayName.trim().toLowerCase(Locale.ROOT)
-                        .startsWith(ANDROID_TRASHED_PREFIX);
+        if (displayName == null) return false;
+        String name = displayName.trim().toLowerCase(Locale.ROOT);
+        if (!name.startsWith(ANDROID_TRASHED_PREFIX)) return false;
+
+        int separator = name.indexOf('-', ANDROID_TRASHED_PREFIX.length());
+        if (separator <= ANDROID_TRASHED_PREFIX.length()
+                || separator == name.length() - 1) return false;
+        for (int i = ANDROID_TRASHED_PREFIX.length(); i < separator; i++) {
+            if (!Character.isDigit(name.charAt(i))) return false;
+        }
+        return true;
     }
 }
