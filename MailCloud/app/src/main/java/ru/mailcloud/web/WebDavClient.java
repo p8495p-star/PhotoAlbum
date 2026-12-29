@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 import org.xml.sax.SAXException;
 import org.xml.sax.helpers.DefaultHandler;
@@ -75,23 +76,23 @@ final class WebDavClient {
 
     static final class CancellationToken {
         private volatile boolean cancelled;
-        private volatile Call activeCall;
+        private final Set<Call> activeCalls = ConcurrentHashMap.newKeySet();
 
         boolean isCancelled() { return cancelled; }
 
         void cancel() {
             cancelled = true;
-            Call call = activeCall;
-            if (call != null) call.cancel();
+            for (Call call : activeCalls) call.cancel();
+            activeCalls.clear();
         }
 
         void attach(Call call) {
-            activeCall = call;
+            activeCalls.add(call);
             if (cancelled) call.cancel();
         }
 
         void detach(Call call) {
-            if (activeCall == call) activeCall = null;
+            activeCalls.remove(call);
         }
     }
 
@@ -818,49 +819,78 @@ final class WebDavClient {
     }
 
     byte[] download(String fileUrl, int maxBytes) throws IOException {
-        return downloadRange(fileUrl, maxBytes, 0L);
+        return downloadRange(fileUrl, maxBytes, 0L, null);
+    }
+
+    byte[] download(String fileUrl, int maxBytes, CancellationToken cancellation) throws IOException {
+        return downloadRange(fileUrl, maxBytes, 0L, cancellation);
     }
 
     /**
-     * Fetches only a bounded image prefix and gives the request a total deadline.
-     * This is used by background metadata enrichment, never by the viewer.
+     * Fetches a bounded image prefix in the background. The cancellation token
+     * is shared by the parallel metadata workers, so Cancel closes every active
+     * WebDAV request instead of waiting for each read timeout.
      */
     byte[] downloadMetadataPrefix(String fileUrl, int maxBytes) throws IOException {
-        return downloadRange(fileUrl, maxBytes, 20L);
+        return downloadRange(fileUrl, maxBytes, 20L, null);
+    }
+
+    byte[] downloadMetadataPrefix(String fileUrl, int maxBytes,
+                                  CancellationToken cancellation) throws IOException {
+        return downloadRange(fileUrl, maxBytes, 20L, cancellation);
     }
 
     private byte[] downloadRange(String fileUrl, int maxBytes, long timeoutSeconds)
             throws IOException {
+        return downloadRange(fileUrl, maxBytes, timeoutSeconds, null);
+    }
+
+    private byte[] downloadRange(String fileUrl, int maxBytes, long timeoutSeconds,
+                                 CancellationToken cancellation) throws IOException {
         if (maxBytes <= 0) throw new IOException("Некорректный размер диапазона WebDAV.");
+        if (cancellation != null && cancellation.isCancelled()) {
+            throw new InterruptedIOException("Загрузка метаданных отменена.");
+        }
         Request request = request(fileUrl)
                 .header("Range", "bytes=0-" + (maxBytes - 1))
                 .get()
                 .build();
         Call call = http.newCall(request);
-        if (timeoutSeconds > 0L) {
-            call.timeout().timeout(timeoutSeconds, TimeUnit.SECONDS);
-        }
-        try (Response response = call.execute()) {
-            int code = response.code();
-            if (code != 200 && code != 206) throw new IOException(httpError(code));
-            if (response.body() == null) return new byte[0];
-            try (InputStream input = response.body().byteStream();
-                 ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-                byte[] buffer = new byte[8192];
-                int total = 0;
-                int count;
-                while ((count = input.read(buffer)) != -1) {
-                    int remaining = maxBytes - total;
-                    if (remaining <= 0) break;
-                    int write = Math.min(count, remaining);
-                    output.write(buffer, 0, write);
-                    total += write;
-                    if (total >= maxBytes) break;
+        if (timeoutSeconds > 0L) call.timeout().timeout(timeoutSeconds, TimeUnit.SECONDS);
+        if (cancellation != null) cancellation.attach(call);
+        try {
+            try (Response response = call.execute()) {
+                int code = response.code();
+                if (code != 200 && code != 206) throw new IOException(httpError(code));
+                if (response.body() == null) return new byte[0];
+                try (InputStream input = response.body().byteStream();
+                     ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                    byte[] buffer = new byte[8192];
+                    int total = 0;
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        if (cancellation != null && cancellation.isCancelled()) {
+                            throw new InterruptedIOException("Загрузка метаданных отменена.");
+                        }
+                        if (Thread.currentThread().isInterrupted()) {
+                            throw new InterruptedIOException("Загрузка метаданных прервана.");
+                        }
+                        int remaining = maxBytes - total;
+                        if (remaining <= 0) break;
+                        int write = Math.min(count, remaining);
+                        output.write(buffer, 0, write);
+                        total += write;
+                        if (total >= maxBytes) break;
+                    }
+                    return output.toByteArray();
                 }
-                return output.toByteArray();
             }
+        } finally {
+            if (cancellation != null) cancellation.detach(call);
         }
     }
+
+    
 
     String authorizationHeader() {
         return authorization;

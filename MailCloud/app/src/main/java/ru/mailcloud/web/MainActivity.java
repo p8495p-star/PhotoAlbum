@@ -223,6 +223,19 @@ public class MainActivity extends Activity {
     private volatile boolean maintenanceCancelRequested;
     private volatile WebDavClient.CancellationToken maintenanceCancellation;
     private ProgressDialog maintenanceProgressDialog;
+    private boolean screenshotSearchRunning;
+    private boolean screenshotSearchFinished;
+    private boolean screenshotSearchFailed;
+    private int screenshotSearchProgress;
+    private int screenshotSearchProgressMax;
+    private int screenshotSearchFound;
+    private String screenshotSearchStatus = "";
+    private String screenshotSearchError = "";
+    private ArrayList<WebDavClient.MediaFile> screenshotSearchResults = new ArrayList<>();
+    private TextView screenshotSearchStatusView;
+    private ProgressBar screenshotSearchProgressBar;
+    private TextView screenshotSearchAction;
+    private TextView screenshotSearchDismissAction;
     private final AtomicBoolean automaticAppUpdateCheckStarted = new AtomicBoolean(false);
     private AlertDialog availableUpdateDialog;
     private final ExecutorService backgroundIndexer = Executors.newSingleThreadExecutor(task -> {
@@ -932,6 +945,134 @@ public class MainActivity extends Activity {
         if (pageTitle != null) pageTitle.setText(message);
     }
 
+    private View makeScreenshotSearchBanner() {
+        if (!screenshotSearchRunning && !screenshotSearchFinished && !screenshotSearchFailed) {
+            return null;
+        }
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(10), dp(7), dp(10), dp(7));
+        panel.setBackground(round(0xFF243247, 12));
+        LinearLayout.LayoutParams panelLp = matchWrap();
+        panelLp.leftMargin = dp(10);
+        panelLp.rightMargin = dp(10);
+        panelLp.topMargin = dp(6);
+        panelLp.bottomMargin = dp(2);
+
+        screenshotSearchStatusView = text(screenshotSearchStatus, 12, TEXT, true);
+        panel.addView(screenshotSearchStatusView, matchWrap());
+
+        if (screenshotSearchRunning) {
+            screenshotSearchProgressBar = new ProgressBar(
+                    this, null, android.R.attr.progressBarStyleHorizontal);
+            screenshotSearchProgressBar.setMax(Math.max(1, screenshotSearchProgressMax));
+            screenshotSearchProgressBar.setProgress(Math.min(
+                    screenshotSearchProgress, Math.max(1, screenshotSearchProgressMax)));
+            LinearLayout.LayoutParams progressLp = new LinearLayout.LayoutParams(-1, dp(5));
+            progressLp.topMargin = dp(5);
+            panel.addView(screenshotSearchProgressBar, progressLp);
+            LinearLayout actions = new LinearLayout(this);
+            actions.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+            screenshotSearchAction = toolbarAction("Отмена");
+            screenshotSearchAction.setTextSize(12);
+            actions.addView(screenshotSearchAction, new LinearLayout.LayoutParams(-2, dp(32)));
+            screenshotSearchAction.setOnClickListener(v -> cancelScreenshotSearch());
+            LinearLayout.LayoutParams actionsLp = matchWrap();
+            actionsLp.topMargin = dp(2);
+            panel.addView(actions, actionsLp);
+        } else {
+            LinearLayout actions = new LinearLayout(this);
+            actions.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+            if (screenshotSearchFinished && !screenshotSearchResults.isEmpty()) {
+                screenshotSearchAction = toolbarAction(
+                        "Открыть найденные (" + screenshotSearchResults.size() + ")");
+                screenshotSearchAction.setTextSize(12);
+                actions.addView(screenshotSearchAction,
+                        new LinearLayout.LayoutParams(-2, dp(32)));
+                screenshotSearchAction.setOnClickListener(v -> openScreenshotSearchResults());
+            } else if (screenshotSearchFailed) {
+                screenshotSearchAction = toolbarAction("Повторить");
+                screenshotSearchAction.setTextSize(12);
+                actions.addView(screenshotSearchAction,
+                        new LinearLayout.LayoutParams(-2, dp(32)));
+                screenshotSearchAction.setOnClickListener(v -> startScreenshotSearch());
+            }
+            screenshotSearchDismissAction = toolbarAction("Скрыть");
+            screenshotSearchDismissAction.setTextSize(12);
+            LinearLayout.LayoutParams dismissLp = new LinearLayout.LayoutParams(-2, dp(32));
+            dismissLp.leftMargin = dp(8);
+            actions.addView(screenshotSearchDismissAction, dismissLp);
+            screenshotSearchDismissAction.setOnClickListener(v -> dismissScreenshotSearchBanner());
+            LinearLayout.LayoutParams actionsLp = matchWrap();
+            actionsLp.topMargin = dp(2);
+            panel.addView(actions, actionsLp);
+        }
+        return panel;
+    }
+
+    private void updateScreenshotSearchBanner() {
+        if (screenshotSearchStatusView != null) {
+            screenshotSearchStatusView.setText(screenshotSearchStatus);
+        }
+        if (screenshotSearchProgressBar != null && screenshotSearchRunning) {
+            screenshotSearchProgressBar.setMax(Math.max(1, screenshotSearchProgressMax));
+            screenshotSearchProgressBar.setProgress(Math.min(
+                    screenshotSearchProgress, Math.max(1, screenshotSearchProgressMax)));
+        }
+        if (screenshotSearchAction != null) {
+            if (screenshotSearchRunning) {
+                screenshotSearchAction.setText("Отмена");
+                screenshotSearchAction.setOnClickListener(v -> cancelScreenshotSearch());
+            } else if (screenshotSearchFinished && !screenshotSearchResults.isEmpty()) {
+                screenshotSearchAction.setText(
+                        "Открыть найденные (" + screenshotSearchResults.size() + ")");
+                screenshotSearchAction.setOnClickListener(v -> openScreenshotSearchResults());
+            } else if (screenshotSearchFailed) {
+                screenshotSearchAction.setText("Повторить");
+                screenshotSearchAction.setOnClickListener(v -> startScreenshotSearch());
+            }
+        }
+    }
+
+    private void setScreenshotSearchProgress(int current, int max, int found, String message) {
+        runOnUiThread(() -> {
+            screenshotSearchProgress = Math.max(0, current);
+            screenshotSearchProgressMax = Math.max(1, max);
+            screenshotSearchFound = Math.max(0, found);
+            screenshotSearchStatus = message;
+            updateScreenshotSearchBanner();
+        });
+    }
+
+    private void cancelScreenshotSearch() {
+        if (!screenshotSearchRunning) return;
+        maintenanceCancelRequested = true;
+        screenshotSearchStatus = "Останавливаю поиск…";
+        WebDavClient.CancellationToken cancellation = maintenanceCancellation;
+        if (cancellation != null) cancellation.cancel();
+        updateScreenshotSearchBanner();
+    }
+
+    private void dismissScreenshotSearchBanner() {
+        screenshotSearchRunning = false;
+        screenshotSearchFinished = false;
+        screenshotSearchFailed = false;
+        screenshotSearchResults.clear();
+        screenshotSearchStatus = "";
+        screenshotSearchError = "";
+        showCalendar();
+    }
+
+    private void openScreenshotSearchResults() {
+        if (screenshotSearchResults.isEmpty()) return;
+        ArrayList<WebDavClient.MediaFile> results = new ArrayList<>(screenshotSearchResults);
+        screenshotSearchRunning = false;
+        screenshotSearchFinished = false;
+        screenshotSearchFailed = false;
+        screenshotSearchStatus = "";
+        openMaintenanceResultsGallery("Скриншоты", results);
+    }
+
     private void showCalendar() {
         // Only persist the position when the current view actually belongs to the
         // selected day. Date-selection handlers reset the position before changing
@@ -967,7 +1108,13 @@ public class MainActivity extends Activity {
         root = newRoot();
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
+        screenshotSearchStatusView = null;
+        screenshotSearchProgressBar = null;
+        screenshotSearchAction = null;
+        screenshotSearchDismissAction = null;
         page.addView(makeToolbar());
+        View screenshotBanner = makeScreenshotSearchBanner();
+        if (screenshotBanner != null) page.addView(screenshotBanner);
         if (!maintenanceGalleryMode) page.addView(makeFilters());
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -5299,7 +5446,19 @@ public class MainActivity extends Activity {
 
         maintenanceCancelRequested = false;
         maintenanceCancellation = new WebDavClient.CancellationToken();
-        showMaintenanceProgress("Поиск скриншотов", 0);
+        screenshotSearchRunning = true;
+        screenshotSearchFinished = false;
+        screenshotSearchFailed = false;
+        screenshotSearchProgress = 0;
+        screenshotSearchProgressMax = 1;
+        screenshotSearchFound = 0;
+        screenshotSearchStatus = "Подготовка списка изображений…";
+        screenshotSearchError = "";
+        screenshotSearchResults.clear();
+
+        // Attach a small non-modal status strip; leave the calendar and viewer usable.
+        showCalendar();
+
         mediaMaintenanceWorker.execute(() -> {
             ArrayList<WebDavClient.MediaFile> screenshots = new ArrayList<>();
             HashSet<String> screenshotUrls = new HashSet<>();
@@ -5322,24 +5481,28 @@ public class MainActivity extends Activity {
                     }
                     if (item.video) continue;
                     scanned++;
-
                     if (MediaSearchFilters.isScreenshot(item.name, item.url)) {
                         if (screenshotUrls.add(item.url)) screenshots.add(item);
                         indexDatabase.updateScreenshotMetadata(item, true);
-                        continue;
-                    }
-
-                    Boolean cached = cachedMetadata.get(item.url);
-                    if (cached != null) {
-                        if (cached && screenshotUrls.add(item.url)) screenshots.add(item);
                     } else {
-                        metadataCandidates.add(item);
+                        Boolean cached = cachedMetadata.get(item.url);
+                        if (cached != null) {
+                            if (cached && screenshotUrls.add(item.url)) screenshots.add(item);
+                        } else {
+                            metadataCandidates.add(item);
+                        }
+                    }
+                    if (scanned % 500 == 0) {
+                        setScreenshotSearchProgress(scanned, Math.max(1, allFiles.size()),
+                                screenshots.size(), "Подготовка: " + scanned + " из "
+                                        + allFiles.size() + " изображений");
                     }
                 }
 
                 if (!cancelled && !metadataCandidates.isEmpty()) {
-                    updateMaintenanceProgress(0, metadataCandidates.size(),
-                            "Проверяю EXIF UserComment и метаданные Apple…");
+                    setScreenshotSearchProgress(0, metadataCandidates.size(), screenshots.size(),
+                            "Фоновая проверка EXIF и метаданных Apple: 0 из "
+                                    + metadataCandidates.size());
                     CompletionService<ScreenshotMetadataCheck> completion =
                             new ExecutorCompletionService<>(screenshotMetadataIndexer);
                     ArrayList<Future<ScreenshotMetadataCheck>> inFlight = new ArrayList<>();
@@ -5353,16 +5516,18 @@ public class MainActivity extends Activity {
                             final WebDavClient.MediaFile item = metadataCandidates.get(next++);
                             inFlight.add(completion.submit(() -> {
                                 try {
-                                    byte[] prefix = client.downloadMetadataPrefix(item.url, METADATA_PREFIX_BYTES);
+                                    byte[] prefix = client.downloadMetadataPrefix(
+                                            item.url, METADATA_PREFIX_BYTES, maintenanceCancellation);
                                     Boolean isScreenshot = MediaDateResolver.isScreenshotImage(prefix);
-                                    // Some HEIF containers place the EXIF item outside the first range.
+                                    // Some HEIF containers place EXIF outside the first range.
                                     // Retry with the complete file only for small HEIC/HEIF images.
                                     if (isScreenshot == null
                                             && MediaSearchFilters.isHeifName(item.name)
                                             && item.size > 0L
                                             && item.size <= MAX_FULL_HEIF_METADATA_BYTES) {
                                         byte[] completeFile = client.download(item.url,
-                                                (int) Math.min(item.size, MAX_FULL_HEIF_METADATA_BYTES));
+                                                (int) Math.min(item.size, MAX_FULL_HEIF_METADATA_BYTES),
+                                                maintenanceCancellation);
                                         isScreenshot = MediaDateResolver.isScreenshotImage(completeFile);
                                     }
                                     if (isScreenshot != null) {
@@ -5388,16 +5553,17 @@ public class MainActivity extends Activity {
                             } else if (check.screenshot && screenshotUrls.add(check.item.url)) {
                                 screenshots.add(check.item);
                             }
-                        } catch (ExecutionException exception) {
-                            metadataErrors++;
+                        } catch (ExecutionException | java.util.concurrent.CancellationException exception) {
+                            if (!maintenanceCancelRequested) metadataErrors++;
                         }
 
                         metadataChecked++;
-                        if (metadataChecked % 3 == 0 || metadataChecked == metadataCandidates.size()) {
-                            updateMaintenanceProgress(metadataChecked, metadataCandidates.size(),
-                                    "EXIF проверено: " + metadataChecked + " из " + metadataCandidates.size()
-                                            + " • найдено скриншотов: " + screenshots.size()
-                                            + " • не прочитано: " + metadataErrors);
+                        if (metadataChecked % 5 == 0
+                                || metadataChecked == metadataCandidates.size()) {
+                            setScreenshotSearchProgress(metadataChecked, metadataCandidates.size(),
+                                    screenshots.size(), "Проверка EXIF: " + metadataChecked + " из "
+                                            + metadataCandidates.size() + " • найдено: "
+                                            + screenshots.size() + " • ошибок: " + metadataErrors);
                         }
                     }
                     cancelled = maintenanceCancelRequested
@@ -5410,53 +5576,65 @@ public class MainActivity extends Activity {
                 fatalError = exception.getMessage();
             }
 
-            screenshots.sort((left, right) -> Long.compare(
-                    maintenanceSortTimestamp(right), maintenanceSortTimestamp(left)));
-            final int found = screenshots.size();
-            final ArrayList<WebDavClient.MediaFile> results = new ArrayList<>(
-                    screenshots.subList(0, Math.min(MAX_MAINTENANCE_REVIEW_ITEMS, screenshots.size())));
+            ArrayList<WebDavClient.MediaFile> finalResults = new ArrayList<>();
+            try {
+                finalResults.addAll(indexDatabase.loadScreenshotFiles(MAX_MAINTENANCE_REVIEW_ITEMS));
+            } catch (Exception exception) {
+                if (fatalError == null) fatalError = exception.getMessage();
+            }
+
+            final int found = indexDatabase.countScreenshotFiles();
             final int checkedFiles = scanned;
             final int checkedMetadata = metadataChecked;
             final int unreadable = metadataErrors;
             final boolean wasCancelled = cancelled || maintenanceCancelRequested;
             final String error = fatalError;
-
             runOnUiThread(() -> {
-                dismissMaintenanceProgress();
                 maintenanceCancellation = null;
                 maintenanceActive.set(false);
+                screenshotSearchRunning = false;
+                screenshotSearchProgress = checkedMetadata;
+                screenshotSearchProgressMax = Math.max(1, checkedMetadata);
                 if (isFinishing() || isDestroyed()) return;
+
                 if (wasCancelled) {
-                    Toast.makeText(this, "Поиск скриншотов отменён.", Toast.LENGTH_SHORT).show();
+                    screenshotSearchFinished = false;
+                    screenshotSearchFailed = false;
+                    screenshotSearchResults.clear();
+                    screenshotSearchStatus = "Поиск остановлен. Уже проверенные метаданные сохранены.";
+                    Toast.makeText(this, "Поиск остановлен. Его можно запустить снова.",
+                            Toast.LENGTH_SHORT).show();
+                    updateScreenshotSearchBanner();
                     return;
                 }
+
                 if (error != null) {
-                    new AlertDialog.Builder(this).setTitle("Ошибка поиска скриншотов")
-                            .setMessage(error)
-                            .setPositiveButton("ОК", null).show();
+                    screenshotSearchFinished = false;
+                    screenshotSearchFailed = true;
+                    screenshotSearchError = error;
+                    screenshotSearchStatus = "Ошибка поиска. Проверено: " + checkedFiles + ". " + error;
+                    updateScreenshotSearchBanner();
+                    Toast.makeText(this, "Поиск скриншотов завершился с ошибкой.",
+                            Toast.LENGTH_LONG).show();
                     return;
                 }
-                if (found == 0) {
-                    new AlertDialog.Builder(this).setTitle("Скриншоты не найдены")
-                            .setMessage("Проверено изображений: " + checkedFiles
-                                    + "\nПроверено EXIF/метаданных: " + checkedMetadata
-                                    + "\nФайлов, метаданные которых не удалось прочитать: " + unreadable
-                                    + "\n\nПроверялись имена, папки и EXIF UserComment.")
-                            .setPositiveButton("ОК", null).show();
-                    return;
-                }
-                String message = "Найдено скриншотов: " + found
-                        + "\nПроверено изображений: " + checkedFiles
-                        + "\nПроверено EXIF/метаданных: " + checkedMetadata
-                        + "\nНе удалось прочитать: " + unreadable
-                        + "\nВ галерее показаны первые " + results.size() + " (не больше 100)."
-                        + "\n\nУчитываются имена и папки, а также EXIF UserComment «Screenshot» "
-                        + "в файлах Apple. Результат проверки сохраняется на устройстве.";
-                new AlertDialog.Builder(this).setTitle("Поиск скриншотов").setMessage(message)
-                        .setNegativeButton("Закрыть", null)
-                        .setPositiveButton("Открыть в галерее",
-                                (dialog, which) -> openMaintenanceResultsGallery("Скриншоты", results))
-                        .show();
+
+                screenshotSearchResults.clear();
+                screenshotSearchResults.addAll(finalResults);
+                screenshotSearchFinished = true;
+                screenshotSearchFailed = false;
+                screenshotSearchStatus = found == 0
+                        ? "Поиск завершён: скриншоты не найдены. Проверено изображений: "
+                                + checkedFiles + ", ошибок чтения: " + unreadable
+                        : "Поиск завершён: найдено " + found + ". Проверено изображений: "
+                                + checkedFiles + ", EXIF-проверок: " + checkedMetadata
+                                + ", ошибок чтения: " + unreadable
+                                + ". Для просмотра доступно до " + finalResults.size() + " файлов.";
+                updateScreenshotSearchBanner();
+                Toast.makeText(this, found == 0
+                                ? "Скриншоты не найдены."
+                                : "Поиск завершён. Найдено скриншотов: " + found,
+                        Toast.LENGTH_LONG).show();
             });
         });
     }

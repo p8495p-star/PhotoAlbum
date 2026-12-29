@@ -593,6 +593,29 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         return items;
     }
 
+    synchronized int countScreenshotFiles() {
+        return (int) Math.min(Integer.MAX_VALUE, queryLong(getReadableDatabase(),
+                "SELECT COUNT(*) FROM " + TABLE_SCREENSHOT_METADATA + " s"
+                        + " INNER JOIN " + TABLE_MEDIA + " m ON m.url = s.url"
+                        + " AND m.size = s.size AND m.modified_at = s.modified_at"
+                        + " WHERE m.is_video = 0 AND s.is_screenshot = 1", null));
+    }
+
+    synchronized ArrayList<WebDavClient.MediaFile> loadScreenshotFiles(int limit) {
+        ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
+        if (limit <= 0) return items;
+        String sql = "SELECT m.url, m.name, m.is_video, m.size, m.modified_at, "
+                + "m.date_taken, m.created_at, m.date_source FROM " + TABLE_MEDIA + " m"
+                + " INNER JOIN " + TABLE_SCREENSHOT_METADATA + " s ON s.url = m.url"
+                + " AND s.size = m.size AND s.modified_at = m.modified_at"
+                + " WHERE m.is_video = 0 AND s.is_screenshot = 1"
+                + " ORDER BY COALESCE(NULLIF(m.date_taken, 0), m.modified_at) DESC, m.url ASC LIMIT ?";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, new String[]{String.valueOf(limit)})) {
+            while (cursor.moveToNext()) items.add(mediaFileFromCursor(cursor));
+        }
+        return items;
+    }
+
     synchronized HashMap<String, Boolean> loadScreenshotMetadataStates() {
         HashMap<String, Boolean> states = new HashMap<>();
         String sql = "SELECT s.url, s.is_screenshot FROM " + TABLE_SCREENSHOT_METADATA + " s"
