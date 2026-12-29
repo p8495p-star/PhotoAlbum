@@ -278,6 +278,22 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         return "1".equals(getMetaString(getReadableDatabase(), "shared_catalog_seeded"));
     }
 
+    synchronized long getSharedCatalogPendingEventCount() {
+        return queryLong(getReadableDatabase(),
+                "SELECT COUNT(*) FROM " + TABLE_CATALOG_OUTBOX, null);
+    }
+
+    synchronized long getSharedCatalogLastSuccessAt() {
+        String value = getMetaString(getReadableDatabase(), "shared_catalog_last_success_at");
+        try { return value == null ? 0L : Math.max(0L, Long.parseLong(value)); }
+        catch (NumberFormatException ignored) { return 0L; }
+    }
+
+    synchronized void markSharedCatalogSyncSuccess(long timestamp) {
+        setMeta(getWritableDatabase(), "shared_catalog_last_success_at",
+                String.valueOf(Math.max(0L, timestamp)));
+    }
+
     synchronized boolean isSharedCatalogSnapshotPublished() {
         return "1".equals(getMetaString(getReadableDatabase(), "shared_catalog_snapshot_published"));
     }

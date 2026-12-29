@@ -141,6 +141,7 @@ public class MainActivity extends Activity {
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
     private static final int FOLDER_UPLOAD_REQUEST = 9302;
     private static final int AUTO_UPLOAD_TREE_REQUEST = 9303;
+    private static final int ERROR_LOG_EXPORT_REQUEST = 9304;
 
     private static final class DuplicateGroup {
         final long size;
@@ -157,10 +158,19 @@ public class MainActivity extends Activity {
     private static final class ScreenshotMetadataCheck {
         final WebDavClient.MediaFile item;
         final Boolean screenshot;
+        final String errorType;
+        final String errorMessage;
 
         ScreenshotMetadataCheck(WebDavClient.MediaFile item, Boolean screenshot) {
+            this(item, screenshot, null, null);
+        }
+
+        ScreenshotMetadataCheck(WebDavClient.MediaFile item, Boolean screenshot,
+                                String errorType, String errorMessage) {
             this.item = item;
             this.screenshot = screenshot;
+            this.errorType = errorType;
+            this.errorMessage = errorMessage;
         }
     }
 
@@ -437,6 +447,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        AppErrorLog.initialize(getApplicationContext());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (BuildConfig.IS_MOBILE) {
             WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
@@ -637,6 +648,7 @@ public class MainActivity extends Activity {
                 requestSharedCatalogSync();
             } catch (Exception exception) {
                 foregroundIndexScanInProgress = false;
+                AppErrorLog.record("CONNECT_AND_SCAN", "Подключение и первичное сканирование", exception);
                 runOnUiThread(() -> {
                     if (isFinishing()) return;
                     Toast.makeText(this,
@@ -664,6 +676,7 @@ public class MainActivity extends Activity {
             if (result.hasMore) requestSharedCatalogSync();
             return result;
         } catch (Exception exception) {
+            AppErrorLog.record("SHARED_CATALOG_SYNC", ".mailcloud-catalog", exception);
             android.util.Log.w("MailCloud", "Синхронизация общего каталога отложена: "
                     + exception.getMessage());
             return null;
@@ -756,6 +769,7 @@ public class MainActivity extends Activity {
                     runOnUiThread(() -> refreshCalendarAfterAutomaticSync(interactionVersionAtStart));
                 }
             } catch (Exception exception) {
+                AppErrorLog.record("BACKGROUND_INDEX_SYNC", "Инкрементальная синхронизация облака", exception);
                 if (!incrementalCompleted) {
                     runOnUiThread(() -> {
                         if (!isFinishing()) {
@@ -4476,7 +4490,7 @@ public class MainActivity extends Activity {
 
     private void showSettingsDialog() {
         ArrayList<String> actions = new ArrayList<>();
-        actions.add("Поиск дублей (до 100 копий)");
+        actions.add("Поиск дублей (до 50 лишних копий)");
         actions.add("Поиск скриншотов (до 100)");
         actions.add("Проверить обновления приложения");
         actions.add("Обновить список");
@@ -4485,6 +4499,10 @@ public class MainActivity extends Activity {
         actions.add("Установить дату съёмки из даты создания файла");
         actions.add("Изменить год, месяц и день вручную");
         final int dateToolsStartIndex = BuildConfig.IS_MOBILE ? 6 : 5;
+        final int sharedCatalogStatusIndex = actions.size();
+        actions.add("Общий каталог — статус");
+        final int errorLogIndex = actions.size();
+        actions.add("Ошибки — скачать журнал (" + AppErrorLog.getEntryCount(this) + ")");
 
         new AlertDialog.Builder(this)
                 .setTitle("Настройки")
@@ -4498,6 +4516,14 @@ public class MainActivity extends Activity {
                         return;
                     }
                     if (which == 4) { beginGalleryFolderPicker(); return; }
+                    if (which == sharedCatalogStatusIndex) {
+                        showSharedCatalogStatusDialog();
+                        return;
+                    }
+                    if (which == errorLogIndex) {
+                        requestErrorLogExport();
+                        return;
+                    }
                     if (BuildConfig.IS_MOBILE && which == 5) {
                         showAutoUploadSettingsDialog();
                         return;
@@ -4514,6 +4540,103 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("Закрыть", null)
                 .show();
+    }
+
+    private void requestErrorLogExport() {
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        String timestamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT)
+                .format(new java.util.Date());
+        intent.putExtra(Intent.EXTRA_TITLE, "MailCloud-errors-" + timestamp + ".log");
+        try {
+            startActivityForResult(intent, ERROR_LOG_EXPORT_REQUEST);
+        } catch (Exception exception) {
+            AppErrorLog.record("ERROR_LOG_EXPORT_OPEN", "Сохранение журнала ошибок", exception);
+            Toast.makeText(this,
+                    "Не удалось открыть сохранение файла: " + exception.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void showSharedCatalogStatusDialog() {
+        if (indexDatabase == null) return;
+        String lastSuccess = "ещё не синхронизировался";
+        long lastSuccessAt = indexDatabase.getSharedCatalogLastSuccessAt();
+        if (lastSuccessAt > 0L) {
+            lastSuccess = new SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.ROOT)
+                    .format(new java.util.Date(lastSuccessAt));
+        }
+        String snapshot = indexDatabase.isSharedCatalogSnapshotPublished()
+                ? "опубликован" : "ещё не опубликован";
+        String message = "Расположение в корне Mail.ru WebDAV:\n"
+                + "/.mailcloud-catalog/\n\n"
+                + "Это скрытая папка с журналами событий и частями снимка, а не один общий JSON-файл."
+                + "\n\nID этого устройства: " + indexDatabase.getSharedCatalogDeviceId()
+                + "\nСобытий ожидают отправки: " + indexDatabase.getSharedCatalogPendingEventCount()
+                + "\nСнимок этого устройства: " + snapshot
+                + "\nСнимок другого устройства импортирован: "
+                + (indexDatabase.isSharedCatalogSnapshotImported() ? "да" : "нет")
+                + "\nПоследняя успешная синхронизация: " + lastSuccess;
+        new AlertDialog.Builder(this)
+                .setTitle("Общий облачный каталог")
+                .setMessage(message)
+                .setPositiveButton("Синхронизировать сейчас",
+                        (dialog, which) -> synchronizeSharedCatalogNow())
+                .setNegativeButton("Закрыть", null)
+                .show();
+    }
+
+    private void synchronizeSharedCatalogNow() {
+        if (client == null || indexDatabase == null) {
+            Toast.makeText(this, "Сначала подключись к облаку Mail.ru.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this, "Проверяю общий каталог в облаке…",
+                Toast.LENGTH_SHORT).show();
+        try {
+            sharedCatalogWorker.execute(() -> {
+                try {
+                    SharedCatalogSync.Result result = runSharedCatalogSync();
+                    if (result.applied > 0) refreshAfterSharedCatalogChanges();
+                    String message = "Общий каталог синхронизирован."
+                            + "\nОтправлено событий: " + result.published
+                            + "\nПолучено событий: " + result.pulled
+                            + "\nПрименено изменений: " + result.applied
+                            + "\nОстались следующие события: " + (result.hasMore ? "да" : "нет")
+                            + "\nСобытий в локальной очереди: "
+                            + indexDatabase.getSharedCatalogPendingEventCount();
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            new AlertDialog.Builder(this)
+                                    .setTitle("Синхронизация завершена")
+                                    .setMessage(message)
+                                    .setPositiveButton("ОК", null)
+                                    .show();
+                        }
+                    });
+                } catch (Exception exception) {
+                    AppErrorLog.record("SHARED_CATALOG_MANUAL_SYNC", ".mailcloud-catalog", exception);
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            new AlertDialog.Builder(this)
+                                    .setTitle("Общий каталог недоступен")
+                                    .setMessage((exception.getMessage() == null
+                                            ? exception.getClass().getSimpleName()
+                                            : exception.getMessage())
+                                            + "\n\nПодробности записаны в журнал ошибок в настройках.")
+                                    .setPositiveButton("ОК", null)
+                                    .show();
+                        }
+                    });
+                }
+            });
+        } catch (RuntimeException rejected) {
+            AppErrorLog.record("SHARED_CATALOG_MANUAL_SYNC_QUEUE", ".mailcloud-catalog", rejected);
+            Toast.makeText(this, "Не удалось запустить синхронизацию общего каталога.",
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
     private void beginGalleryFolderPicker() {
@@ -5451,7 +5574,14 @@ public class MainActivity extends Activity {
                 int totalCandidateFiles = 0;
                 int totalUnverifiedCandidates = 0;
 
-                for (ArrayList<WebDavClient.MediaFile> group : bySize.values()) {
+                ArrayList<Map.Entry<Long, ArrayList<WebDavClient.MediaFile>>> orderedSizeGroups =
+                        new ArrayList<>(bySize.entrySet());
+                orderedSizeGroups.sort((left, right) -> {
+                    int countCompare = Integer.compare(right.getValue().size(), left.getValue().size());
+                    return countCompare != 0 ? countCompare : Long.compare(right.getKey(), left.getKey());
+                });
+                for (Map.Entry<Long, ArrayList<WebDavClient.MediaFile>> sizeEntry : orderedSizeGroups) {
+                    ArrayList<WebDavClient.MediaFile> group = sizeEntry.getValue();
                     if (group.size() < 2) continue;
                     ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group);
                     totalCandidateFiles += sorted.size();
@@ -5523,7 +5653,7 @@ public class MainActivity extends Activity {
                         ArrayList<DuplicateGroup> cachedDuplicates =
                                 duplicateGroupsFromHashes(cachedGroups);
                         finishMaintenanceOperation();
-                        showDuplicateResults(cachedDuplicates, 0, 0, 0);
+                        showDuplicateResults(cachedDuplicates, 0, 0, remaining);
                         return;
                     }
 
@@ -5548,6 +5678,7 @@ public class MainActivity extends Activity {
                     candidateDialog.show();
                 });
             } catch (Exception exception) {
+                AppErrorLog.record("DUPLICATE_SCAN_PREPARATION", "Подготовка поиска дублей", exception);
                 runOnUiThread(() -> {
                     finishMaintenanceOperation();
                     if (!isFinishing()) new AlertDialog.Builder(this)
@@ -5558,6 +5689,17 @@ public class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private static String classifyScreenshotNetworkFailure(IOException error) {
+        String message = error == null ? "" : String.valueOf(error.getMessage());
+        String lower = message.toLowerCase(Locale.ROOT);
+        if (error instanceof java.net.SocketTimeoutException
+                || error instanceof java.io.InterruptedIOException) return "SCREENSHOT_NETWORK_TIMEOUT";
+        if (lower.contains("http 404") || lower.contains("http 410")) return "SCREENSHOT_FILE_MISSING";
+        if (lower.contains("http 401") || lower.contains("http 403")) return "SCREENSHOT_HTTP_AUTH";
+        if (lower.contains("http 5")) return "SCREENSHOT_HTTP_SERVER";
+        return "SCREENSHOT_NETWORK_IO";
     }
 
     private boolean flushScreenshotMetadataBatch(
@@ -5602,6 +5744,7 @@ public class MainActivity extends Activity {
             int scanned = 0;
             int metadataChecked = 0;
             int metadataErrors = 0;
+            int networkErrors = 0;
             boolean cancelled = false;
             String fatalError = null;
 
@@ -5667,24 +5810,40 @@ public class MainActivity extends Activity {
                                 try {
                                     byte[] prefix = client.downloadMetadataPrefix(
                                             item.url, METADATA_PREFIX_BYTES, maintenanceCancellation);
-                                    Boolean isScreenshot = MediaDateResolver.isScreenshotImage(prefix);
-                                    // Some HEIF containers place EXIF outside the first range.
-                                    // Retry with the complete file only for small HEIC/HEIF images.
-                                    if (isScreenshot == null
+                                    MediaDateResolver.ScreenshotInspection inspection =
+                                            MediaDateResolver.inspectScreenshotImage(prefix);
+                                    if (!inspection.isReadable()
                                             && MediaSearchFilters.isHeifName(item.name)
                                             && item.size > 0L
                                             && item.size <= MAX_FULL_HEIF_METADATA_BYTES) {
                                         byte[] completeFile = client.download(item.url,
                                                 (int) Math.min(item.size, MAX_FULL_HEIF_METADATA_BYTES),
                                                 maintenanceCancellation);
-                                        isScreenshot = MediaDateResolver.isScreenshotImage(completeFile);
+                                        inspection = MediaDateResolver.inspectScreenshotImage(completeFile);
                                     }
-                                    if (isScreenshot != null) {
-                                        indexDatabase.updateScreenshotMetadata(item, isScreenshot);
+                                    if (!inspection.isReadable()) {
+                                        String detail = inspection.errorCode + ": " + inspection.errorMessage;
+                                        AppErrorLog.recordMessage(
+                                                "SCREENSHOT_" + inspection.errorCode, item.name, detail);
+                                        return new ScreenshotMetadataCheck(item, null, "EXIF", detail);
                                     }
-                                    return new ScreenshotMetadataCheck(item, isScreenshot);
-                                } catch (Exception ignored) {
-                                    return new ScreenshotMetadataCheck(item, null);
+                                    indexDatabase.updateScreenshotMetadata(item, inspection.screenshot);
+                                    return new ScreenshotMetadataCheck(item, inspection.screenshot);
+                                } catch (IOException networkFailure) {
+                                    if (maintenanceCancelRequested
+                                            || (maintenanceCancellation != null
+                                                && maintenanceCancellation.isCancelled())) {
+                                        return new ScreenshotMetadataCheck(item, null, "CANCELLED", "Операция отменена.");
+                                    }
+                                    String category = classifyScreenshotNetworkFailure(networkFailure);
+                                    AppErrorLog.record(category, item.name, networkFailure);
+                                    return new ScreenshotMetadataCheck(item, null, "NETWORK",
+                                            category + ": " + String.valueOf(networkFailure.getMessage()));
+                                } catch (Exception failure) {
+                                    AppErrorLog.record("SCREENSHOT_METADATA_TASK", item.name, failure);
+                                    return new ScreenshotMetadataCheck(item, null, "APP",
+                                            failure.getClass().getSimpleName() + ": "
+                                                    + String.valueOf(failure.getMessage()));
                                 }
                             }));
                             active++;
@@ -5698,7 +5857,8 @@ public class MainActivity extends Activity {
                         try {
                             ScreenshotMetadataCheck check = completed.get();
                             if (check.screenshot == null) {
-                                metadataErrors++;
+                                if ("NETWORK".equals(check.errorType)) networkErrors++;
+                                else if (!"CANCELLED".equals(check.errorType)) metadataErrors++;
                             } else {
                                 if (check.screenshot && screenshotUrls.add(check.item.url)) {
                                     screenshots.add(check.item);
@@ -5710,8 +5870,17 @@ public class MainActivity extends Activity {
                                     shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
                                 }
                             }
-                        } catch (ExecutionException | java.util.concurrent.CancellationException exception) {
-                            if (!maintenanceCancelRequested) metadataErrors++;
+                        } catch (ExecutionException exception) {
+                            if (!maintenanceCancelRequested) {
+                                metadataErrors++;
+                                Throwable cause = exception.getCause() == null ? exception : exception.getCause();
+                                AppErrorLog.record("SCREENSHOT_METADATA_EXECUTION", "Фоновая задача EXIF", cause);
+                            }
+                        } catch (java.util.concurrent.CancellationException exception) {
+                            if (!maintenanceCancelRequested) {
+                                metadataErrors++;
+                                AppErrorLog.record("SCREENSHOT_METADATA_CANCELLED", "Фоновая задача EXIF", exception);
+                            }
                         }
 
                         metadataChecked++;
@@ -5720,7 +5889,8 @@ public class MainActivity extends Activity {
                             setScreenshotSearchProgress(metadataChecked, metadataCandidates.size(),
                                     screenshots.size(), "Проверка EXIF: " + metadataChecked + " из "
                                             + metadataCandidates.size() + " • найдено: "
-                                            + screenshots.size() + " • ошибок: " + metadataErrors);
+                                            + screenshots.size() + " • сеть: " + networkErrors
+                                            + " • EXIF/формат: " + metadataErrors);
                         }
                     }
                     cancelled = maintenanceCancelRequested
@@ -5731,6 +5901,7 @@ public class MainActivity extends Activity {
                 cancelled = true;
             } catch (Exception exception) {
                 fatalError = exception.getMessage();
+                AppErrorLog.record("SCREENSHOT_SEARCH", "Общий поиск скриншотов", exception);
             }
 
             shareableEventsQueued |= flushScreenshotMetadataBatch(shareableMetadata);
@@ -5747,6 +5918,7 @@ public class MainActivity extends Activity {
             final int checkedFiles = scanned;
             final int checkedMetadata = metadataChecked;
             final int unreadable = metadataErrors;
+            final int networkFailed = networkErrors;
             final boolean wasCancelled = cancelled || maintenanceCancelRequested;
             final String error = fatalError;
             runOnUiThread(() -> {
@@ -5785,10 +5957,12 @@ public class MainActivity extends Activity {
                 screenshotSearchFailed = false;
                 screenshotSearchStatus = found == 0
                         ? "Поиск завершён: скриншоты не найдены. Проверено изображений: "
-                                + checkedFiles + ", ошибок чтения: " + unreadable
+                                + checkedFiles + ", ошибок сети: " + networkFailed
+                                + ", ошибок EXIF/формата: " + unreadable
                         : "Поиск завершён: найдено " + found + ". Проверено изображений: "
                                 + checkedFiles + ", EXIF-проверок: " + checkedMetadata
-                                + ", ошибок чтения: " + unreadable
+                                + ", ошибок сети: " + networkFailed
+                                + ", ошибок EXIF/формата: " + unreadable
                                 + ". Для просмотра доступно до " + finalResults.size() + " файлов.";
                 updateScreenshotSearchBanner();
                 Toast.makeText(this, found == 0
@@ -5832,8 +6006,10 @@ public class MainActivity extends Activity {
                 } catch (IOException exception) {
                     if (maintenanceCancelRequested) break;
                     errors++;
+                    AppErrorLog.record("DUPLICATE_HASH_IO", item.name, exception);
                 } catch (Exception exception) {
                     errors++;
+                    AppErrorLog.record("DUPLICATE_HASH", item.name, exception);
                 }
                 processed++;
                 updateMaintenanceProgress(processed, candidateCount,
@@ -5906,7 +6082,7 @@ public class MainActivity extends Activity {
                 + "\nНовых SHA-256 проверок в этом запуске: " + checkedFiles
                 + "\nОсталось непроверенных кандидатов: " + remainingCandidates
                 + "\nОшибок чтения: " + errors
-                + "\n\nСамая ранняя копия каждой группы остаётся. "
+                + "\n\nВ галерее показаны только лишние копии. Например, из двух одинаковых файлов будет показан один — исходная копия остаётся. "
                 + "Хеши сохраняются, поэтому повторный запуск продолжит проверку без повторной загрузки уже проверенных файлов. "
                 + "Ничего не удаляется автоматически.";
         new AlertDialog.Builder(this)
@@ -6703,6 +6879,23 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == ERROR_LOG_EXPORT_REQUEST) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                try {
+                    OutputStream destination = getContentResolver().openOutputStream(data.getData(), "wt");
+                    if (destination == null) throw new IOException("Не удалось открыть файл назначения.");
+                    AppErrorLog.copyTo(this, destination);
+                    Toast.makeText(this, "Журнал ошибок сохранён.",
+                            Toast.LENGTH_LONG).show();
+                } catch (Exception exception) {
+                    AppErrorLog.record("ERROR_LOG_EXPORT_WRITE", "Запись журнала ошибок", exception);
+                    Toast.makeText(this, "Не удалось сохранить журнал: "
+                                    + exception.getMessage(),
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+            return;
+        }
         if (requestCode == AUTO_UPLOAD_TREE_REQUEST) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 Uri treeUri = data.getData();

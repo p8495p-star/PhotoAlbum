@@ -88,23 +88,55 @@ final class MediaDateResolver {
         return fromIptc(bytes);
     }
 
+    static final class ScreenshotInspection {
+        final Boolean screenshot;
+        final String errorCode;
+        final String errorMessage;
+
+        ScreenshotInspection(Boolean screenshot, String errorCode, String errorMessage) {
+            this.screenshot = screenshot;
+            this.errorCode = errorCode;
+            this.errorMessage = errorMessage;
+        }
+
+        boolean isReadable() {
+            return screenshot != null;
+        }
+    }
+
     /**
-     * Returns true/false when image metadata is readable, or null when the
-     * format/metadata could not be inspected (for example HEIC on Android < 9).
+     * Returns a readable classification (true or false), or a diagnostic code
+     * explaining why EXIF/XMP could not be inspected.
      */
-    static Boolean isScreenshotImage(byte[] bytes) {
-        if (bytes == null || bytes.length == 0) return null;
+    static ScreenshotInspection inspectScreenshotImage(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return new ScreenshotInspection(null, "EMPTY_METADATA_DATA",
+                    "Сервер вернул пустой диапазон данных изображения.");
+        }
         try {
             ExifInterface exif = new ExifInterface(new ByteArrayInputStream(bytes));
-            return MediaSearchFilters.isScreenshotMetadata(
+            boolean screenshot = MediaSearchFilters.isScreenshotMetadata(
                     exif.getAttribute(ExifInterface.TAG_USER_COMMENT),
                     exif.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION),
                     exif.getAttributeBytes(ExifInterface.TAG_XMP));
+            return new ScreenshotInspection(screenshot, null, null);
         } catch (UnsupportedOperationException unsupported) {
-            return null;
+            return new ScreenshotInspection(null, "EXIF_UNSUPPORTED",
+                    unsupported.getClass().getSimpleName() + ": " + safeMessage(unsupported));
         } catch (Exception unreadable) {
-            return null;
+            return new ScreenshotInspection(null, "EXIF_PARSE_FAILED",
+                    unreadable.getClass().getSimpleName() + ": " + safeMessage(unreadable));
         }
+    }
+
+    static Boolean isScreenshotImage(byte[] bytes) {
+        return inspectScreenshotImage(bytes).screenshot;
+    }
+
+    private static String safeMessage(Throwable error) {
+        String message = error.getMessage();
+        return message == null || message.trim().isEmpty()
+                ? "Причина не указана." : message.replace('\n', ' ').replace('\r', ' ');
     }
 
     static DateInfo fromVideoMetadata(String value) {

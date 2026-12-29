@@ -3,15 +3,15 @@ package ru.mailcloud.web;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Selects a bounded prefix of unhashed files without splitting new size groups into singletons. */
+/** Selects a bounded batch while concentrating work on the largest same-size groups. */
 final class DuplicateScanBatchPlanner {
     private DuplicateScanBatchPlanner() {
     }
 
     /**
-     * When a size group has no known hash yet, take two files together so their
-     * contents can be compared in this batch. If a size group already has a
-     * cached hash, each new file can be compared against that known hash alone.
+     * Process the largest groups first. With no cached hash, at least two files
+     * from a size group are required; once one hash exists, each new file can
+     * be compared against that cached hash alone.
      */
     static <T> ArrayList<T> firstBatchBySizeGroup(
             List<? extends List<T>> candidatesBySize,
@@ -22,18 +22,29 @@ final class DuplicateScanBatchPlanner {
             return result;
         }
 
-        for (int groupIndex = 0; groupIndex < candidatesBySize.size(); groupIndex++) {
+        ArrayList<Integer> order = new ArrayList<>();
+        for (int i = 0; i < candidatesBySize.size(); i++) order.add(i);
+        order.sort((left, right) -> {
+            List<T> leftGroup = candidatesBySize.get(left);
+            List<T> rightGroup = candidatesBySize.get(right);
+            int leftSize = leftGroup == null ? 0 : leftGroup.size();
+            int rightSize = rightGroup == null ? 0 : rightGroup.size();
+            return Integer.compare(rightSize, leftSize);
+        });
+
+        for (int groupIndex : order) {
             List<T> group = candidatesBySize.get(groupIndex);
             if (group == null || group.isEmpty()) continue;
             boolean hasCachedHash = groupHasCachedHash != null
                     && groupIndex < groupHasCachedHash.size()
                     && Boolean.TRUE.equals(groupHasCachedHash.get(groupIndex));
 
-            int step = hasCachedHash ? 1 : 2;
-            for (int index = 0; index + step <= group.size(); index += step) {
-                if (result.size() + step > limit) return result;
-                result.addAll(group.subList(index, index + step));
-            }
+            int availableSlots = limit - result.size();
+            int take = Math.min(group.size(), availableSlots);
+            if (take <= 0) break;
+            if (!hasCachedHash && take < 2) continue;
+            result.addAll(group.subList(0, take));
+            if (result.size() >= limit) break;
         }
         return result;
     }
