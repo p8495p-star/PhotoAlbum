@@ -5583,7 +5583,7 @@ public class MainActivity extends Activity {
                 if (fatalError == null) fatalError = exception.getMessage();
             }
 
-            final int found = screenshots.size();
+            final int found = indexDatabase.countScreenshotFiles();
             final int checkedFiles = scanned;
             final int checkedMetadata = metadataChecked;
             final int unreadable = metadataErrors;
