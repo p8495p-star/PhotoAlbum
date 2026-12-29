@@ -10,23 +10,29 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public class DuplicateScanBatchPlannerTest {
+    private static List<String> makeValues(String prefix, int count) {
+        ArrayList<String> values = new ArrayList<>();
+        for (int i = 0; i < count; i++) values.add(prefix + i);
+        return values;
+    }
+
     @Test
-    public void takesAtMostFiftyFilesForOneHashBatch() {
-        List<List<String>> groups = new ArrayList<>();
-        List<Boolean> cached = new ArrayList<>();
-        for (int i = 0; i < 1300; i += 2) {
-            groups.add(Arrays.asList("file-" + i, "file-" + (i + 1)));
-            cached.add(false);
-        }
+    public void takesFiftyFromTheLargestCandidateGroupFirst() {
+        List<List<String>> groups = Arrays.asList(
+                Arrays.asList("small-a1", "small-a2"),
+                makeValues("large-", 1300),
+                Arrays.asList("small-b1", "small-b2"));
+        List<Boolean> cached = Arrays.asList(false, false, false);
 
         ArrayList<String> first = DuplicateScanBatchPlanner.firstBatchBySizeGroup(groups, cached, 50);
 
         assertEquals(50, first.size());
-        assertTrue(first.size() <= 50);
+        assertEquals("large-0", first.get(0));
+        assertEquals("large-49", first.get(49));
     }
 
     @Test
-    public void keepsUncachedFilesTogetherInPairs() {
+    public void takesWholeUsefulGroupInsteadOfOnlyTwoFiles() {
         List<List<String>> groups = Arrays.asList(
                 Arrays.asList("a1", "a2", "a3", "a4"),
                 Arrays.asList("b1", "b2", "b3"));

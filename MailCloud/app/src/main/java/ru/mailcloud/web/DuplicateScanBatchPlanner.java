@@ -3,15 +3,17 @@ package ru.mailcloud.web;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Selects a bounded prefix of unhashed files without splitting new size groups into singletons. */
+/** Selects a bounded batch while concentrating work on the largest same-size groups. */
 final class DuplicateScanBatchPlanner {
     private DuplicateScanBatchPlanner() {
     }
 
     /**
-     * When a size group has no known hash yet, take two files together so their
-     * contents can be compared in this batch. If a size group already has a
-     * cached hash, each new file can be compared against that known hash alone.
+     * Processes the largest candidate groups first. With no cached hash, at
+     * least two files from a size group are required; taking a full batch from
+     * one large group is substantially more useful than hashing pairs scattered
+     * across dozens of unrelated size groups. Once hashes exist, one new file
+     * can be compared against the cached hashes from that group.
      */
     static <T> ArrayList<T> firstBatchBySizeGroup(
             List<? extends List<T>> candidatesBySize,
@@ -29,11 +31,16 @@ final class DuplicateScanBatchPlanner {
                     && groupIndex < groupHasCachedHash.size()
                     && Boolean.TRUE.equals(groupHasCachedHash.get(groupIndex));
 
-            int step = hasCachedHash ? 1 : 2;
-            for (int index = 0; index + step <= group.size(); index += step) {
-                if (result.size() + step > limit) return result;
-                result.addAll(group.subList(index, index + step));
+            int availableSlots = limit - result.size();
+            int take = Math.min(group.size(), availableSlots);
+            if (take <= 0) break;
+            if (!hasCachedHash && take < 2) {
+                // Leave one slot unused rather than waste a network request on
+                // a file which cannot be compared with anything in this batch.
+                continue;
             }
+            result.addAll(group.subList(0, take));
+            if (result.size() >= limit) break;
         }
         return result;
     }
