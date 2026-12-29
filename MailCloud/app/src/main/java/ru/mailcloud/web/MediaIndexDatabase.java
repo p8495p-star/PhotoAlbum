@@ -240,13 +240,20 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         final int rotationDegrees;
         final Boolean screenshot;
         final String sha256;
+        final long catalogOccurredAt;
+        final String catalogDeviceId;
+        final long catalogSequence;
 
         CatalogSnapshotRecord(WebDavClient.MediaFile media, int rotationDegrees,
-                              Boolean screenshot, String sha256) {
+                              Boolean screenshot, String sha256, long catalogOccurredAt,
+                              String catalogDeviceId, long catalogSequence) {
             this.media = media;
             this.rotationDegrees = SharedRotationMetadata.normalizeDegrees(rotationDegrees);
             this.screenshot = screenshot;
             this.sha256 = sha256;
+            this.catalogOccurredAt = Math.max(0L, catalogOccurredAt);
+            this.catalogDeviceId = catalogDeviceId == null ? "" : catalogDeviceId;
+            this.catalogSequence = Math.max(0L, catalogSequence);
         }
     }
 
@@ -311,7 +318,19 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         setMeta(db, "shared_catalog_snapshot_published", "1");
     }
 
-    synchronized void finishSharedCatalogSnapshotImport(String sourceDeviceId, long sequence) {
+    synchronized HashMap<String, Long> loadSharedCatalogCursors() {
+        HashMap<String, Long> cursors = new HashMap<>();
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT device_id, sequence FROM " + TABLE_CATALOG_CURSORS, null)) {
+            while (cursor.moveToNext()) {
+                cursors.put(cursor.getString(0), Math.max(0L, cursor.getLong(1)));
+            }
+        }
+        return cursors;
+    }
+
+    synchronized void finishSharedCatalogSnapshotImport(
+            String sourceDeviceId, long sequence, HashMap<String, Long> knownCursors) {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
@@ -326,6 +345,17 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             cursor.put("sequence", Math.max(0L, sequence));
             db.insertWithOnConflict(
                     TABLE_CATALOG_CURSORS, null, cursor, SQLiteDatabase.CONFLICT_REPLACE);
+            if (knownCursors != null) {
+                for (java.util.Map.Entry<String, Long> entry : knownCursors.entrySet()) {
+                    if (entry.getKey() == null || entry.getKey().trim().isEmpty()
+                            || entry.getValue() == null || entry.getValue() < 0L) continue;
+                    ContentValues remoteCursor = new ContentValues();
+                    remoteCursor.put("device_id", entry.getKey());
+                    remoteCursor.put("sequence", entry.getValue());
+                    db.insertWithOnConflict(
+                            TABLE_CATALOG_CURSORS, null, remoteCursor, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+            }
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -372,6 +402,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 + "AND s.size = m.size AND s.modified_at = m.modified_at "
                 + "LEFT JOIN " + TABLE_HASH_CACHE + " h ON h.url = m.url "
                 + "AND h.size = m.size AND h.modified_at = m.modified_at "
+                + "LEFT JOIN " + TABLE_CATALOG_STATE + " c ON c.url = m.url "
                 + "WHERE m.url > ? ORDER BY m.url ASC LIMIT ?";
         try (Cursor cursor = getReadableDatabase().rawQuery(
                 sql, new String[]{afterUrl == null ? "" : afterUrl, String.valueOf(limit)})) {
@@ -379,7 +410,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 WebDavClient.MediaFile media = mediaFileFromCursor(cursor);
                 Boolean screenshot = cursor.isNull(9) ? null : cursor.getInt(9) != 0;
                 records.add(new CatalogSnapshotRecord(
-                        media, cursor.getInt(8), screenshot, cursor.getString(10)));
+                        media, cursor.getInt(8), screenshot, cursor.getString(10),
+                        cursor.getLong(11), cursor.getString(12), cursor.getLong(13)));
             }
         }
         return records;
@@ -430,6 +462,18 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                     db.insertWithOnConflict(
                             TABLE_HASH_CACHE, null, hash, SQLiteDatabase.CONFLICT_REPLACE);
                 }
+                if (record.catalogOccurredAt > 0L && !record.catalogDeviceId.isEmpty()
+                        && record.catalogSequence > 0L) {
+                    ContentValues state = new ContentValues();
+                    state.put("url", record.media.url);
+                    state.put("modified_at", record.media.modifiedAt);
+                    state.put("occurred_at", record.catalogOccurredAt);
+                    state.put("device_id", record.catalogDeviceId);
+                    state.put("sequence", record.catalogSequence);
+                    state.put("is_deleted", 0);
+                    db.insertWithOnConflict(
+                            TABLE_CATALOG_STATE, null, state, SQLiteDatabase.CONFLICT_REPLACE);
+                }
             }
             db.setTransactionSuccessful();
         } finally {
@@ -473,12 +517,36 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             values.put("payload", payload);
             db.update(TABLE_CATALOG_OUTBOX, values, "sequence = ?",
                     new String[]{String.valueOf(sequence)});
+            if (SharedCatalogEvent.SCREENSHOT_BATCH.equals(event.operation)) {
+                for (SharedCatalogEvent.ScreenshotResult item : event.screenshotResults) {
+                    updateCatalogState(db, event, item.url, item.modifiedAt, false);
+                }
+            } else {
+                updateCatalogState(db, event, event.url, event.modifiedAt,
+                        SharedCatalogEvent.DELETE.equals(event.operation));
+            }
         } catch (org.json.JSONException exception) {
             db.delete(TABLE_CATALOG_OUTBOX, "sequence = ?",
                     new String[]{String.valueOf(sequence)});
             throw new IllegalStateException("Не удалось сериализовать событие каталога.", exception);
         }
         return sequence;
+    }
+
+    private static void updateCatalogState(
+            SQLiteDatabase db, SharedCatalogEvent event,
+            String url, long modifiedAt, boolean deleted) {
+        if (url == null || url.trim().isEmpty()
+                || !isRemoteCatalogEventNewer(db, event, url, modifiedAt)) return;
+        ContentValues state = new ContentValues();
+        state.put("url", url);
+        state.put("modified_at", Math.max(0L, modifiedAt));
+        state.put("occurred_at", event.occurredAt);
+        state.put("device_id", event.deviceId);
+        state.put("sequence", event.sequence);
+        state.put("is_deleted", deleted ? 1 : 0);
+        db.insertWithOnConflict(
+                TABLE_CATALOG_STATE, null, state, SQLiteDatabase.CONFLICT_REPLACE);
     }
 
     private static String catalogDeviceId(SQLiteDatabase db) {
@@ -574,15 +642,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                     values.put("is_screenshot", item.screenshot ? 1 : 0);
                     db.insertWithOnConflict(
                             TABLE_SCREENSHOT_METADATA, null, values, SQLiteDatabase.CONFLICT_REPLACE);
-                    ContentValues state = new ContentValues();
-                    state.put("url", item.url);
-                    state.put("modified_at", item.modifiedAt);
-                    state.put("occurred_at", event.occurredAt);
-                    state.put("device_id", event.deviceId);
-                    state.put("sequence", event.sequence);
-                    state.put("is_deleted", 0);
-                    db.insertWithOnConflict(
-                            TABLE_CATALOG_STATE, null, state, SQLiteDatabase.CONFLICT_REPLACE);
+                    updateCatalogState(db, event, item.url, item.modifiedAt, false);
                     applied = true;
                 }
                 db.setTransactionSuccessful();
@@ -667,15 +727,8 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             }
 
             if (applied) {
-                ContentValues state = new ContentValues();
-                state.put("url", event.url);
-                state.put("modified_at", event.modifiedAt);
-                state.put("occurred_at", event.occurredAt);
-                state.put("device_id", event.deviceId);
-                state.put("sequence", event.sequence);
-                state.put("is_deleted", SharedCatalogEvent.DELETE.equals(event.operation) ? 1 : 0);
-                db.insertWithOnConflict(
-                        TABLE_CATALOG_STATE, null, state, SQLiteDatabase.CONFLICT_REPLACE);
+                updateCatalogState(db, event, event.url, event.modifiedAt,
+                        SharedCatalogEvent.DELETE.equals(event.operation));
             }
             db.setTransactionSuccessful();
             return applied;

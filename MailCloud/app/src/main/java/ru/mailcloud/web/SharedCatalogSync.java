@@ -183,7 +183,10 @@ final class SharedCatalogSync {
                                 ? item.getBoolean("is_screenshot") : null;
                         String hash = item.has("sha256") ? item.getString("sha256") : null;
                         records.add(new MediaIndexDatabase.CatalogSnapshotRecord(
-                                media, rotation, screenshot, hash));
+                                media, rotation, screenshot, hash,
+                                item.optLong("catalog_occurred_at", 0L),
+                                item.optString("catalog_device_id", ""),
+                                item.optLong("catalog_sequence", 0L)));
                     }
                     database.applySharedCatalogSnapshotBatch(records);
                     importedItems += records.size();
@@ -192,7 +195,19 @@ final class SharedCatalogSync {
                 if (importedItems != expectedItems) {
                     throw new IOException("Количество файлов в снимке общего каталога не совпало.");
                 }
-                database.finishSharedCatalogSnapshotImport(device.name, snapshotSequence);
+                HashMap<String, Long> knownCursors = new HashMap<>();
+                JSONObject cursorsJson = head.optJSONObject("catalog_cursors");
+                if (cursorsJson != null) {
+                    java.util.Iterator<String> cursorKeys = cursorsJson.keys();
+                    while (cursorKeys.hasNext()) {
+                        String cursorDeviceId = cursorKeys.next();
+                        if (!isValidDeviceId(cursorDeviceId)) continue;
+                        long cursorSequence = cursorsJson.optLong(cursorDeviceId, -1L);
+                        if (cursorSequence >= 0L) knownCursors.put(cursorDeviceId, cursorSequence);
+                    }
+                }
+                database.finishSharedCatalogSnapshotImport(
+                        device.name, snapshotSequence, knownCursors);
                 return true;
             } catch (Exception snapshotFailure) {
                 database.clearPartialSharedCatalogSnapshotImport();
@@ -250,6 +265,12 @@ final class SharedCatalogSync {
                     if (record.rotationDegrees != 0) item.put("rotation_degrees", record.rotationDegrees);
                     if (record.screenshot != null) item.put("is_screenshot", record.screenshot);
                     if (record.sha256 != null && !record.sha256.isEmpty()) item.put("sha256", record.sha256);
+                    if (record.catalogOccurredAt > 0L && !record.catalogDeviceId.isEmpty()
+                            && record.catalogSequence > 0L) {
+                        item.put("catalog_occurred_at", record.catalogOccurredAt);
+                        item.put("catalog_device_id", record.catalogDeviceId);
+                        item.put("catalog_sequence", record.catalogSequence);
+                    }
                     array.put(item);
                 }
                 chunk.put("items", array);
@@ -349,6 +370,11 @@ final class SharedCatalogSync {
                 head.put("snapshot_chunks", database.getSharedCatalogSnapshotChunkCount());
                 head.put("snapshot_items", database.getSharedCatalogSnapshotItemCount());
             }
+            JSONObject cursors = new JSONObject();
+            for (Map.Entry<String, Long> entry : database.loadSharedCatalogCursors().entrySet()) {
+                cursors.put(entry.getKey(), entry.getValue());
+            }
+            head.put("catalog_cursors", cursors);
             head.put("updated_at", System.currentTimeMillis());
         } catch (JSONException impossible) {
             throw new IOException("Не удалось сформировать заголовок общего каталога.", impossible);
