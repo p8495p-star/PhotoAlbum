@@ -120,6 +120,12 @@ final class WebDavClient {
         }
     }
 
+    static final class RemoteResourceChangedException extends IOException {
+        RemoteResourceChangedException(String resourceUrl) {
+            super("Файл изменился во время проверки удаления (HTTP 412): " + resourceUrl);
+        }
+    }
+
     private static final class ProgressUploadRequestBody extends RequestBody {
         private static final int BUFFER_SIZE = 256 * 1024;
 
@@ -726,12 +732,39 @@ final class WebDavClient {
     }
 
     void delete(String fileUrl) throws IOException {
-        Request request = request(fileUrl).delete().build();
+        deleteInternal(fileUrl, null);
+    }
+
+    /**
+     * Deletes only the exact remote version that was just inspected. Strong ETags
+     * are preferred; Last-Modified is the fallback supported by WebDAV servers.
+     */
+    void deleteIfUnchanged(String fileUrl, RemoteMetadata expected) throws IOException {
+        if (expected == null || expected.size <= 0L || expected.modifiedAt <= 0L) {
+            throw new IOException("Нельзя удалить файл без подтверждённых размера и даты изменения.");
+        }
+        deleteInternal(fileUrl, expected);
+    }
+
+    private void deleteInternal(String fileUrl, RemoteMetadata expected) throws IOException {
+        Request.Builder builder = request(fileUrl);
+        if (expected != null) {
+            if (expected.etag != null && !expected.etag.trim().isEmpty()
+                    && !expected.etag.trim().startsWith("W/")) {
+                builder.header("If-Match", expected.etag.trim());
+            } else {
+                builder.header("If-Unmodified-Since", formatHttpDate(expected.modifiedAt));
+            }
+        }
+        Request request = builder.delete().build();
         try (Response response = http.newCall(request).execute()) {
             int code = response.code();
             if (code == 404) {
                 deleteSharedRotationBestEffort(fileUrl);
                 return; // It was already removed from the cloud.
+            }
+            if (code == 412 && expected != null) {
+                throw new RemoteResourceChangedException(fileUrl);
             }
             if (code != 200 && code != 202 && code != 204) {
                 throw new IOException(httpError(code));
