@@ -670,12 +670,29 @@ public class MainActivity extends Activity {
     }
 
     private SharedCatalogSync.Result syncSharedCatalogWithLog(boolean refreshUi) {
+        long startedAt = System.currentTimeMillis();
+        long pendingBefore = indexDatabase == null
+                ? -1L : indexDatabase.getSharedCatalogPendingEventCount();
+        AppErrorLog.note("SHARED_CATALOG_SYNC_START",
+                "trigger=automatic_or_background; pending_before=" + pendingBefore
+                        + "; refresh_ui=" + refreshUi);
         try {
             SharedCatalogSync.Result result = runSharedCatalogSync();
+            long pendingAfter = indexDatabase.getSharedCatalogPendingEventCount();
+            AppErrorLog.note("SHARED_CATALOG_SYNC_SUCCESS",
+                    "duration_ms=" + (System.currentTimeMillis() - startedAt)
+                            + "; published=" + result.published
+                            + "; pulled=" + result.pulled
+                            + "; applied=" + result.applied
+                            + "; has_more=" + result.hasMore
+                            + "; pending_after=" + pendingAfter);
             if (refreshUi && result.applied > 0) refreshAfterSharedCatalogChanges();
             if (result.hasMore) requestSharedCatalogSync();
             return result;
         } catch (Exception exception) {
+            AppErrorLog.note("SHARED_CATALOG_SYNC_FAILURE_CONTEXT",
+                    "duration_ms=" + (System.currentTimeMillis() - startedAt)
+                            + "; pending_before=" + pendingBefore);
             AppErrorLog.record("SHARED_CATALOG_SYNC", ".mailcloud-catalog", exception);
             android.util.Log.w("MailCloud", "Синхронизация общего каталога отложена: "
                     + exception.getMessage());
@@ -725,8 +742,11 @@ public class MainActivity extends Activity {
     private void scheduleAutomaticIndexSync(long previousLatestTimestamp) {
         if (!automaticIndexSyncScheduled.compareAndSet(false, true)) return;
         final long interactionVersionAtStart = userInteractionVersion;
+        AppErrorLog.note("AUTO_INDEX_SYNC_SCHEDULED",
+                "trigger=app_start; previous_latest_timestamp=" + previousLatestTimestamp);
 
         backgroundIndexer.execute(() -> {
+            long startedAt = System.currentTimeMillis();
             boolean incrementalCompleted = false;
             try {
                 // Pull remote deletes and metadata before the regular delta scan.
@@ -741,6 +761,10 @@ public class MainActivity extends Activity {
                         batch -> upsertAutomaticScanBatch(batch, interactionVersionAtStart), null);
                 indexDatabase.finishIncrementalSync(System.currentTimeMillis());
                 incrementalCompleted = true;
+                AppErrorLog.note("AUTO_INDEX_DELTA_SCAN_SUCCESS",
+                        "duration_ms=" + (System.currentTimeMillis() - startedAt)
+                                + "; scan_from=" + scanFrom
+                                + "; indexed_files=" + indexDatabase.getFileCount());
 
                 // Publish additions/updates found by the delta scan.
                 syncSharedCatalogWithLog(true);
@@ -771,6 +795,11 @@ public class MainActivity extends Activity {
                     runOnUiThread(() -> refreshCalendarAfterAutomaticSync(interactionVersionAtStart));
                 }
             } catch (Exception exception) {
+                AppErrorLog.note("AUTO_INDEX_SYNC_FAILURE_CONTEXT",
+                        "duration_ms=" + (System.currentTimeMillis() - startedAt)
+                                + "; incremental_completed=" + incrementalCompleted
+                                + "; indexed_files=" + (indexDatabase == null
+                                    ? -1L : indexDatabase.getFileCount()));
                 AppErrorLog.record("BACKGROUND_INDEX_SYNC", "Инкрементальная синхронизация облака", exception);
                 if (!incrementalCompleted) {
                     runOnUiThread(() -> {
@@ -782,6 +811,9 @@ public class MainActivity extends Activity {
                     });
                 }
             } finally {
+                AppErrorLog.note("AUTO_INDEX_SYNC_FINISHED",
+                        "duration_ms=" + (System.currentTimeMillis() - startedAt)
+                                + "; incremental_completed=" + incrementalCompleted);
                 synchronized (deletedUrlsDuringBackgroundSync) {
                     deletedUrlsDuringBackgroundSync.clear();
                 }
@@ -4605,10 +4637,22 @@ public class MainActivity extends Activity {
         }
         Toast.makeText(this, "Проверяю общий каталог в облаке…",
                 Toast.LENGTH_SHORT).show();
+        AppErrorLog.note("SHARED_CATALOG_MANUAL_SYNC_START",
+                "trigger=user_button; pending_before="
+                        + indexDatabase.getSharedCatalogPendingEventCount());
         try {
             sharedCatalogWorker.execute(() -> {
+                long startedAt = System.currentTimeMillis();
                 try {
                     SharedCatalogSync.Result result = runSharedCatalogSync();
+                    AppErrorLog.note("SHARED_CATALOG_MANUAL_SYNC_SUCCESS",
+                            "duration_ms=" + (System.currentTimeMillis() - startedAt)
+                                    + "; published=" + result.published
+                                    + "; pulled=" + result.pulled
+                                    + "; applied=" + result.applied
+                                    + "; has_more=" + result.hasMore
+                                    + "; pending_after="
+                                    + indexDatabase.getSharedCatalogPendingEventCount());
                     if (result.applied > 0) refreshAfterSharedCatalogChanges();
                     String message = "Общий каталог синхронизирован."
                             + "\nОтправлено событий: " + result.published
@@ -6959,8 +7003,8 @@ public class MainActivity extends Activity {
                 try {
                     OutputStream destination = getContentResolver().openOutputStream(data.getData(), "wt");
                     if (destination == null) throw new IOException("Не удалось открыть файл назначения.");
-                    AppErrorLog.copyTo(this, destination);
-                    Toast.makeText(this, "Журнал ошибок сохранён.",
+                    AppErrorLog.copyToAndClear(this, destination);
+                    Toast.makeText(this, "Журнал ошибок сохранён. Записи очищены.",
                             Toast.LENGTH_LONG).show();
                 } catch (Exception exception) {
                     AppErrorLog.record("ERROR_LOG_EXPORT_WRITE", "Запись журнала ошибок", exception);
