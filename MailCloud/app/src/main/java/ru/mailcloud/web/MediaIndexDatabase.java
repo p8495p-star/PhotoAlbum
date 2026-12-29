@@ -14,7 +14,7 @@ import java.util.UUID;
 
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
-    private static final int DATABASE_VERSION = 13;
+    private static final int DATABASE_VERSION = 14;
     private static final String TABLE_MEDIA = "media";
     private static final String TABLE_META = "index_meta";
     private static final String TABLE_ROTATION = "media_rotation";
@@ -111,7 +111,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                 + "(is_video, size, url)");
         db.execSQL("CREATE TABLE " + TABLE_HASH_CACHE + " ("
                 + "url TEXT PRIMARY KEY NOT NULL, size INTEGER NOT NULL, modified_at INTEGER NOT NULL, "
-                + "sha256 TEXT NOT NULL)");
+                + "sha256 TEXT NOT NULL, etag TEXT NOT NULL DEFAULT '')");
         setMeta(db, "index_complete", "0");
         setMeta(db, "last_sync_at", "0");
         setMeta(db, "last_full_scan_at", "0");
@@ -218,6 +218,10 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                     + " ADD COLUMN auto_delete_deferred INTEGER NOT NULL DEFAULT 0");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_screenshot_scan ON " + TABLE_MEDIA
                     + "(is_video, size, url)");
+        }
+        if (oldVersion < 14) {
+            db.execSQL("ALTER TABLE " + TABLE_HASH_CACHE
+                    + " ADD COLUMN etag TEXT NOT NULL DEFAULT ''");
         }
     }
 
@@ -1441,7 +1445,23 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         return hashes;
     }
 
+    /** Returns the remote ETag captured while each local SHA-256 was calculated. */
+    synchronized HashMap<String, String> loadCachedFileHashEtags() {
+        HashMap<String, String> etags = new HashMap<>();
+        String sql = "SELECT h.url, h.etag FROM " + TABLE_HASH_CACHE + " h"
+                + " INNER JOIN " + TABLE_MEDIA + " m ON m.url = h.url"
+                + " AND m.size = h.size AND m.modified_at = h.modified_at";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, null)) {
+            while (cursor.moveToNext()) etags.put(cursor.getString(0), cursor.getString(1));
+        }
+        return etags;
+    }
+
     synchronized void updateFileHash(WebDavClient.MediaFile item, String hash) {
+        updateFileHash(item, hash, "");
+    }
+
+    synchronized void updateFileHash(WebDavClient.MediaFile item, String hash, String etag) {
         if (item == null || item.url == null || item.url.isEmpty()
                 || hash == null || hash.isEmpty()) return;
         ContentValues values = new ContentValues();
@@ -1449,6 +1469,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         values.put("size", item.size);
         values.put("modified_at", item.modifiedAt);
         values.put("sha256", hash);
+        values.put("etag", etag == null ? "" : etag.trim());
         SQLiteDatabase db = getWritableDatabase();
         String previousHash = null;
         try (Cursor cursor = db.rawQuery(
