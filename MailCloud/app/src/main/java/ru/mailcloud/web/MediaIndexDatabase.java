@@ -496,7 +496,9 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     }
 
     synchronized void enqueueSharedCatalogEvent(SharedCatalogEvent event) {
-        if (event == null || event.url == null || event.url.trim().isEmpty()) return;
+        if (event == null
+                || (!SharedCatalogEvent.SCREENSHOT_BATCH.equals(event.operation)
+                    && (event.url == null || event.url.trim().isEmpty()))) return;
         SQLiteDatabase db = getWritableDatabase();
         if (!isCatalogSeeded(db)) return;
         queueSharedCatalogEvent(db, event);
@@ -511,19 +513,20 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             throw new IllegalStateException("Не удалось поставить событие в очередь каталога.");
         }
         String deviceId = catalogDeviceId(db);
+        SharedCatalogEvent sequencedEvent = event.withDeviceId(deviceId).withSequence(sequence);
         try {
-            String payload = event.withDeviceId(deviceId).withSequence(sequence).toJson().toString();
+            String payload = sequencedEvent.toJson().toString();
             ContentValues values = new ContentValues();
             values.put("payload", payload);
             db.update(TABLE_CATALOG_OUTBOX, values, "sequence = ?",
                     new String[]{String.valueOf(sequence)});
-            if (SharedCatalogEvent.SCREENSHOT_BATCH.equals(event.operation)) {
-                for (SharedCatalogEvent.ScreenshotResult item : event.screenshotResults) {
-                    updateCatalogState(db, event, item.url, item.modifiedAt, false);
+            if (SharedCatalogEvent.SCREENSHOT_BATCH.equals(sequencedEvent.operation)) {
+                for (SharedCatalogEvent.ScreenshotResult item : sequencedEvent.screenshotResults) {
+                    updateCatalogState(db, sequencedEvent, item.url, item.modifiedAt, false);
                 }
             } else {
-                updateCatalogState(db, event, event.url, event.modifiedAt,
-                        SharedCatalogEvent.DELETE.equals(event.operation));
+                updateCatalogState(db, sequencedEvent, sequencedEvent.url, sequencedEvent.modifiedAt,
+                        SharedCatalogEvent.DELETE.equals(sequencedEvent.operation));
             }
         } catch (org.json.JSONException exception) {
             db.delete(TABLE_CATALOG_OUTBOX, "sequence = ?",
