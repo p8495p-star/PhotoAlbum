@@ -5756,6 +5756,9 @@ public class MainActivity extends Activity {
             int metadataChecked = 0;
             int metadataErrors = 0;
             int networkErrors = 0;
+            // A DNS failure affects every queued WebDAV metadata request. Stop this
+            // scan after the first one instead of producing one identical log per file.
+            AtomicBoolean screenshotHostUnavailable = new AtomicBoolean(false);
             boolean cancelled = false;
             String fatalError = null;
 
@@ -5812,8 +5815,11 @@ public class MainActivity extends Activity {
                     int next = 0;
                     int active = 0;
 
-                    while (next < metadataCandidates.size() || active > 0) {
+                    while ((next < metadataCandidates.size()
+                            && !maintenanceCancelRequested
+                            && !screenshotHostUnavailable.get()) || active > 0) {
                         while (!maintenanceCancelRequested
+                                && !screenshotHostUnavailable.get()
                                 && next < metadataCandidates.size()
                                 && active < MAX_PARALLEL_SCREENSHOT_METADATA_CHECKS) {
                             final WebDavClient.MediaFile item = metadataCandidates.get(next++);
@@ -5845,6 +5851,22 @@ public class MainActivity extends Activity {
                                             || (maintenanceCancellation != null
                                                 && maintenanceCancellation.isCancelled())) {
                                         return new ScreenshotMetadataCheck(item, null, "CANCELLED", "Операция отменена.");
+                                    }
+                                    if (ScreenshotNetworkFailureClassifier.isNameResolutionFailure(networkFailure)) {
+                                        if (screenshotHostUnavailable.compareAndSet(false, true)) {
+                                            AppErrorLog.record("SCREENSHOT_DNS_UNAVAILABLE",
+                                                    "webdav.cloud.mail.ru", networkFailure);
+                                            WebDavClient.CancellationToken cancellation = maintenanceCancellation;
+                                            if (cancellation != null) cancellation.cancel();
+                                            return new ScreenshotMetadataCheck(item, null, "NETWORK",
+                                                    "Не удалось разрешить адрес webdav.cloud.mail.ru.");
+                                        }
+                                        return new ScreenshotMetadataCheck(item, null, "CANCELLED",
+                                                "Запрос остановлен после сбоя DNS.");
+                                    }
+                                    if (screenshotHostUnavailable.get()) {
+                                        return new ScreenshotMetadataCheck(item, null, "CANCELLED",
+                                                "Запрос остановлен после сбоя DNS.");
                                     }
                                     String category = classifyScreenshotNetworkFailure(networkFailure);
                                     AppErrorLog.record(category, item.name, networkFailure);
@@ -5904,8 +5926,9 @@ public class MainActivity extends Activity {
                                             + " • EXIF/формат: " + metadataErrors);
                         }
                     }
-                    cancelled = maintenanceCancelRequested
-                            || (maintenanceCancellation != null && maintenanceCancellation.isCancelled());
+                    // The shared token is also cancelled by the DNS circuit breaker.
+                    // Only the explicit user action should mark the operation as user-cancelled.
+                    cancelled = maintenanceCancelRequested;
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -5930,6 +5953,7 @@ public class MainActivity extends Activity {
             final int checkedMetadata = metadataChecked;
             final int unreadable = metadataErrors;
             final int networkFailed = networkErrors;
+            final boolean hostUnavailable = screenshotHostUnavailable.get();
             if (unreadable + networkFailed > 0) {
                 AppErrorLog.recordMessage("SCREENSHOT_SEARCH_SUMMARY", "Поиск скриншотов",
                         "Проверено: " + scanned + "; найдено: " + screenshots.size()
@@ -5954,6 +5978,22 @@ public class MainActivity extends Activity {
                     Toast.makeText(this, "Поиск остановлен. Его можно запустить снова.",
                             Toast.LENGTH_SHORT).show();
                     updateScreenshotSearchBanner();
+                    return;
+                }
+
+                if (hostUnavailable) {
+                    screenshotSearchFinished = false;
+                    screenshotSearchFailed = true;
+                    screenshotSearchError = "DNS: webdav.cloud.mail.ru";
+                    screenshotSearchResults.clear();
+                    screenshotSearchResults.addAll(finalResults);
+                    screenshotSearchStatus = "Поиск приостановлен: не удаётся определить адрес webdav.cloud.mail.ru. "
+                            + "Проверено: " + checkedFiles + ", найдено: " + found
+                            + ". Проверьте подключение и DNS, затем нажмите «Повторить».";
+                    updateScreenshotSearchBanner();
+                    Toast.makeText(this,
+                            "Нет доступа к серверу Mail.ru по DNS. Ошибка записана один раз; поиск можно повторить.",
+                            Toast.LENGTH_LONG).show();
                     return;
                 }
 
