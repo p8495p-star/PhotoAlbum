@@ -315,6 +315,43 @@ final class WebDavClient {
         return entries;
     }
 
+    Integer getSharedRotation(String mediaUrl) throws IOException {
+        String metadataUrl = SharedRotationMetadata.sidecarUrl(mediaUrl, baseUrl);
+        Request request = request(metadataUrl).get().build();
+        Call call = http.newCall(request);
+        call.timeout().timeout(8, TimeUnit.SECONDS);
+        try (Response response = call.execute()) {
+            if (response.code() == 404) return null;
+            if (response.code() != 200) throw new IOException(httpError(response.code()));
+            if (response.body() == null) return null;
+            long length = response.body().contentLength();
+            if (length > 32L) throw new IOException("Повреждены метаданные поворота фотографии.");
+            String body = response.body().string();
+            if (body.length() > 32) throw new IOException("Повреждены метаданные поворота фотографии.");
+            Integer degrees = SharedRotationMetadata.parseDegrees(body);
+            if (degrees == null) {
+                throw new IOException("Не удалось прочитать общий угол поворота фотографии.");
+            }
+            return degrees;
+        }
+    }
+
+    void setSharedRotation(String mediaUrl, int degrees) throws IOException {
+        String metadataUrl = SharedRotationMetadata.sidecarUrl(mediaUrl, baseUrl);
+        int normalized = SharedRotationMetadata.normalizeDegrees(degrees);
+        MediaType type = MediaType.parse("text/plain; charset=utf-8");
+        RequestBody body = RequestBody.create(type, Integer.toString(normalized));
+        Request request = request(metadataUrl).put(body).build();
+        Call call = http.newCall(request);
+        call.timeout().timeout(8, TimeUnit.SECONDS);
+        try (Response response = call.execute()) {
+            int code = response.code();
+            if (code != 200 && code != 201 && code != 202 && code != 204) {
+                throw new IOException(httpError(code));
+            }
+        }
+    }
+
     void createFolder(String parentFolderUrl, String folderName) throws IOException {
         String destination = childResourceUrl(parentFolderUrl, folderName, true);
         Request request = request(destination).method("MKCOL", null).build();
@@ -596,7 +633,10 @@ final class WebDavClient {
         Request request = request(fileUrl).delete().build();
         try (Response response = http.newCall(request).execute()) {
             int code = response.code();
-            if (code == 404) return; // It was already removed from the cloud.
+            if (code == 404) {
+                deleteSharedRotationBestEffort(fileUrl);
+                return; // It was already removed from the cloud.
+            }
             if (code != 200 && code != 202 && code != 204) {
                 throw new IOException(httpError(code));
             }
@@ -605,7 +645,10 @@ final class WebDavClient {
         // Do not report a successful deletion merely because the server returned 2xx.
         // Mail.ru can acknowledge a WebDAV request before the index is updated.
         for (int attempt = 0; attempt < 12; attempt++) {
-            if (!resourceExists(fileUrl)) return;
+            if (!resourceExists(fileUrl)) {
+                deleteSharedRotationBestEffort(fileUrl);
+                return;
+            }
             if (attempt < 11) {
                 try {
                     Thread.sleep(500L);
@@ -616,6 +659,18 @@ final class WebDavClient {
             }
         }
         throw new IOException("Mail.ru подтвердил запрос DELETE, но файл всё ещё находится в облаке.");
+    }
+
+    private void deleteSharedRotationBestEffort(String mediaUrl) {
+        try {
+            String metadataUrl = SharedRotationMetadata.sidecarUrl(mediaUrl, baseUrl);
+            Request request = request(metadataUrl).delete().build();
+            try (Response ignored = http.newCall(request).execute()) {
+                // Sidecar cleanup is best effort; deleting the original remains authoritative.
+            }
+        } catch (IOException ignored) {
+            // Orphaned hidden metadata is harmless and does not affect the media index.
+        }
     }
 
     boolean resourceExists(String fileUrl) throws IOException {
