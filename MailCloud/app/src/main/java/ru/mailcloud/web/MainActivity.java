@@ -822,20 +822,6 @@ public class MainActivity extends Activity {
     }
 
     private void showCalendar() {
-        if (!folderNavigationMode && level == 3 && client != null && indexDatabase != null) {
-            String dayKey = selectedDaySyncKey(selectedYear, selectedMonth, selectedDay);
-            boolean syncQueued = selectedDaySyncQueued.contains(dayKey);
-            if (SelectedDaySyncGate.shouldWait(
-                    level, folderNavigationMode, true,
-                    dayKey, lastCompletedSelectedDaySyncKey, syncQueued)) {
-                if (syncQueued) showSelectedDaySyncProgress();
-                else scheduleSelectedDaySync();
-                return;
-            }
-        } else if (folderNavigationMode || level != 3) {
-            lastCompletedSelectedDaySyncKey = null;
-        }
-
         viewerOpenRequestToken++;
         clearViewerTransitionOverlay();
         releaseVideoPlayer();
@@ -854,6 +840,19 @@ public class MainActivity extends Activity {
         mediaThumbnailViews.clear();
         mediaItemsByUrl.clear();
         galleryScrollView = null;
+        if (!folderNavigationMode && level == 3 && client != null && indexDatabase != null) {
+            String dayKey = selectedDaySyncKey(selectedYear, selectedMonth, selectedDay);
+            boolean syncQueued = selectedDaySyncQueued.contains(dayKey);
+            if (SelectedDaySyncGate.shouldWait(
+                    level, folderNavigationMode, true,
+                    dayKey, lastCompletedSelectedDaySyncKey, syncQueued)) {
+                if (syncQueued) showSelectedDaySyncProgress();
+                else scheduleSelectedDaySync();
+                return;
+            }
+        } else if (folderNavigationMode || level != 3) {
+            lastCompletedSelectedDaySyncKey = null;
+        }
         if (level == 3 || level == 4) loadMediaPage();
         else media.clear();
         root = newRoot();
