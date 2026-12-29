@@ -106,6 +106,10 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         int hashed;
         int refreshed;
         int missing;
+
+        boolean hasChanges() {
+            return hashed > 0 || refreshed > 0 || missing > 0;
+        }
     }
 
     private static final class DuplicateGroup {
