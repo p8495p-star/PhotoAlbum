@@ -113,7 +113,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.56' }}
-          name: MailCloud Mobile v1.0.55
+          name: MailCloud Mobile v1.0.56
           files: MailCloud-Mobile.apk
           generate_release_notes: true
           draft: false
@@ -123,7 +123,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: mailcloud-v1.5.64
-          name: MailCloud TV v1.5.63
+          name: MailCloud TV v1.5.64
           files: MailCloud-TV.apk
           generate_release_notes: true
           draft: false
