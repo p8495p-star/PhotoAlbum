@@ -21,6 +21,9 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
@@ -303,6 +306,8 @@ public class MainActivity extends Activity {
         return thread;
     });
     private final Set<String> metadataEnrichmentQueued = ConcurrentHashMap.newKeySet();
+    private final MediaMetadataRetryGate mediaMetadataRetryGate =
+            new MediaMetadataRetryGate(TimeUnit.MINUTES.toMillis(10));
     private final ExecutorService screenshotMetadataIndexer =
             Executors.newFixedThreadPool(MAX_PARALLEL_SCREENSHOT_METADATA_CHECKS, task -> {
                 Thread thread = new Thread(() -> {
@@ -931,6 +936,22 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean hasValidatedInternetForMetadata() {
+        try {
+            ConnectivityManager manager = (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (manager == null) return false;
+            Network active = manager.getActiveNetwork();
+            NetworkCapabilities capabilities = active == null
+                    ? null : manager.getNetworkCapabilities(active);
+            return capabilities != null
+                    && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private boolean enrichMediaDate(WebDavClient.MediaFile item) {
         // Screenshot scanning performs its own bounded metadata reads. Pause
         // opportunistic date enrichment so both workers do not download the same
@@ -943,6 +964,13 @@ public class MainActivity extends Activity {
                     && screenshotDeferredMediaMetadata.compareAndSet(true, false)) {
                 requestMetadataCalendarRefresh(userInteractionVersion);
             }
+            return false;
+        }
+        // Allow one probe when connectivity is unavailable, then suppress the
+        // queued metadata requests for ten minutes after a transport failure.
+        // A validated-network transition releases the gate sooner.
+        if (!mediaMetadataRetryGate.shouldAttempt(
+                System.currentTimeMillis(), hasValidatedInternetForMetadata())) {
             return false;
         }
         try {
@@ -963,9 +991,18 @@ public class MainActivity extends Activity {
             return indexDatabase.updateResolvedMetadataDate(
                     item, info.timestamp, info.source);
         } catch (Exception failure) {
+            if (ScreenshotNetworkFailureClassifier.isTransportUnavailableFailure(failure)) {
+                // Keep the item retryable, but do not flood the journal or WebDAV
+                // with one failed request for every queued file while offline.
+                if (mediaMetadataRetryGate.recordTransportFailure(System.currentTimeMillis())) {
+                    AppErrorLog.record("MEDIA_METADATA_NETWORK_UNAVAILABLE",
+                            item == null ? "background media metadata" : item.name, failure);
+                }
+                return false;
+            }
             // A remote video reader can fail on an otherwise valid file. Preserve a
-            // usable date from the filename/WebDAV entry, but do not hide image or
-            // transport errors: those keep the retry marker and remain ERROR entries.
+            // usable date from the filename/WebDAV entry; the retry gate above keeps
+            // actual transport failures retryable without hiding them.
             if (item != null && item.video
                     && !ScreenshotNetworkFailureClassifier.isTransportUnavailableFailure(failure)) {
                 MediaDateResolver.DateInfo fallback = MediaDateResolver.fromAvailableFallback(
