@@ -88,6 +88,25 @@ final class MediaDateResolver {
         return fromIptc(bytes);
     }
 
+    /**
+     * Returns true/false when image metadata is readable, or null when the
+     * format/metadata could not be inspected (for example HEIC on Android < 9).
+     */
+    static Boolean isScreenshotImage(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return null;
+        try {
+            ExifInterface exif = new ExifInterface(new ByteArrayInputStream(bytes));
+            return MediaSearchFilters.isScreenshotMetadata(
+                    exif.getAttribute(ExifInterface.TAG_USER_COMMENT),
+                    exif.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION),
+                    exif.getAttributeBytes(ExifInterface.TAG_XMP));
+        } catch (UnsupportedOperationException unsupported) {
+            return null;
+        } catch (Exception unreadable) {
+            return null;
+        }
+    }
+
     static DateInfo fromVideoMetadata(String value) {
         long time = parseFlexible(value);
         return time > 0L ? new DateInfo(time, "VIDEO_METADATA") : null;

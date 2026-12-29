@@ -129,6 +129,10 @@ public class MainActivity extends Activity {
     private static final int MUTED = Color.rgb(177, 190, 210);
     private static final String KEY_ALIAS = "mailcloud_tv_key";
     private static final int MEDIA_PAGE_SIZE = 60;
+    private static final int MAX_DUPLICATE_HASH_FILES = 50;
+    private static final int MAX_DUPLICATE_REVIEW_ITEMS = 50;
+    private static final int MAX_PARALLEL_SCREENSHOT_METADATA_CHECKS = 3;
+    private static final int MAX_FULL_HEIF_METADATA_BYTES = 12 * 1024 * 1024;
     private static final int MAX_MAINTENANCE_REVIEW_ITEMS = 100;
     private static final int METADATA_PREFIX_BYTES = 1024 * 1024;
     private static final int THUMBNAIL_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
@@ -147,6 +151,16 @@ public class MainActivity extends Activity {
             this.size = size;
             this.hash = hash;
             this.files = files;
+        }
+    }
+
+    private static final class ScreenshotMetadataCheck {
+        final WebDavClient.MediaFile item;
+        final Boolean screenshot;
+
+        ScreenshotMetadataCheck(WebDavClient.MediaFile item, Boolean screenshot) {
+            this.item = item;
+            this.screenshot = screenshot;
         }
     }
 
@@ -249,6 +263,15 @@ public class MainActivity extends Activity {
         return thread;
     });
     private final Set<String> metadataEnrichmentQueued = ConcurrentHashMap.newKeySet();
+    private final ExecutorService screenshotMetadataIndexer =
+            Executors.newFixedThreadPool(MAX_PARALLEL_SCREENSHOT_METADATA_CHECKS, task -> {
+                Thread thread = new Thread(() -> {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    task.run();
+                }, "mailcloud-screenshot-metadata");
+                thread.setDaemon(true);
+                return thread;
+            });
     private volatile boolean foregroundIndexScanInProgress;
     private final AtomicBoolean metadataRefreshPending = new AtomicBoolean(false);
     private final AtomicBoolean automaticIndexSyncScheduled = new AtomicBoolean(false);
@@ -5134,9 +5157,10 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "Другая операция с файлами уже выполняется.", Toast.LENGTH_SHORT).show();
             return;
         }
+
         maintenanceCancelRequested = false;
         maintenanceCancellation = new WebDavClient.CancellationToken();
-        showMaintenanceProgress("Поиск возможных дублей", 0);
+        showMaintenanceProgress("Подготовка поиска дублей", 0);
         mediaMaintenanceWorker.execute(() -> {
             try {
                 List<WebDavClient.MediaFile> allFiles = indexDatabase.loadAllFiles();
@@ -5146,45 +5170,107 @@ public class MainActivity extends Activity {
                     if (item.size <= 0L) continue;
                     bySize.computeIfAbsent(item.size, ignored -> new ArrayList<>()).add(item);
                 }
-                ArrayList<ArrayList<WebDavClient.MediaFile>> candidates = new ArrayList<>();
-                long candidateBytes = 0L;
-                int candidateCount = 0;
+
+                Map<String, String> cachedHashes = indexDatabase.loadCachedFileHashes();
+                HashMap<String, ArrayList<WebDavClient.MediaFile>> cachedGroups = new HashMap<>();
+                ArrayList<ArrayList<WebDavClient.MediaFile>> unverifiedBySize = new ArrayList<>();
+                ArrayList<Boolean> groupHasCachedHash = new ArrayList<>();
+                int totalCandidateFiles = 0;
+                int totalUnverifiedCandidates = 0;
+
                 for (ArrayList<WebDavClient.MediaFile> group : bySize.values()) {
                     if (group.size() < 2) continue;
-                    candidates.add(group);
-                    candidateCount += group.size();
-                    for (WebDavClient.MediaFile item : group) {
-                        if (Long.MAX_VALUE - candidateBytes < item.size) candidateBytes = Long.MAX_VALUE;
-                        else candidateBytes += item.size;
+                    ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group);
+                    totalCandidateFiles += sorted.size();
+                    ArrayList<WebDavClient.MediaFile> unverifiedGroup = new ArrayList<>();
+                    boolean hasCachedHash = false;
+                    for (WebDavClient.MediaFile item : sorted) {
+                        String cachedHash = cachedHashes.get(item.url);
+                        if (cachedHash == null || cachedHash.isEmpty()) {
+                            unverifiedGroup.add(item);
+                        } else {
+                            hasCachedHash = true;
+                            String key = item.size + ":" + cachedHash;
+                            cachedGroups.computeIfAbsent(key, ignored -> new ArrayList<>()).add(item);
+                        }
+                    }
+                    if (!unverifiedGroup.isEmpty()) {
+                        unverifiedBySize.add(unverifiedGroup);
+                        groupHasCachedHash.add(hasCachedHash);
+                        totalUnverifiedCandidates += unverifiedGroup.size();
                     }
                 }
-                final int count = candidateCount;
-                final long bytes = candidateBytes;
+
+                if (maintenanceCancelRequested) {
+                    runOnUiThread(() -> {
+                        finishMaintenanceOperation();
+                        Toast.makeText(this, "Поиск дублей отменён.", Toast.LENGTH_SHORT).show();
+                    });
+                    return;
+                }
+
+                if (totalCandidateFiles == 0) {
+                    runOnUiThread(() -> {
+                        finishMaintenanceOperation();
+                        new AlertDialog.Builder(this).setTitle("Поиск дублей")
+                                .setMessage("Файлов одинакового размера не найдено. Проверять SHA-256 нечего.")
+                                .setPositiveButton("ОК", null).show();
+                    });
+                    return;
+                }
+
+                ArrayList<WebDavClient.MediaFile> batch =
+                        DuplicateScanBatchPlanner.firstBatchBySizeGroup(
+                                unverifiedBySize, groupHasCachedHash, MAX_DUPLICATE_HASH_FILES);
+                int batchCount = batch.size();
+                int remainingCount = Math.max(0, totalUnverifiedCandidates - batchCount);
+                long batchBytes = 0L;
+                for (WebDavClient.MediaFile item : batch) {
+                    if (Long.MAX_VALUE - batchBytes < item.size) batchBytes = Long.MAX_VALUE;
+                    else batchBytes += item.size;
+                }
+
+                final int allCandidates = totalCandidateFiles;
+                final int toCheck = batchCount;
+                final int remaining = remainingCount;
+                final long bytes = batchBytes;
                 runOnUiThread(() -> {
                     dismissMaintenanceProgress();
-                    if (isFinishing() || isDestroyed()) { finishMaintenanceOperation(); return; }
+                    if (isFinishing() || isDestroyed()) {
+                        finishMaintenanceOperation();
+                        return;
+                    }
                     if (maintenanceCancelRequested) {
                         finishMaintenanceOperation();
                         Toast.makeText(this, "Поиск дублей отменён.", Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    if (count == 0) {
+
+                    if (toCheck == 0) {
+                        ArrayList<DuplicateGroup> cachedDuplicates =
+                                duplicateGroupsFromHashes(cachedGroups);
                         finishMaintenanceOperation();
-                        new AlertDialog.Builder(this).setTitle("Поиск дублей")
-                                .setMessage("Файлов одинакового размера не найдено. Дубли отсутствуют.")
-                                .setPositiveButton("ОК", null).show();
+                        showDuplicateResults(cachedDuplicates, 0, 0, 0);
                         return;
                     }
-                    String message = "Файлов-кандидатов: " + count +
-                            "\nОбщий объём для точной проверки: до " + readableSize(bytes) +
-                            "\n\nРазмер используется только для предварительной фильтрации. "
-                            + "Содержимое сравнивается по SHA-256. В галерее для ручной проверки "
-                            + "будет показано не более 100 лишних копий. Ничего автоматически не удаляется.";
+
+                    String message = "Файлов в группах одинакового размера: " + allCandidates
+                            + "\nНовых файлов для проверки SHA-256 сейчас: " + toCheck
+                            + " (не больше 50)"
+                            + "\nУже проверенные SHA-256 берутся из локального кэша."
+                            + "\nОбщий объём этой партии: до " + readableSize(bytes)
+                            + (remaining > 0
+                            ? "\nОстанется проверить в следующих запусках: " + remaining
+                            : "\nЭто последняя непроверенная партия.")
+                            + "\n\nТочные совпадения попадут в галерею. Ничего автоматически не удаляется.";
+
                     AlertDialog candidateDialog = new AlertDialog.Builder(this)
-                            .setTitle("Проверить дубли").setMessage(message)
+                            .setTitle("Проверить дубли")
+                            .setMessage(message)
                             .setNegativeButton("Отмена", (dialog, which) -> finishMaintenanceOperation())
                             .setPositiveButton("Начать поиск", (dialog, which) ->
-                                    hashDuplicateCandidates(candidates, count)).create();
+                                    hashDuplicateCandidates(batch, cachedGroups, toCheck, remaining))
+                            .create();
                     candidateDialog.setOnCancelListener(dialog -> finishMaintenanceOperation());
                     candidateDialog.show();
                 });
@@ -5202,73 +5288,170 @@ public class MainActivity extends Activity {
     }
 
     private void startScreenshotSearch() {
-        if (indexDatabase == null) {
-            Toast.makeText(this, "Индекс фотографий пока недоступен.", Toast.LENGTH_SHORT).show();
+        if (client == null || indexDatabase == null) {
+            Toast.makeText(this, "Сначала подключись к облаку Mail.ru.", Toast.LENGTH_SHORT).show();
             return;
         }
         if (!maintenanceActive.compareAndSet(false, true)) {
             Toast.makeText(this, "Другая операция с файлами уже выполняется.", Toast.LENGTH_SHORT).show();
             return;
         }
+
         maintenanceCancelRequested = false;
         maintenanceCancellation = new WebDavClient.CancellationToken();
         showMaintenanceProgress("Поиск скриншотов", 0);
         mediaMaintenanceWorker.execute(() -> {
             ArrayList<WebDavClient.MediaFile> screenshots = new ArrayList<>();
+            HashSet<String> screenshotUrls = new HashSet<>();
             int scanned = 0;
+            int metadataChecked = 0;
+            int metadataErrors = 0;
             boolean cancelled = false;
+            String fatalError = null;
+
             try {
                 List<WebDavClient.MediaFile> allFiles = indexDatabase.loadAllFiles();
+                Map<String, Boolean> cachedMetadata = indexDatabase.loadScreenshotMetadataStates();
+                ArrayList<WebDavClient.MediaFile> metadataCandidates = new ArrayList<>();
+
                 for (WebDavClient.MediaFile item : allFiles) {
                     if (maintenanceCancelRequested
                             || (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) {
                         cancelled = true;
                         break;
                     }
+                    if (item.video) continue;
                     scanned++;
-                    if (!item.video && MediaSearchFilters.isScreenshot(item.name, item.url)) {
-                        screenshots.add(item);
+
+                    if (MediaSearchFilters.isScreenshot(item.name, item.url)) {
+                        if (screenshotUrls.add(item.url)) screenshots.add(item);
+                        indexDatabase.updateScreenshotMetadata(item, true);
+                        continue;
+                    }
+
+                    Boolean cached = cachedMetadata.get(item.url);
+                    if (cached != null) {
+                        if (cached && screenshotUrls.add(item.url)) screenshots.add(item);
+                    } else {
+                        metadataCandidates.add(item);
                     }
                 }
-                screenshots.sort((left, right) -> Long.compare(
-                        maintenanceSortTimestamp(right), maintenanceSortTimestamp(left)));
+
+                if (!cancelled && !metadataCandidates.isEmpty()) {
+                    updateMaintenanceProgress(0, metadataCandidates.size(),
+                            "Проверяю EXIF UserComment и метаданные Apple…");
+                    CompletionService<ScreenshotMetadataCheck> completion =
+                            new ExecutorCompletionService<>(screenshotMetadataIndexer);
+                    ArrayList<Future<ScreenshotMetadataCheck>> inFlight = new ArrayList<>();
+                    int next = 0;
+                    int active = 0;
+
+                    while (next < metadataCandidates.size() || active > 0) {
+                        while (!maintenanceCancelRequested
+                                && next < metadataCandidates.size()
+                                && active < MAX_PARALLEL_SCREENSHOT_METADATA_CHECKS) {
+                            final WebDavClient.MediaFile item = metadataCandidates.get(next++);
+                            inFlight.add(completion.submit(() -> {
+                                try {
+                                    byte[] prefix = client.downloadMetadataPrefix(item.url, METADATA_PREFIX_BYTES);
+                                    Boolean isScreenshot = MediaDateResolver.isScreenshotImage(prefix);
+                                    // Some HEIF containers place the EXIF item outside the first range.
+                                    // Retry with the complete file only for small HEIC/HEIF images.
+                                    if (isScreenshot == null
+                                            && MediaSearchFilters.isHeifName(item.name)
+                                            && item.size > 0L
+                                            && item.size <= MAX_FULL_HEIF_METADATA_BYTES) {
+                                        byte[] completeFile = client.download(item.url,
+                                                (int) Math.min(item.size, MAX_FULL_HEIF_METADATA_BYTES));
+                                        isScreenshot = MediaDateResolver.isScreenshotImage(completeFile);
+                                    }
+                                    if (isScreenshot != null) {
+                                        indexDatabase.updateScreenshotMetadata(item, isScreenshot);
+                                    }
+                                    return new ScreenshotMetadataCheck(item, isScreenshot);
+                                } catch (Exception ignored) {
+                                    return new ScreenshotMetadataCheck(item, null);
+                                }
+                            }));
+                            active++;
+                        }
+
+                        if (active == 0) break;
+                        Future<ScreenshotMetadataCheck> completed = completion.take();
+                        inFlight.remove(completed);
+                        active--;
+
+                        try {
+                            ScreenshotMetadataCheck check = completed.get();
+                            if (check.screenshot == null) {
+                                metadataErrors++;
+                            } else if (check.screenshot && screenshotUrls.add(check.item.url)) {
+                                screenshots.add(check.item);
+                            }
+                        } catch (ExecutionException exception) {
+                            metadataErrors++;
+                        }
+
+                        metadataChecked++;
+                        if (metadataChecked % 3 == 0 || metadataChecked == metadataCandidates.size()) {
+                            updateMaintenanceProgress(metadataChecked, metadataCandidates.size(),
+                                    "EXIF проверено: " + metadataChecked + " из " + metadataCandidates.size()
+                                            + " • найдено скриншотов: " + screenshots.size()
+                                            + " • не прочитано: " + metadataErrors);
+                        }
+                    }
+                    cancelled = maintenanceCancelRequested
+                            || (maintenanceCancellation != null && maintenanceCancellation.isCancelled());
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                cancelled = true;
             } catch (Exception exception) {
-                final String error = exception.getMessage();
-                runOnUiThread(() -> {
-                    finishMaintenanceOperation();
-                    if (!isFinishing()) new AlertDialog.Builder(this)
-                            .setTitle("Ошибка поиска скриншотов")
-                            .setMessage(error == null ? "Не удалось прочитать локальный индекс." : error)
-                            .setPositiveButton("ОК", null).show();
-                });
-                return;
+                fatalError = exception.getMessage();
             }
+
+            screenshots.sort((left, right) -> Long.compare(
+                    maintenanceSortTimestamp(right), maintenanceSortTimestamp(left)));
             final int found = screenshots.size();
             final ArrayList<WebDavClient.MediaFile> results = new ArrayList<>(
                     screenshots.subList(0, Math.min(MAX_MAINTENANCE_REVIEW_ITEMS, screenshots.size())));
-            final int checked = scanned;
-            final boolean wasCancelled = cancelled;
+            final int checkedFiles = scanned;
+            final int checkedMetadata = metadataChecked;
+            final int unreadable = metadataErrors;
+            final boolean wasCancelled = cancelled || maintenanceCancelRequested;
+            final String error = fatalError;
+
             runOnUiThread(() -> {
                 dismissMaintenanceProgress();
                 maintenanceCancellation = null;
                 maintenanceActive.set(false);
                 if (isFinishing() || isDestroyed()) return;
-                if (wasCancelled || maintenanceCancelRequested) {
+                if (wasCancelled) {
                     Toast.makeText(this, "Поиск скриншотов отменён.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (error != null) {
+                    new AlertDialog.Builder(this).setTitle("Ошибка поиска скриншотов")
+                            .setMessage(error)
+                            .setPositiveButton("ОК", null).show();
                     return;
                 }
                 if (found == 0) {
                     new AlertDialog.Builder(this).setTitle("Скриншоты не найдены")
-                            .setMessage("Проверено файлов: " + checked
-                                    + "\nПо названиям файлов и папок скриншотов не найдено.")
+                            .setMessage("Проверено изображений: " + checkedFiles
+                                    + "\nПроверено EXIF/метаданных: " + checkedMetadata
+                                    + "\nФайлов, метаданные которых не удалось прочитать: " + unreadable
+                                    + "\n\nПроверялись имена, папки и EXIF UserComment.")
                             .setPositiveButton("ОК", null).show();
                     return;
                 }
                 String message = "Найдено скриншотов: " + found
-                        + "\nДля просмотра в галерее показаны первые " + results.size()
-                        + " (не больше 100 за один поиск)."
-                        + "\n\nМожно открыть фото, выбрать все результаты или отметить только нужные. "
-                        + "Удаление выполняется вручную обычной кнопкой галереи.";
+                        + "\nПроверено изображений: " + checkedFiles
+                        + "\nПроверено EXIF/метаданных: " + checkedMetadata
+                        + "\nНе удалось прочитать: " + unreadable
+                        + "\nВ галерее показаны первые " + results.size() + " (не больше 100)."
+                        + "\n\nУчитываются имена и папки, а также EXIF UserComment «Screenshot» "
+                        + "в файлах Apple. Результат проверки сохраняется на устройстве.";
                 new AlertDialog.Builder(this).setTitle("Поиск скриншотов").setMessage(message)
                         .setNegativeButton("Закрыть", null)
                         .setPositiveButton("Открыть в галерее",
@@ -5282,48 +5465,47 @@ public class MainActivity extends Activity {
         return item.createdAt > 0L ? item.createdAt : item.modifiedAt;
     }
 
-    private void hashDuplicateCandidates(List<ArrayList<WebDavClient.MediaFile>> candidates,
-                                         int candidateCount) {
-        if (maintenanceCancelRequested) { finishMaintenanceOperation(); return; }
-        showMaintenanceProgress("Сравнение полного содержимого", candidateCount);
+    private void hashDuplicateCandidates(
+            List<WebDavClient.MediaFile> candidates,
+            Map<String, ArrayList<WebDavClient.MediaFile>> cachedGroups,
+            int candidateCount,
+            int remainingCandidateCount) {
+        if (maintenanceCancelRequested) {
+            finishMaintenanceOperation();
+            return;
+        }
+        showMaintenanceProgress("Сравнение SHA-256 (до 50 файлов)", candidateCount);
         mediaMaintenanceWorker.execute(() -> {
             Map<String, ArrayList<WebDavClient.MediaFile>> byHash = new HashMap<>();
-            int processed = 0, errors = 0;
-            for (ArrayList<WebDavClient.MediaFile> sameSize : candidates) {
-                for (WebDavClient.MediaFile item : sameSize) {
-                    if (maintenanceCancelRequested
-                            || (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) break;
-                    try {
-                        String hash = client.sha256(item.url, maintenanceCancellation);
-                        String key = item.size + ":" + hash;
-                        byHash.computeIfAbsent(key, ignored -> new ArrayList<>()).add(item);
-                    } catch (IOException exception) {
-                        if (maintenanceCancelRequested) break;
-                        errors++;
-                    } catch (Exception exception) { errors++; }
-                    processed++;
-                    if (processed % 2 == 0 || processed == candidateCount) {
-                        updateMaintenanceProgress(processed, candidateCount,
-                                "Проверено: " + processed + " из " + candidateCount
-                                        + " • ошибок чтения: " + errors);
-                    }
-                }
+            for (Map.Entry<String, ArrayList<WebDavClient.MediaFile>> entry : cachedGroups.entrySet()) {
+                byHash.put(entry.getKey(), new ArrayList<>(entry.getValue()));
+            }
+
+            int processed = 0;
+            int errors = 0;
+            for (WebDavClient.MediaFile item : candidates) {
                 if (maintenanceCancelRequested
                         || (maintenanceCancellation != null && maintenanceCancellation.isCancelled())) break;
-            }
-            ArrayList<DuplicateGroup> duplicates = new ArrayList<>();
-            for (Map.Entry<String, ArrayList<WebDavClient.MediaFile>> entry : byHash.entrySet()) {
-                if (entry.getValue().size() > 1) {
-                    String key = entry.getKey();
-                    duplicates.add(new DuplicateGroup(entry.getValue().get(0).size,
-                            key.substring(key.indexOf(':') + 1), entry.getValue()));
+                try {
+                    String hash = client.sha256(item.url, maintenanceCancellation);
+                    indexDatabase.updateFileHash(item, hash);
+                    String key = item.size + ":" + hash;
+                    byHash.computeIfAbsent(key, ignored -> new ArrayList<>()).add(item);
+                } catch (IOException exception) {
+                    if (maintenanceCancelRequested) break;
+                    errors++;
+                } catch (Exception exception) {
+                    errors++;
                 }
+                processed++;
+                updateMaintenanceProgress(processed, candidateCount,
+                        "Новых файлов проверено: " + processed + " из " + candidateCount
+                                + " • ошибок чтения: " + errors);
             }
-            duplicates.sort((left, right) -> {
-                int countCompare = Integer.compare(right.files.size(), left.files.size());
-                return countCompare != 0 ? countCompare : Long.compare(right.size, left.size);
-            });
-            final int checked = processed, failed = errors;
+
+            ArrayList<DuplicateGroup> duplicates = duplicateGroupsFromHashes(byHash);
+            final int checked = processed;
+            final int failed = errors;
             final boolean cancelled = maintenanceCancelRequested
                     || (maintenanceCancellation != null && maintenanceCancellation.isCancelled());
             runOnUiThread(() -> {
@@ -5331,33 +5513,63 @@ public class MainActivity extends Activity {
                 maintenanceCancellation = null;
                 maintenanceActive.set(false);
                 if (isFinishing() || isDestroyed()) return;
-                if (cancelled) Toast.makeText(this,
-                        "Поиск дублей остановлен. Удалений не выполнялось.", Toast.LENGTH_LONG).show();
-                else showDuplicateResults(duplicates, checked, failed);
+                if (cancelled) {
+                    Toast.makeText(this,
+                            "Поиск дублей остановлен. Удалений не выполнялось.",
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    showDuplicateResults(duplicates, checked, failed, remainingCandidateCount);
+                }
             });
         });
     }
 
-    private void showDuplicateResults(List<DuplicateGroup> groups, int checkedFiles, int errors) {
+    private ArrayList<DuplicateGroup> duplicateGroupsFromHashes(
+            Map<String, ArrayList<WebDavClient.MediaFile>> byHash) {
+        ArrayList<DuplicateGroup> duplicates = new ArrayList<>();
+        for (Map.Entry<String, ArrayList<WebDavClient.MediaFile>> entry : byHash.entrySet()) {
+            if (entry.getValue().size() > 1) {
+                String key = entry.getKey();
+                duplicates.add(new DuplicateGroup(entry.getValue().get(0).size,
+                        key.substring(key.indexOf(':') + 1), entry.getValue()));
+            }
+        }
+        duplicates.sort((left, right) -> {
+            int countCompare = Integer.compare(right.files.size(), left.files.size());
+            return countCompare != 0 ? countCompare : Long.compare(right.size, left.size);
+        });
+        return duplicates;
+    }
+
+    private void showDuplicateResults(
+            List<DuplicateGroup> groups, int checkedFiles, int errors, int remainingCandidates) {
         if (groups == null || groups.isEmpty()) {
-            new AlertDialog.Builder(this).setTitle("Дубли не найдены")
-                    .setMessage("Проверено файлов: " + checkedFiles + "\nОшибок чтения: " + errors
-                            + "\nПолное содержимое кандидатов сравнивалось по SHA-256.")
+            String title = remainingCandidates > 0
+                    ? "В этой партии точных дублей нет"
+                    : "Дубли не найдены";
+            String message = "Новых файлов проверено по SHA-256: " + checkedFiles
+                    + "\nОшибок чтения: " + errors
+                    + (remainingCandidates > 0
+                    ? "\nОсталось непроверенных кандидатов: " + remainingCandidates
+                    + "\nЗапусти поиск ещё раз — проверится следующая партия по 50 файлов."
+                    : "\nВсе файлы одинакового размера проверены; точных совпадений нет.");
+            new AlertDialog.Builder(this).setTitle(title).setMessage(message)
                     .setPositiveButton("ОК", null).show();
             return;
         }
 
         int totalCopies = duplicateCopyCount(groups);
         ArrayList<WebDavClient.MediaFile> reviewItems =
-                duplicateReviewItems(groups, MAX_MAINTENANCE_REVIEW_ITEMS);
-        String message = "Проверено файлов: " + checkedFiles
-                + "\nГрупп точных дублей: " + groups.size()
-                + "\nЛишних копий найдено: " + totalCopies
-                + "\nВ галерее будет показано: " + reviewItems.size() + " (не больше 100)"
+                duplicateReviewItems(groups, MAX_DUPLICATE_REVIEW_ITEMS);
+        String message = "Найдено групп точных дублей: " + groups.size()
+                + "\nЛишних копий в проверенных файлах: " + totalCopies
+                + "\nВ галерее показано: " + reviewItems.size() + " (не больше 50)"
+                + "\nНовых SHA-256 проверок в этом запуске: " + checkedFiles
+                + "\nОсталось непроверенных кандидатов: " + remainingCandidates
                 + "\nОшибок чтения: " + errors
-                + "\n\nВ подборку попадают только копии. Самая ранняя версия каждого файла остаётся. "
-                + "Ничего не удаляется автоматически. Отметь все или только ненужные файлы в галерее.";
-
+                + "\n\nСамая ранняя копия каждой группы остаётся. "
+                + "Хеши сохраняются, поэтому повторный запуск продолжит проверку без повторной загрузки уже проверенных файлов. "
+                + "Ничего не удаляется автоматически.";
         new AlertDialog.Builder(this)
                 .setTitle("Найдены одинаковые файлы")
                 .setMessage(message)
@@ -5366,8 +5578,6 @@ public class MainActivity extends Activity {
                         (dialog, which) -> openMaintenanceResultsGallery("Дубли", reviewItems))
                 .show();
     }
-
-
 
     private ArrayList<WebDavClient.MediaFile> duplicateReviewItems(
             List<DuplicateGroup> groups, int limit) {
@@ -6979,6 +7189,7 @@ public class MainActivity extends Activity {
         selectedDayFolderSyncWorker.shutdownNow();
         rotationSyncWorker.shutdownNow();
         mediaMetadataIndexer.shutdownNow();
+        screenshotMetadataIndexer.shutdownNow();
         worker.shutdownNow();
         viewerLoader.shutdownNow();
         thumbnails.shutdownNow();
