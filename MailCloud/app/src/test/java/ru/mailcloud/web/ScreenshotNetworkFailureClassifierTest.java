@@ -53,6 +53,30 @@ public class ScreenshotNetworkFailureClassifierTest {
     }
 
     @Test
+    public void recognizesSocketDisconnectAsTransportFailure() {
+        assertTrue(ScreenshotNetworkFailureClassifier.isTransportUnavailableFailure(
+                new java.net.SocketException("Software caused connection abort")));
+    }
+
+    @Test
+    public void recognizesWrappedSocketTimeoutAsTransportFailure() {
+        assertTrue(ScreenshotNetworkFailureClassifier.isTransportUnavailableFailure(
+                new IOException("request failed",
+                        new java.net.SocketTimeoutException("timed out"))));
+    }
+
+    @Test
+    public void doesNotTreatHttpServerFailureAsTransportFailure() {
+        assertFalse(ScreenshotNetworkFailureClassifier.isTransportUnavailableFailure(
+                new IOException("HTTP 503")));
+    }
+
+    @Test
+    public void handlesNullTransportFailure() {
+        assertFalse(ScreenshotNetworkFailureClassifier.isTransportUnavailableFailure(null));
+    }
+
+    @Test
     public void handlesNullFailure() {
         assertFalse(ScreenshotNetworkFailureClassifier.isNameResolutionFailure(null));
     }
