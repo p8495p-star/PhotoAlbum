@@ -5,11 +5,28 @@ import java.net.URL;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
 final class DaySyncPlanner {
     private DaySyncPlanner() {
+    }
+
+    static ArrayList<String> prioritizeVisibleUrls(
+            List<String> visibleUrls, List<String> allCachedUrls) {
+        LinkedHashSet<String> ordered = new LinkedHashSet<>();
+        if (visibleUrls != null) {
+            for (String url : visibleUrls) {
+                if (url != null && !url.trim().isEmpty()) ordered.add(url);
+            }
+        }
+        if (allCachedUrls != null) {
+            for (String url : allCachedUrls) {
+                if (url != null && !url.trim().isEmpty()) ordered.add(url);
+            }
+        }
+        return new ArrayList<>(ordered);
     }
 
     static LinkedHashMap<String, ArrayList<String>> groupUrlsByParent(

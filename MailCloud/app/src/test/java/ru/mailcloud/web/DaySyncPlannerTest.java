@@ -15,6 +15,16 @@ public class DaySyncPlannerTest {
     private static final String ROOT = "https://webdav.cloud.mail.ru/";
 
     @Test
+    public void prioritizesVisiblePageUrlsAndKeepsTheRemainingDayEntries() {
+        ArrayList<String> ordered = DaySyncPlanner.prioritizeVisibleUrls(
+                Arrays.asList(ROOT + "B.jpg", ROOT + "A.jpg", ROOT + "B.jpg"),
+                Arrays.asList(ROOT + "A.jpg", ROOT + "B.jpg", ROOT + "C.jpg"));
+
+        assertEquals(Arrays.asList(
+                ROOT + "B.jpg", ROOT + "A.jpg", ROOT + "C.jpg"), ordered);
+    }
+
+    @Test
     public void groupsSeveralDayFilesByTheirParentFolder() throws Exception {
         LinkedHashMap<String, ArrayList<String>> groups =
                 DaySyncPlanner.groupUrlsByParent(Arrays.asList(
