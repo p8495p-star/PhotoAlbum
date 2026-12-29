@@ -91,6 +91,7 @@ final class SharedCatalogSync {
             hasMore |= result.hasMore;
         }
 
+        database.markSharedCatalogSyncSuccess(System.currentTimeMillis());
         return new Result(published, pulled, applied, hasMore);
     }
 
