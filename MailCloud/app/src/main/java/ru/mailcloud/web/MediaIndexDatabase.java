@@ -15,6 +15,8 @@ import java.util.UUID;
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
     private static final int DATABASE_VERSION = 14;
+    // Keep large archive reads inside a bounded CursorWindow on Android devices.
+    private static final int CURSOR_PAGE_SIZE = 400;
     private static final String TABLE_MEDIA = "media";
     private static final String TABLE_META = "index_meta";
     private static final String TABLE_ROTATION = "media_rotation";
@@ -36,6 +38,14 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     MediaIndexDatabase(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
         setWriteAheadLoggingEnabled(true);
+    }
+
+    @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        // Background workers and the foreground sync can write through separate
+        // helper instances. Give SQLite time to serialize concurrent writers.
+        db.execSQL("PRAGMA busy_timeout=15000");
     }
 
     synchronized void setFolderScope(String folderUrl) {
@@ -1245,10 +1255,32 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
 
     synchronized ArrayList<WebDavClient.MediaFile> loadAllFiles() {
         ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
-        String sql = "SELECT url, name, is_video, size, modified_at, date_taken, created_at, date_source FROM " +
-                TABLE_MEDIA + " ORDER BY size ASC, url ASC";
-        try (Cursor cursor = getReadableDatabase().rawQuery(sql, null)) {
-            while (cursor.moveToNext()) items.add(mediaFileFromCursor(cursor));
+        SQLiteDatabase db = getReadableDatabase();
+        long lastSize = 0L;
+        String lastUrl = "";
+        boolean firstPage = true;
+        while (true) {
+            String sql = "SELECT url, name, is_video, size, modified_at, date_taken, created_at, date_source FROM "
+                    + TABLE_MEDIA
+                    + (firstPage ? "" : " WHERE (size > ? OR (size = ? AND url > ?))")
+                    + " ORDER BY size ASC, url ASC LIMIT ?";
+            String[] args = firstPage
+                    ? new String[]{String.valueOf(CURSOR_PAGE_SIZE)}
+                    : new String[]{String.valueOf(lastSize), String.valueOf(lastSize),
+                            lastUrl, String.valueOf(CURSOR_PAGE_SIZE)};
+            int pageCount = 0;
+            WebDavClient.MediaFile lastItem = null;
+            try (Cursor cursor = db.rawQuery(sql, args)) {
+                while (cursor.moveToNext()) {
+                    lastItem = mediaFileFromCursor(cursor);
+                    items.add(lastItem);
+                    pageCount++;
+                }
+            }
+            if (pageCount < CURSOR_PAGE_SIZE || lastItem == null) break;
+            lastSize = lastItem.size;
+            lastUrl = lastItem.url;
+            firstPage = false;
         }
         return items;
     }
@@ -1412,11 +1444,26 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
 
     synchronized HashMap<String, Boolean> loadScreenshotMetadataStates() {
         HashMap<String, Boolean> states = new HashMap<>();
-        String sql = "SELECT s.url, s.is_screenshot FROM " + TABLE_SCREENSHOT_METADATA + " s"
-                + " INNER JOIN " + TABLE_MEDIA + " m ON m.url = s.url"
-                + " AND m.size = s.size AND m.modified_at = s.modified_at";
-        try (Cursor cursor = getReadableDatabase().rawQuery(sql, null)) {
-            while (cursor.moveToNext()) states.put(cursor.getString(0), cursor.getInt(1) != 0);
+        SQLiteDatabase db = getReadableDatabase();
+        String lastUrl = null;
+        while (true) {
+            String sql = "SELECT s.url, s.is_screenshot FROM " + TABLE_SCREENSHOT_METADATA + " s"
+                    + " INNER JOIN " + TABLE_MEDIA + " m ON m.url = s.url"
+                    + " AND m.size = s.size AND m.modified_at = s.modified_at"
+                    + (lastUrl == null ? "" : " WHERE s.url > ?")
+                    + " ORDER BY s.url ASC LIMIT ?";
+            String[] args = lastUrl == null
+                    ? new String[]{String.valueOf(CURSOR_PAGE_SIZE)}
+                    : new String[]{lastUrl, String.valueOf(CURSOR_PAGE_SIZE)};
+            int pageCount = 0;
+            try (Cursor cursor = db.rawQuery(sql, args)) {
+                while (cursor.moveToNext()) {
+                    lastUrl = cursor.getString(0);
+                    states.put(lastUrl, cursor.getInt(1) != 0);
+                    pageCount++;
+                }
+            }
+            if (pageCount < CURSOR_PAGE_SIZE) break;
         }
         return states;
     }
@@ -1436,13 +1483,27 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
 
     synchronized HashMap<String, String> loadCachedFileHashes() {
         HashMap<String, String> hashes = new HashMap<>();
-        String sql = "SELECT h.url, h.sha256 FROM " + TABLE_HASH_CACHE + " h"
-                + " INNER JOIN " + TABLE_MEDIA + " m ON m.url = h.url"
-                + " AND m.size = h.size AND m.modified_at = h.modified_at"
-                + " WHERE h.sha256 != ?";
-        try (Cursor cursor = getReadableDatabase().rawQuery(
-                sql, new String[]{"!UNVERIFIABLE!"})) {
-            while (cursor.moveToNext()) hashes.put(cursor.getString(0), cursor.getString(1));
+        SQLiteDatabase db = getReadableDatabase();
+        String lastUrl = null;
+        while (true) {
+            String sql = "SELECT h.url, h.sha256 FROM " + TABLE_HASH_CACHE + " h"
+                    + " INNER JOIN " + TABLE_MEDIA + " m ON m.url = h.url"
+                    + " AND m.size = h.size AND m.modified_at = h.modified_at"
+                    + " WHERE h.sha256 != ?"
+                    + (lastUrl == null ? "" : " AND h.url > ?")
+                    + " ORDER BY h.url ASC LIMIT ?";
+            String[] args = lastUrl == null
+                    ? new String[]{"!UNVERIFIABLE!", String.valueOf(CURSOR_PAGE_SIZE)}
+                    : new String[]{"!UNVERIFIABLE!", lastUrl, String.valueOf(CURSOR_PAGE_SIZE)};
+            int pageCount = 0;
+            try (Cursor cursor = db.rawQuery(sql, args)) {
+                while (cursor.moveToNext()) {
+                    lastUrl = cursor.getString(0);
+                    hashes.put(lastUrl, cursor.getString(1));
+                    pageCount++;
+                }
+            }
+            if (pageCount < CURSOR_PAGE_SIZE) break;
         }
         return hashes;
     }
@@ -1450,11 +1511,26 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     /** Returns the remote ETag captured while each local SHA-256 was calculated. */
     synchronized HashMap<String, String> loadCachedFileHashEtags() {
         HashMap<String, String> etags = new HashMap<>();
-        String sql = "SELECT h.url, h.etag FROM " + TABLE_HASH_CACHE + " h"
-                + " INNER JOIN " + TABLE_MEDIA + " m ON m.url = h.url"
-                + " AND m.size = h.size AND m.modified_at = h.modified_at";
-        try (Cursor cursor = getReadableDatabase().rawQuery(sql, null)) {
-            while (cursor.moveToNext()) etags.put(cursor.getString(0), cursor.getString(1));
+        SQLiteDatabase db = getReadableDatabase();
+        String lastUrl = null;
+        while (true) {
+            String sql = "SELECT h.url, h.etag FROM " + TABLE_HASH_CACHE + " h"
+                    + " INNER JOIN " + TABLE_MEDIA + " m ON m.url = h.url"
+                    + " AND m.size = h.size AND m.modified_at = h.modified_at"
+                    + (lastUrl == null ? "" : " WHERE h.url > ?")
+                    + " ORDER BY h.url ASC LIMIT ?";
+            String[] args = lastUrl == null
+                    ? new String[]{String.valueOf(CURSOR_PAGE_SIZE)}
+                    : new String[]{lastUrl, String.valueOf(CURSOR_PAGE_SIZE)};
+            int pageCount = 0;
+            try (Cursor cursor = db.rawQuery(sql, args)) {
+                while (cursor.moveToNext()) {
+                    lastUrl = cursor.getString(0);
+                    etags.put(lastUrl, cursor.getString(1));
+                    pageCount++;
+                }
+            }
+            if (pageCount < CURSOR_PAGE_SIZE) break;
         }
         return etags;
     }
