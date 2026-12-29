@@ -15,7 +15,9 @@ final class DuplicateDeletionSafety {
     static boolean hasStrongEtag(String etag) {
         if (etag == null) return false;
         String value = etag.trim();
-        return !value.isEmpty() && !value.regionMatches(true, 0, "W/", 0, 2);
+        return !value.isEmpty()
+                && !UNSAFE_ETAG_MARKER.equals(value)
+                && !value.regionMatches(true, 0, "W/", 0, 2);
     }
 
     static boolean isValidSha256(String hash) {
