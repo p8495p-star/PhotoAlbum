@@ -1066,6 +1066,9 @@ public class MainActivity extends Activity {
 
     private void openMaintenanceResultsGallery(String title, List<WebDavClient.MediaFile> results) {
         if (results == null || results.isEmpty()) return;
+        if (!folderNavigationMode && level == 3 && galleryScrollView != null) {
+            galleryScrollY = galleryScrollView.getScrollY();
+        }
         maintenanceGalleryPreviousLevel = level;
         maintenanceGalleryPreviousPage = mediaPage;
         maintenanceGalleryPreviousYear = selectedYear;
@@ -5343,52 +5346,28 @@ public class MainActivity extends Activity {
                     .setPositiveButton("ОК", null).show();
             return;
         }
+
         int totalCopies = duplicateCopyCount(groups);
         ArrayList<WebDavClient.MediaFile> reviewItems =
                 duplicateReviewItems(groups, MAX_MAINTENANCE_REVIEW_ITEMS);
-        LinearLayout report = new LinearLayout(this);
-        report.setOrientation(LinearLayout.VERTICAL);
-        report.setPadding(dp(12), dp(8), dp(12), dp(8));
-        report.addView(text("Групп точных дублей: " + groups.size()
+        String message = "Проверено файлов: " + checkedFiles
+                + "\nГрупп точных дублей: " + groups.size()
                 + "\nЛишних копий найдено: " + totalCopies
-                + "\nВ галерею будет выведено: " + reviewItems.size() + " (максимум 100)"
+                + "\nВ галерее будет показано: " + reviewItems.size() + " (не больше 100)"
                 + "\nОшибок чтения: " + errors
-                + "\nВ каждой группе самая ранняя копия оставляется.", 14, TEXT, false), matchWrap());
-        int shownGroups = Math.min(groups.size(), 100);
-        for (int groupIndex = 0; groupIndex < shownGroups; groupIndex++) {
-            DuplicateGroup group = groups.get(groupIndex);
-            ArrayList<WebDavClient.MediaFile> sorted = sortedDuplicateFiles(group.files);
-            report.addView(text("\nГруппа " + (groupIndex + 1) + " • "
-                    + sorted.size() + " файлов • " + readableSize(group.size),
-                    14, 0xFF8FBCFF, true), matchWrap());
-            int shownFiles = Math.min(sorted.size(), 12);
-            for (int fileIndex = 0; fileIndex < shownFiles; fileIndex++) {
-                WebDavClient.MediaFile item = sorted.get(fileIndex);
-                String role = fileIndex == 0 ? "ОСТАВИТЬ" : "КОПИЯ";
-                TextView row = text(role + "  " + item.name, 12,
-                        fileIndex == 0 ? MUTED : TEXT, fileIndex == 0);
-                row.setMaxLines(2);
-                row.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                row.setPadding(dp(8), dp(5), dp(8), dp(5));
-                report.addView(row, matchWrap());
-            }
-            if (sorted.size() > shownFiles) report.addView(text(
-                    "… ещё " + (sorted.size() - shownFiles) + " файлов", 11, MUTED, false), matchWrap());
-        }
-        if (groups.size() > shownGroups) report.addView(text(
-                "Показаны первые " + shownGroups + " групп.", 12, MUTED, false), matchWrap());
-        if (totalCopies > reviewItems.size()) report.addView(text(
-                "Остальные копии можно найти следующим запуском поиска после удаления или обработки этой подборки.",
-                12, MUTED, false), matchWrap());
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(false);
-        scroll.addView(report);
-        new AlertDialog.Builder(this).setTitle("Найдены одинаковые файлы").setView(scroll)
+                + "\n\nВ подборку попадают только копии. Самая ранняя версия каждого файла остаётся. "
+                + "Ничего не удаляется автоматически. Отметь все или только ненужные файлы в галерее.";
+
+        new AlertDialog.Builder(this)
+                .setTitle("Найдены одинаковые файлы")
+                .setMessage(message)
                 .setNegativeButton("Закрыть", null)
                 .setPositiveButton("Посмотреть в галерее",
                         (dialog, which) -> openMaintenanceResultsGallery("Дубли", reviewItems))
                 .show();
     }
+
+
 
     private ArrayList<WebDavClient.MediaFile> duplicateReviewItems(
             List<DuplicateGroup> groups, int limit) {

@@ -22,12 +22,10 @@ final class MediaSearchFilters {
 
         String path = normalize(mediaUrl).replace('\\', '/');
         for (String segment : path.split("/")) {
-            if (segment.equals("screenshot") || segment.equals("screenshots")
-                    || segment.equals("screen_shot") || segment.equals("screen_shots")
-                    || segment.equals("screen-shot") || segment.equals("screen-shots")
-                    || segment.equals("screen shot") || segment.equals("screen shots")
-                    || segment.equals("снимок экрана") || segment.equals("снимки экрана")
-                    || segment.equals("скриншот") || segment.equals("скриншоты")) return true;
+            if (segment.startsWith("screenshot") || segment.startsWith("screen_shot")
+                    || segment.startsWith("screen-shot") || segment.startsWith("screen shot")
+                    || segment.equals("снимок экрана") || segment.startsWith("снимки экрана")
+                    || segment.startsWith("скриншот")) return true;
         }
         return false;
     }
