@@ -100,25 +100,36 @@ final class SharedCatalogSync {
      * back to a normal full WebDAV scan. A partial import is always cleared.
      */
     static boolean bootstrapFromAnySnapshot(
-            WebDavClient client, MediaIndexDatabase database) throws IOException {
+            WebDavClient client, MediaIndexDatabase database) {
         if (client == null || database == null || database.getFileCount() > 0L) return false;
 
-        String catalogRoot = childFolderUrl(client.rootUrl(), CATALOG_FOLDER);
-        if (!client.collectionExists(catalogRoot)) return false;
-        String devicesRoot = childFolderUrl(catalogRoot, DEVICES_FOLDER);
-        if (!client.collectionExists(devicesRoot)) return false;
-        String snapshotsRoot = childFolderUrl(catalogRoot, SNAPSHOTS_FOLDER);
-        String localDeviceId = database.getSharedCatalogDeviceId();
+        final String catalogRoot = childFolderUrl(client.rootUrl(), CATALOG_FOLDER);
+        final String devicesRoot;
+        final String snapshotsRoot;
+        final ArrayList<WebDavClient.CloudEntry> devices;
+        try {
+            if (!client.collectionExists(catalogRoot)) return false;
+            devicesRoot = childFolderUrl(catalogRoot, DEVICES_FOLDER);
+            if (!client.collectionExists(devicesRoot)) return false;
+            snapshotsRoot = childFolderUrl(catalogRoot, SNAPSHOTS_FOLDER);
+            devices = client.listRawChildren(devicesRoot);
+        } catch (Exception catalogUnavailable) {
+            android.util.Log.w("SharedCatalogSync",
+                    "Общий каталог пока недоступен; будет выполнено обычное сканирование.",
+                    catalogUnavailable);
+            return false;
+        }
 
-        ArrayList<WebDavClient.CloudEntry> devices = client.listRawChildren(devicesRoot);
+        String localDeviceId = database.getSharedCatalogDeviceId();
         for (WebDavClient.CloudEntry device : devices) {
             if (!device.directory || device.name == null
                     || !isValidDeviceId(device.name) || device.name.equals(localDeviceId)) continue;
 
-            String remoteHeadUrl = childFileUrl(childFolderUrl(devicesRoot, device.name), "head.json");
-            if (!client.resourceExists(remoteHeadUrl)) continue;
-
             try {
+                String remoteHeadUrl = childFileUrl(
+                        childFolderUrl(devicesRoot, device.name), "head.json");
+                if (!client.resourceExists(remoteHeadUrl)) continue;
+
                 JSONObject head = new JSONObject(client.readTextFile(remoteHeadUrl, MAX_HEAD_BYTES));
                 if (head.optInt("schema", -1) != SharedCatalogEvent.SCHEMA_VERSION
                         || !device.name.equals(head.optString("device_id", ""))
@@ -193,6 +204,8 @@ final class SharedCatalogSync {
         }
         return false;
     }
+
+
 
     private static void ensureOwnSnapshot(
             WebDavClient client,
