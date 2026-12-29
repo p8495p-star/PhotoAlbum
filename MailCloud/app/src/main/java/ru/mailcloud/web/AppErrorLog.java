@@ -1,6 +1,11 @@
 package ru.mailcloud.web;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.os.Build;
+import android.os.SystemClock;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -13,12 +18,19 @@ import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Bounded, downloadable diagnostics for handled and unhandled application errors. */
+/**
+ * Bounded diagnostics for handled and unhandled errors.
+ * The exported journal is cleared only after the destination has been fully written.
+ */
 final class AppErrorLog {
     private static final Object LOCK = new Object();
     private static final long MAX_LOG_BYTES = 2L * 1024L * 1024L;
@@ -57,31 +69,51 @@ final class AppErrorLog {
             error.printStackTrace(new PrintWriter(buffer));
             detail = buffer.toString();
         }
-        append(category, source, detail);
+        append("ERROR", category, source, detail, true);
     }
 
     static void recordMessage(String category, String source, String message) {
-        append(category, source, message == null ? "Подробности отсутствуют." : message);
+        append("ERROR", category, source,
+                message == null ? "Подробности отсутствуют." : message, true);
     }
 
-    private static void append(String category, String source, String detail) {
+    /** Adds a low-noise operation breadcrumb without increasing the error counter. */
+    static void note(String category, String detail) {
+        append("INFO", category, "diagnostic breadcrumb", detail, false);
+    }
+
+    private static void append(String level, String category, String source,
+                               String detail, boolean includeDiagnostics) {
         synchronized (LOCK) {
             File file = ensureLogFile();
             if (file == null) return;
             try {
-                rotateIfNeeded(file, detail == null ? 0 : detail.length() * 2L);
+                long nextBytes = detail == null ? 0L
+                        : detail.getBytes(StandardCharsets.UTF_8).length;
+                if (includeDiagnostics) {
+                    nextBytes += diagnosticSnapshot().getBytes(StandardCharsets.UTF_8).length;
+                }
+                rotateIfNeeded(file, nextBytes);
                 try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(
                         new FileOutputStream(file, true), StandardCharsets.UTF_8))) {
                     writer.write(timestamp());
-                    writer.write(" ERROR [");
-                    writer.write(clean(category, 80));
+                    writer.write(" ");
+                    writer.write(level);
+                    writer.write(" [");
+                    writer.write(clean(category, 100));
                     writer.write("] ");
-                    writer.write(clean(source, 220));
+                    writer.write(clean(source, 240));
                     writer.newLine();
                     if (detail != null && !detail.isEmpty()) {
                         writer.write(detail.length() > 60000 ? detail.substring(0, 60000) : detail);
+                        writer.newLine();
                     }
-                    writer.newLine();
+                    if (includeDiagnostics) {
+                        writer.write("--- RUNTIME DIAGNOSTICS ---");
+                        writer.newLine();
+                        writer.write(diagnosticSnapshot());
+                        writer.newLine();
+                    }
                     writer.newLine();
                 }
             } catch (IOException ignored) {
@@ -97,24 +129,39 @@ final class AppErrorLog {
         if (!directory.exists() && !directory.mkdirs()) return null;
         File file = new File(directory, "mailcloud-errors.log");
         if (!file.exists()) {
-            try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(
-                    new FileOutputStream(file), StandardCharsets.UTF_8))) {
-                writer.write("MailCloud — журнал ошибок приложения");
-                writer.newLine();
-                writer.write("Версия: " + BuildConfig.VERSION_NAME + " • "
-                        + (BuildConfig.IS_MOBILE ? "Mobile" : "TV"));
-                writer.newLine();
-                writer.write("Устройство: " + android.os.Build.MANUFACTURER + " "
-                        + android.os.Build.MODEL + " • Android API " + android.os.Build.VERSION.SDK_INT);
-                writer.newLine();
-                writer.write("Файл содержит диагностические сведения. Не содержит пароль Mail.ru.");
-                writer.newLine();
-                writer.newLine();
+            try {
+                writeHeader(file);
             } catch (IOException ignored) {
                 return null;
             }
         }
         return file;
+    }
+
+    private static void writeHeader(File file) throws IOException {
+        try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(
+                new FileOutputStream(file, false), StandardCharsets.UTF_8))) {
+            writer.write("MailCloud — журнал ошибок и диагностики");
+            writer.newLine();
+            writer.write("Версия: " + BuildConfig.VERSION_NAME + " (code "
+                    + BuildConfig.VERSION_CODE + ") • "
+                    + (BuildConfig.IS_MOBILE ? "Mobile" : "TV"));
+            writer.newLine();
+            writer.write("Package: " + BuildConfig.APPLICATION_ID);
+            writer.newLine();
+            writer.write("Устройство: " + Build.MANUFACTURER + " " + Build.MODEL
+                    + " • Android " + Build.VERSION.RELEASE + " (API "
+                    + Build.VERSION.SDK_INT + ")");
+            writer.newLine();
+            writer.write("ABI: " + join(Build.SUPPORTED_ABIS));
+            writer.newLine();
+            writer.write("Язык: " + Locale.getDefault().toLanguageTag()
+                    + " • Часовой пояс: " + TimeZone.getDefault().getID());
+            writer.newLine();
+            writer.write("Содержимое не включает пароль Mail.ru, токены авторизации, SSID или IP-адреса.");
+            writer.newLine();
+            writer.newLine();
+        }
     }
 
     private static void rotateIfNeeded(File file, long nextBytes) {
@@ -126,9 +173,92 @@ final class AppErrorLog {
                 stream.write(("MailCloud error log rotated at " + timestamp() + "\n")
                         .getBytes(StandardCharsets.UTF_8));
             } catch (IOException ignored) {
-                // Leave the current file intact when rotation fails.
+                // Leave the current log intact when rotation fails.
             }
         }
+    }
+
+    private static String diagnosticSnapshot() {
+        StringBuilder out = new StringBuilder(640);
+        Context context = appContext;
+        Thread thread = Thread.currentThread();
+        Runtime runtime = Runtime.getRuntime();
+        long usedHeap = runtime.totalMemory() - runtime.freeMemory();
+        out.append("time_ms=").append(System.currentTimeMillis()).append('\n');
+        out.append("uptime_ms=").append(SystemClock.elapsedRealtime()).append('\n');
+        out.append("pid=").append(android.os.Process.myPid())
+                .append("; thread=").append(thread.getName())
+                .append("; thread_id=").append(thread.getId())
+                .append("; thread_state=").append(thread.getState()).append('\n');
+        out.append("heap_used_bytes=").append(usedHeap)
+                .append("; heap_allocated_bytes=").append(runtime.totalMemory())
+                .append("; heap_max_bytes=").append(runtime.maxMemory()).append('\n');
+
+        if (context != null) {
+            File files = context.getFilesDir();
+            out.append("storage_total_bytes=").append(files.getTotalSpace())
+                    .append("; storage_free_bytes=").append(files.getUsableSpace()).append('\n');
+            out.append("package=").append(context.getPackageName()).append('\n');
+            appendNetworkState(out, context);
+        }
+        return out.toString();
+    }
+
+    private static void appendNetworkState(StringBuilder out, Context context) {
+        try {
+            ConnectivityManager manager = (ConnectivityManager)
+                    context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (manager == null) {
+                out.append("network=unavailable (ConnectivityManager null)\n");
+                return;
+            }
+            Network network = manager.getActiveNetwork();
+            NetworkCapabilities capabilities = network == null
+                    ? null : manager.getNetworkCapabilities(network);
+            if (capabilities == null) {
+                out.append("network=disconnected_or_unknown\n");
+                return;
+            }
+            out.append("network_transports=");
+            boolean first = true;
+            first = appendTransport(out, capabilities, NetworkCapabilities.TRANSPORT_WIFI,
+                    "wifi", first);
+            first = appendTransport(out, capabilities, NetworkCapabilities.TRANSPORT_CELLULAR,
+                    "cellular", first);
+            first = appendTransport(out, capabilities, NetworkCapabilities.TRANSPORT_ETHERNET,
+                    "ethernet", first);
+            first = appendTransport(out, capabilities, NetworkCapabilities.TRANSPORT_VPN,
+                    "vpn", first);
+            if (first) out.append("other");
+            out.append("; validated=")
+                    .append(capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+                    .append("; internet=")
+                    .append(capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+                    .append("; metered=")
+                    .append(!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+                    .append('\n');
+        } catch (Exception exception) {
+            out.append("network_diagnostics_error=")
+                    .append(exception.getClass().getSimpleName()).append('\n');
+        }
+    }
+
+    private static boolean appendTransport(StringBuilder out, NetworkCapabilities capabilities,
+                                           int transport, String label, boolean first) {
+        if (!capabilities.hasTransport(transport)) return first;
+        if (!first) out.append(',');
+        out.append(label);
+        return false;
+    }
+
+    private static String join(String[] values) {
+        if (values == null || values.length == 0) return "unknown";
+        StringBuilder result = new StringBuilder();
+        for (String value : values) {
+            if (result.length() > 0) result.append(',');
+            result.append(value);
+        }
+        return result.toString();
     }
 
     private static String timestamp() {
@@ -150,6 +280,13 @@ final class AppErrorLog {
     static int getEntryCount(Context context) {
         File file = getLogFile(context);
         if (file == null || !file.isFile()) return 0;
+        int count = countErrors(file);
+        File previous = new File(file.getParentFile(), "mailcloud-errors.log.1");
+        if (previous.isFile()) count += countErrors(previous);
+        return count;
+    }
+
+    private static int countErrors(File file) {
         int count = 0;
         try (BufferedReader reader = new BufferedReader(new java.io.InputStreamReader(
                 new FileInputStream(file), StandardCharsets.UTF_8))) {
@@ -158,32 +295,44 @@ final class AppErrorLog {
                 if (line.contains(" ERROR [")) count++;
             }
         } catch (IOException ignored) {
-            return count;
-        }
-        File previous = new File(file.getParentFile(), "mailcloud-errors.log.1");
-        if (previous.isFile()) {
-            try (BufferedReader reader = new BufferedReader(new java.io.InputStreamReader(
-                    new FileInputStream(previous), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    if (line.contains(" ERROR [")) count++;
-                }
-            } catch (IOException ignored) {
-                // The current log's count is still useful.
-            }
+            // Keep the count gathered so far.
         }
         return count;
     }
 
-    static void copyTo(Context context, OutputStream destination) throws IOException {
+    /**
+     * Copies both log generations and clears them only after the destination stream
+     * was flushed and closed successfully. All writers are serialized with the export.
+     */
+    static void copyToAndClear(Context context, OutputStream destination) throws IOException {
         if (destination == null) throw new IOException("Не удалось открыть файл назначения.");
-        File file = getLogFile(context);
-        if (file == null || !file.isFile()) throw new IOException("Файл журнала ошибок не найден.");
-        try (OutputStream output = destination) {
+        synchronized (LOCK) {
+            File file = getLogFile(context);
+            if (file == null || !file.isFile()) {
+                throw new IOException("Файл журнала ошибок не найден.");
+            }
             File previous = new File(file.getParentFile(), "mailcloud-errors.log.1");
-            if (previous.isFile()) copyFile(previous, output);
-            copyFile(file, output);
-            output.flush();
+            try (OutputStream output = destination) {
+                if (previous.isFile()) copyFile(previous, output);
+                copyFile(file, output);
+                output.flush();
+            }
+
+            File fresh = new File(file.getParentFile(), "mailcloud-errors.log.new");
+            try {
+                writeHeader(fresh);
+                if (previous.exists() && !previous.delete()) {
+                    throw new IOException("Не удалось очистить старую часть журнала ошибок.");
+                }
+                try {
+                    Files.move(fresh.toPath(), file.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException unsupported) {
+                    Files.move(fresh.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                if (fresh.exists()) fresh.delete();
+            }
         }
     }
 
