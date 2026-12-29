@@ -38,6 +38,8 @@ final class MediaDateResolver {
             "(?i)(?:^|[^A-Z0-9])(?:IMG|VID|MOV|DSC|CAM|DCIM|PHOTO|VIDEO)(\\d{4})(\\d{2})(\\d{2})(\\d{2})(\\d{2})(\\d{2})(?:[^0-9]|$)");
     private static final Pattern CAMERA = Pattern.compile(
             "(?i)(?:^|[^A-Z0-9])(?:IMG|VID|MOV|DSC|CAM|DCIM|PHOTO|VIDEO)[_-](\\d{4})(\\d{2})(\\d{2})[_-](\\d{2})(\\d{2})(\\d{2})(\\d{0,3})(?:[^0-9]|$)");
+    private static final Pattern VIDEO_DOTTED_DATE = Pattern.compile(
+            "(?i)(?:^|[^0-9])(\\d{4})-(\\d{2})-(\\d{2})[ _T](\\d{2})[.:-](\\d{2})[.:-](\\d{2})(?:[^0-9]|$)");
     private static final Pattern SCREENSHOT = Pattern.compile(
             "(?i)Screenshot[_-](\\d{4})-(\\d{2})-(\\d{2})[-_](\\d{2})[-_](\\d{2})[-_](\\d{2})");
     private static final Pattern SCREENSHOT_COMPACT = Pattern.compile(
@@ -175,6 +177,13 @@ final class MediaDateResolver {
         m = CAMERA.matcher(name);
         if (m.find()) {
             DateInfo d = groups(m, false, "FILENAME_TIMESTAMP");
+            if (d != null) return d;
+        }
+        // Some Android/iOS video exports use "yyyy-MM-dd HH.mm.ss.MOV".
+        // This is an actual capture timestamp, not the server's modification time.
+        m = VIDEO_DOTTED_DATE.matcher(name);
+        if (m.find()) {
+            DateInfo d = groups(m, false, "FILENAME_VIDEO_TIMESTAMP");
             if (d != null) return d;
         }
         m = SCREENSHOT.matcher(name);
