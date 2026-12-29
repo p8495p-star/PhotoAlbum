@@ -80,34 +80,41 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         final String etagForCache;
         final WebDavClient.RemoteMetadata changedRemote;
         final boolean missing;
+        final boolean unverifiable;
         final IOException error;
 
         private HashCheck(WebDavClient.MediaFile item, String hash, String etagForCache,
                           WebDavClient.RemoteMetadata changedRemote,
-                          boolean missing, IOException error) {
+                          boolean missing, boolean unverifiable, IOException error) {
             this.item = item;
             this.hash = hash;
             this.etagForCache = etagForCache;
             this.changedRemote = changedRemote;
             this.missing = missing;
+            this.unverifiable = unverifiable;
             this.error = error;
         }
 
         static HashCheck hashed(WebDavClient.MediaFile item, String hash, String etag) {
-            return new HashCheck(item, hash, etag, null, false, null);
+            return new HashCheck(item, hash, etag, null, false, false, null);
         }
 
         static HashCheck changed(WebDavClient.MediaFile item,
                                  WebDavClient.RemoteMetadata remote) {
-            return new HashCheck(item, null, null, remote, false, null);
+            return new HashCheck(item, null, null, remote, false, false, null);
         }
 
         static HashCheck missing(WebDavClient.MediaFile item) {
-            return new HashCheck(item, null, null, null, true, null);
+            return new HashCheck(item, null, null, null, true, false, null);
+        }
+
+        static HashCheck unverifiable(WebDavClient.MediaFile item) {
+            return new HashCheck(item, null, DuplicateDeletionSafety.UNSAFE_ETAG_MARKER,
+                    null, false, true, null);
         }
 
         static HashCheck failed(WebDavClient.MediaFile item, IOException error) {
-            return new HashCheck(item, null, null, null, false, error);
+            return new HashCheck(item, null, null, null, false, false, error);
         }
     }
 
@@ -115,9 +122,10 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         int hashed;
         int refreshed;
         int missing;
+        int unverifiable;
 
         boolean hasChanges() {
-            return hashed > 0 || refreshed > 0 || missing > 0;
+            return hashed > 0 || refreshed > 0 || missing > 0 || unverifiable > 0;
         }
     }
 
@@ -258,6 +266,7 @@ public final class DuplicateAutoCleanupWorker extends Worker {
 
             AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_BATCH",
                     "hashed=" + hashSummary.hashed
+                            + "; unverifiable_without_strong_etag=" + hashSummary.unverifiable
                             + "; refreshed_remote_versions=" + hashSummary.refreshed
                             + "; missing_during_hash=" + hashSummary.missing
                             + "; deleted_to_trash=" + deleteSummary.deleted
@@ -337,17 +346,18 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             for (WebDavClient.MediaFile item : sameSize) {
                 String hash = hashes == null ? null : hashes.get(item.url);
                 String etag = etags == null ? null : etags.get(item.url);
+                if (DuplicateDeletionSafety.UNSAFE_ETAG_MARKER.equals(etag)) {
+                    // A metadata-only check already proved this version cannot be
+                    // protected by a strong ETag. Do not download the full file again.
+                    continue;
+                }
                 if (DuplicateDeletionSafety.isValidSha256(hash)
                         && DuplicateDeletionSafety.hasStrongEtag(etag)) {
                     hasStrongCachedHash = true;
                 }
                 if (!DuplicateDeletionSafety.isValidSha256(hash)
-                        || etag == null || etag.trim().isEmpty()) {
-                    unverified.add(item);
-                } else if (DuplicateDeletionSafety.UNSAFE_ETAG_MARKER.equals(etag.trim())) {
-                    // The file was hashed, but the server did not provide a strong ETag.
-                    // Keep the cached hash for review; never re-download it on every pass.
-                } else if (!DuplicateDeletionSafety.hasStrongEtag(etag)) {
+                        || etag == null || etag.trim().isEmpty()
+                        || !DuplicateDeletionSafety.hasStrongEtag(etag)) {
                     unverified.add(item);
                 }
             }
@@ -417,6 +427,9 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             } else if (check.changedRemote != null) {
                 refreshRemoteVersion(database, check.item, check.changedRemote);
                 summary.refreshed++;
+            } else if (check.unverifiable) {
+                database.markFileHashUnverifiable(check.item);
+                summary.unverifiable++;
             } else {
                 database.updateFileHash(check.item, check.hash, check.etagForCache);
                 summary.hashed++;
@@ -442,6 +455,11 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             WebDavClient.RemoteMetadata before = client.getRemoteMetadata(item.url);
             if (!matchesIndexedVersion(item, before)) {
                 return HashCheck.changed(item, before);
+            }
+            if (!DuplicateDeletionSafety.hasStrongEtag(before.etag)) {
+                // There is no safe If-Match token for this version. Remember the
+                // metadata-only result and avoid downloading a large file needlessly.
+                return HashCheck.unverifiable(item);
             }
 
             String hash = client.sha256(item.url, cancellation);
