@@ -5930,6 +5930,12 @@ public class MainActivity extends Activity {
             final int checkedMetadata = metadataChecked;
             final int unreadable = metadataErrors;
             final int networkFailed = networkErrors;
+            if (unreadable + networkFailed > 0) {
+                AppErrorLog.recordMessage("SCREENSHOT_SEARCH_SUMMARY", "Поиск скриншотов",
+                        "Проверено: " + scanned + "; найдено: " + screenshots.size()
+                                + "; сетевых ошибок: " + networkFailed
+                                + "; ошибок EXIF/формата: " + unreadable);
+            }
             final boolean wasCancelled = cancelled || maintenanceCancelRequested;
             final String error = fatalError;
             runOnUiThread(() -> {
@@ -6032,6 +6038,11 @@ public class MainActivity extends Activity {
             if (processed > 0) requestSharedCatalogSync();
             final int checked = processed;
             final int failed = errors;
+            if (failed > 0) {
+                AppErrorLog.recordMessage("DUPLICATE_SCAN_SUMMARY", "Поиск дублей",
+                        "Проверено SHA-256: " + checked + "; ошибок чтения: " + failed
+                                + "; непроверенных кандидатов осталось: " + remainingCandidateCount);
+            }
             final boolean cancelled = maintenanceCancelRequested
                     || (maintenanceCancellation != null && maintenanceCancellation.isCancelled());
             runOnUiThread(() -> {
