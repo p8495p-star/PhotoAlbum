@@ -290,6 +290,7 @@ final class WebDavClient {
             }
 
             if (entry.directory) {
+                if (".mailcloud-catalog".equalsIgnoreCase(entry.name)) return;
                 entries.add(new CloudEntry(entry.url, entry.name, true, false,
                         entry.size, entry.modifiedAt, entry.createdAt));
                 return;
@@ -315,6 +316,77 @@ final class WebDavClient {
             return byDate != 0 ? byDate : left.name.compareToIgnoreCase(right.name);
         });
         return entries;
+    }
+
+    /**
+     * Lists every direct child of a WebDAV collection, including JSON and
+     * other non-media files. Normal gallery listing intentionally filters
+     * these out, while the shared catalogue needs raw collection entries.
+     */
+    ArrayList<CloudEntry> listRawChildren(String folderUrl) throws IOException {
+        String target = folderUrl == null || folderUrl.trim().isEmpty()
+                ? baseUrl : folderUrl.trim();
+        if (!isInsideRoot(target)) throw new IOException("Отклонён адрес коллекции WebDAV.");
+        if (!target.endsWith("/")) target += "/";
+        final String normalizedTarget = withoutTrailingSlash(target);
+        ArrayList<CloudEntry> entries = new ArrayList<>();
+        propfind(target, "1", entry -> {
+            if (entry.url == null || !isInsideRoot(entry.url)
+                    || withoutTrailingSlash(entry.url).equals(normalizedTarget)) return;
+            entries.add(new CloudEntry(entry.url, entry.name, entry.directory,
+                    false, entry.size, entry.modifiedAt, entry.createdAt));
+        });
+        return entries;
+    }
+
+    String readTextFile(String fileUrl, int maxBytes) throws IOException {
+        if (!isInsideRoot(fileUrl) || maxBytes <= 0) {
+            throw new IOException("Некорректный адрес или размер файла каталога.");
+        }
+        Request request = request(fileUrl).get().build();
+        try (Response response = http.newCall(request).execute()) {
+            int code = response.code();
+            if (code != 200 && code != 206) throw new IOException(httpError(code));
+            if (response.body() == null) throw new IOException("Пустой файл общего каталога.");
+            long length = response.body().contentLength();
+            if (length > maxBytes) throw new IOException("Файл общего каталога превышает допустимый размер.");
+            try (InputStream input = response.body().byteStream();
+                 ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[4096];
+                int total = 0;
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    total += count;
+                    if (total > maxBytes) {
+                        throw new IOException("Файл общего каталога превышает допустимый размер.");
+                    }
+                    output.write(buffer, 0, count);
+                }
+                return output.toString(StandardCharsets.UTF_8.name());
+            }
+        }
+    }
+
+    void putTextFile(String fileUrl, String text, boolean createOnly) throws IOException {
+        if (!isInsideRoot(fileUrl) || text == null) {
+            throw new IOException("Некорректный адрес или содержимое файла каталога.");
+        }
+        RequestBody body = RequestBody.create(
+                MediaType.parse("application/json; charset=utf-8"), text);
+        Request.Builder builder = request(fileUrl).put(body);
+        if (createOnly) builder.header("If-None-Match", "*");
+        try (Response response = http.newCall(builder.build()).execute()) {
+            int code = response.code();
+            if (code == 200 || code == 201 || code == 202 || code == 204) return;
+            if (createOnly && code == 412) {
+                // A retry after a lost response must be idempotent. Never silently
+                // accept another payload at the same immutable event sequence.
+                String existing = readTextFile(fileUrl, 64 * 1024);
+                if (existing.equals(text)) return;
+                throw new IOException("Конфликт неизменяемого события общего каталога.");
+            }
+            throw new IOException(httpError(code));
+        }
     }
 
     Integer getSharedRotation(String mediaUrl) throws IOException {
@@ -594,7 +666,10 @@ final class WebDavClient {
 
             propfind(folder, "1", entry -> {
                 if (entry.directory) {
-                    if (!entry.url.equals(folder) && isInsideRoot(entry.url)) folders.addLast(entry.url);
+                    if (!".mailcloud-catalog".equalsIgnoreCase(entry.name)
+                            && !entry.url.equals(folder) && isInsideRoot(entry.url)) {
+                        folders.addLast(entry.url);
+                    }
                     return;
                 }
 
