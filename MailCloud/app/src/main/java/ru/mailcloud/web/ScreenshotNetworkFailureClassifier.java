@@ -19,6 +19,22 @@ final class ScreenshotNetworkFailureClassifier {
         return false;
     }
 
+    static boolean isTransportUnavailableFailure(Throwable failure) {
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable current = failure; current != null && visited.add(current);
+             current = current.getCause()) {
+            if (current instanceof UnknownHostException
+                    || current instanceof java.net.SocketException
+                    || current instanceof java.net.ConnectException
+                    || current instanceof java.net.NoRouteToHostException
+                    || current instanceof java.net.SocketTimeoutException
+                    || current instanceof java.io.InterruptedIOException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static boolean isNameResolutionFailure(Throwable failure) {
         Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Throwable current = failure; current != null && visited.add(current);

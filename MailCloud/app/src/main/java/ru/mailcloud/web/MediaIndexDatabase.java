@@ -1249,6 +1249,28 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                         + " WHERE m.is_video = 0 AND s.is_screenshot = 1", null));
     }
 
+    /** Number of images whose screenshot metadata has not yet been classified. */
+    synchronized int countUnclassifiedScreenshotCandidates() {
+        return (int) Math.min(Integer.MAX_VALUE, queryLong(getReadableDatabase(),
+                "SELECT COUNT(*) FROM " + TABLE_MEDIA + " m"
+                        + " LEFT JOIN " + TABLE_SCREENSHOT_METADATA + " s ON s.url = m.url"
+                        + " AND s.size = m.size AND s.modified_at = m.modified_at"
+                        + " WHERE m.is_video = 0 AND s.url IS NULL", null));
+    }
+
+    synchronized String getScreenshotScanCursor() {
+        return getMetaString(getReadableDatabase(), "screenshot_scan_cursor");
+    }
+
+    synchronized void setScreenshotScanCursor(String cursor) {
+        SQLiteDatabase db = getWritableDatabase();
+        if (cursor == null || cursor.isEmpty()) {
+            db.delete(TABLE_META, "key = ?", new String[]{"screenshot_scan_cursor"});
+        } else {
+            setMeta(db, "screenshot_scan_cursor", cursor);
+        }
+    }
+
     synchronized ArrayList<WebDavClient.MediaFile> loadScreenshotFiles(int limit) {
         ArrayList<WebDavClient.MediaFile> items = new ArrayList<>();
         if (limit <= 0) return items;
