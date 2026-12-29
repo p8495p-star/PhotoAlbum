@@ -717,6 +717,8 @@ public class MainActivity extends Activity {
             });
         } catch (RuntimeException rejected) {
             sharedCatalogSyncScheduled.set(false);
+            AppErrorLog.record("SHARED_CATALOG_QUEUE_REJECTED",
+                    "Постановка синхронизации общего каталога в очередь", rejected);
         }
     }
 
@@ -912,8 +914,9 @@ public class MainActivity extends Activity {
 
             return indexDatabase.updateResolvedMetadataDate(
                     item, info.timestamp, info.source);
-        } catch (Exception ignored) {
+        } catch (Exception failure) {
             // Keep the RETRY_METADATA marker; a later refresh can retry this file.
+            AppErrorLog.record("MEDIA_METADATA_ENRICHMENT", item == null ? "unknown media" : item.name, failure);
             return false;
         }
     }
@@ -3936,6 +3939,7 @@ public class MainActivity extends Activity {
                 try {
                     activeClient.setSharedRotation(mediaUrl, normalized);
                 } catch (IOException exception) {
+                    AppErrorLog.record("SHARED_ROTATION_WRITE", mediaUrl, exception);
                     runOnUiThread(() -> {
                         if (!isFinishing() && showingViewer && currentViewer != null
                                 && mediaUrl.equals(currentViewer.url)) {
@@ -3946,7 +3950,8 @@ public class MainActivity extends Activity {
                     });
                 }
             });
-        } catch (RuntimeException ignored) {
+        } catch (RuntimeException rejected) {
+            AppErrorLog.record("SHARED_ROTATION_QUEUE_REJECTED", mediaUrl, rejected);
             // Local setting is already saved.
         }
     }
@@ -6066,10 +6071,17 @@ public class MainActivity extends Activity {
                     + "\nОшибок чтения: " + errors
                     + (remainingCandidates > 0
                     ? "\nОсталось непроверенных кандидатов: " + remainingCandidates
-                    + "\nЗапусти поиск ещё раз — проверится следующая партия по 50 файлов."
-                    : "\nВсе файлы одинакового размера проверены; точных совпадений нет.");
-            new AlertDialog.Builder(this).setTitle(title).setMessage(message)
-                    .setPositiveButton("ОК", null).show();
+                    + "\nЗа один запуск проверяется не больше 50 файлов. Можно перейти к следующей партии."
+                    : "\nВсе доступные группы одинакового размера проверены; точных совпадений нет.");
+            AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                    .setTitle(title).setMessage(message);
+            if (remainingCandidates > 0) {
+                builder.setNegativeButton("Закрыть", null)
+                        .setPositiveButton("Следующая партия", (dialog, which) -> startDuplicateSearch());
+            } else {
+                builder.setPositiveButton("ОК", null);
+            }
+            builder.show();
             return;
         }
 
@@ -6082,16 +6094,19 @@ public class MainActivity extends Activity {
                 + "\nНовых SHA-256 проверок в этом запуске: " + checkedFiles
                 + "\nОсталось непроверенных кандидатов: " + remainingCandidates
                 + "\nОшибок чтения: " + errors
-                + "\n\nВ галерее показаны только лишние копии. Например, из двух одинаковых файлов будет показан один — исходная копия остаётся. "
-                + "Хеши сохраняются, поэтому повторный запуск продолжит проверку без повторной загрузки уже проверенных файлов. "
-                + "Ничего не удаляется автоматически.";
-        new AlertDialog.Builder(this)
+                + "\n\nВажно: если одинаковых файла два, в галерею попадает одна лишняя копия, а исходник остаётся. "
+                + "Поэтому один элемент в галерее может означать пару одинаковых файлов. "
+                + "Хеши сохраняются, следующий запуск продолжит с непроверенных файлов. Ничего автоматически не удаляется.";
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle("Найдены одинаковые файлы")
                 .setMessage(message)
                 .setNegativeButton("Закрыть", null)
                 .setPositiveButton("Посмотреть в галерее",
-                        (dialog, which) -> openMaintenanceResultsGallery("Дубли", reviewItems))
-                .show();
+                        (dialog, which) -> openMaintenanceResultsGallery("Дубли", reviewItems));
+        if (remainingCandidates > 0) {
+            builder.setNeutralButton("Следующая партия", (dialog, which) -> startDuplicateSearch());
+        }
+        builder.show();
     }
 
     private ArrayList<WebDavClient.MediaFile> duplicateReviewItems(
@@ -6778,6 +6793,7 @@ public class MainActivity extends Activity {
                     showAvailableUpdateDialog(update);
                 });
             } catch (Exception exception) {
+                AppErrorLog.record("MANUAL_UPDATE_CHECK", "Проверка обновлений приложения", exception);
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
                         new AlertDialog.Builder(this)
@@ -6831,6 +6847,7 @@ public class MainActivity extends Activity {
                     if (!isFinishing()) requestApkInstall(apk);
                 });
             } catch (Exception exception) {
+                AppErrorLog.record("UPDATE_DOWNLOAD", "Скачивание APK обновления", exception);
                 runOnUiThread(() -> {
                     if (!isFinishing()) {
                         showCalendar();
@@ -6870,6 +6887,7 @@ public class MainActivity extends Activity {
             install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(install);
         } catch (Exception exception) {
+            AppErrorLog.record("APK_INSTALLER_OPEN", "Запуск установщика APK", exception);
             Toast.makeText(this,
                     "Не удалось открыть установщик: " + exception.getMessage(),
                     Toast.LENGTH_LONG).show();
