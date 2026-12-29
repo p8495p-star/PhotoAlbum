@@ -12,7 +12,7 @@ import java.util.List;
 
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
-    private static final int DATABASE_VERSION = 9;
+    private static final int DATABASE_VERSION = 10;
     private static final String TABLE_MEDIA = "media";
     private static final String TABLE_META = "index_meta";
     private static final String TABLE_ROTATION = "media_rotation";
