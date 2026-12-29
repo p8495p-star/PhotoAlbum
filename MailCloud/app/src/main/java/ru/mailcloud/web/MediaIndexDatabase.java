@@ -812,7 +812,16 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     }
 
     synchronized void finishBackgroundScan(long completedAt) {
-        setMeta(getWritableDatabase(), "last_full_scan_at", String.valueOf(completedAt));
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            setMeta(db, "last_full_scan_at", String.valueOf(completedAt));
+            setMeta(db, "index_complete", "1");
+            setMeta(db, "shared_catalog_seeded", "1");
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
     }
 
     private long getMetaLong(String key) {
