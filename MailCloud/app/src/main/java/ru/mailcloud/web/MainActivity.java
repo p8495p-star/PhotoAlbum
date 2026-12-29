@@ -948,7 +948,12 @@ public class MainActivity extends Activity {
         root.addView(page, new LinearLayout.LayoutParams(-1, -1));
         renderCalendarLevel();
         restoreGalleryPosition();
-        persistGalleryPosition();
+        // On mobile, the newly created ScrollView is still at Y=0 here.
+        // Persisting now would overwrite the saved offset before the restore runs.
+        // The restored offset is persisted from the first layout callback instead.
+        if (!BuildConfig.IS_MOBILE || level != 3) {
+            persistGalleryPosition();
+        }
         renderedGalleryDayKey = level == 3
                 ? selectedDaySyncKey(selectedYear, selectedMonth, selectedDay) : null;
         scheduleVisibleThumbnailLoads();
@@ -1014,16 +1019,34 @@ public class MainActivity extends Activity {
     private void restoreGalleryPosition() {
         if (level != 3 || galleryScrollView == null) return;
         ScrollView expectedScroll = galleryScrollView;
-        expectedScroll.post(() -> {
-            if (galleryScrollView != expectedScroll || content == null) return;
-            int maxScroll = Math.max(0, content.getHeight() - expectedScroll.getHeight());
-            expectedScroll.scrollTo(0, Math.min(galleryScrollY, maxScroll));
-            View target = galleryFocusUrl == null ? null : mediaCardViews.get(galleryFocusUrl);
-            if (target == null && !media.isEmpty()) {
-                target = mediaCardViews.get(media.get(0).url);
-            }
-            if (target != null) target.requestFocus();
-        });
+        // Wait until the replacement gallery has real dimensions. A post() callback
+        // can run before the first measure/layout pass, when maxScroll is still zero.
+        expectedScroll.getViewTreeObserver().addOnGlobalLayoutListener(
+                new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+                    @Override
+                    public void onGlobalLayout() {
+                        android.view.ViewTreeObserver observer =
+                                expectedScroll.getViewTreeObserver();
+                        if (observer.isAlive()) {
+                            observer.removeOnGlobalLayoutListener(this);
+                        }
+                        if (galleryScrollView != expectedScroll || content == null) return;
+
+                        int maxScroll = Math.max(
+                                0, content.getHeight() - expectedScroll.getHeight());
+                        expectedScroll.scrollTo(0, Math.min(galleryScrollY, maxScroll));
+                        View target = galleryFocusUrl == null
+                                ? null : mediaCardViews.get(galleryFocusUrl);
+                        if (target == null && !media.isEmpty()) {
+                            target = mediaCardViews.get(media.get(0).url);
+                        }
+                        if (target != null) target.requestFocus();
+
+                        // In touch mode requestFocus() does not scroll the card into view.
+                        // Persist only after the saved offset has actually been restored.
+                        if (BuildConfig.IS_MOBILE) persistGalleryPosition();
+                    }
+                });
     }
 
     private void returnToGallery() {
