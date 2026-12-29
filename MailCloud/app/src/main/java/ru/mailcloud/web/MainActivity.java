@@ -954,20 +954,40 @@ public class MainActivity extends Activity {
                         client.downloadMetadataPrefix(item.url, METADATA_PREFIX_BYTES));
             }
 
-            if (info == null) info = MediaDateResolver.fromFilename(item.name);
-            if (info == null && item.createdAt > 0L) {
-                info = new MediaDateResolver.DateInfo(item.createdAt, "WEBDAV_CREATED");
-            }
-            if (info == null && item.modifiedAt > 0L) {
-                info = new MediaDateResolver.DateInfo(0L, "WEBDAV_MODIFIED");
+            if (info == null) {
+                info = MediaDateResolver.fromAvailableFallback(
+                        item.name, item.createdAt, item.modifiedAt);
             }
             if (info == null) info = new MediaDateResolver.DateInfo(0L, "NONE");
 
             return indexDatabase.updateResolvedMetadataDate(
                     item, info.timestamp, info.source);
         } catch (Exception failure) {
-            // Keep the RETRY_METADATA marker; a later refresh can retry this file.
-            AppErrorLog.record("MEDIA_METADATA_ENRICHMENT", item == null ? "unknown media" : item.name, failure);
+            // A remote video reader can fail on an otherwise valid file. Preserve a
+            // usable date from the filename/WebDAV entry, but do not hide image or
+            // transport errors: those keep the retry marker and remain ERROR entries.
+            if (item != null && item.video) {
+                MediaDateResolver.DateInfo fallback = MediaDateResolver.fromAvailableFallback(
+                        item.name, item.createdAt, item.modifiedAt);
+                if (fallback != null) {
+                    try {
+                        boolean updated = indexDatabase.updateResolvedMetadataDate(
+                                item, fallback.timestamp, fallback.source);
+                        if (updated) {
+                            AppErrorLog.note("MEDIA_METADATA_FALLBACK",
+                                    "file=" + item.name + "; source=" + fallback.source
+                                            + "; metadata_reader_error="
+                                            + failure.getClass().getSimpleName());
+                        }
+                        return updated;
+                    } catch (Exception fallbackFailure) {
+                        failure.addSuppressed(fallbackFailure);
+                    }
+                }
+            }
+            // Keep the RETRY_METADATA marker when no safe fallback exists.
+            AppErrorLog.record("MEDIA_METADATA_ENRICHMENT",
+                    item == null ? "unknown media" : item.name, failure);
             return false;
         }
     }
