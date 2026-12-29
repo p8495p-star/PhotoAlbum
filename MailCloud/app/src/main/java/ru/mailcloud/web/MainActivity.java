@@ -238,6 +238,17 @@ public class MainActivity extends Activity {
     private TextView screenshotSearchDismissAction;
     private final AtomicBoolean automaticAppUpdateCheckStarted = new AtomicBoolean(false);
     private AlertDialog availableUpdateDialog;
+    private final Object sharedCatalogSyncLock = new Object();
+    private final AtomicBoolean sharedCatalogSyncScheduled = new AtomicBoolean(false);
+    private final AtomicBoolean sharedCatalogSyncRequested = new AtomicBoolean(false);
+    private final ExecutorService sharedCatalogWorker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            task.run();
+        }, "mailcloud-shared-catalog");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final ExecutorService backgroundIndexer = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
@@ -590,6 +601,7 @@ public class MainActivity extends Activity {
                                     }
                                 }));
                 indexDatabase.finishSync(syncToken, scannedCount);
+                syncSharedCatalogWithLog(false);
                 foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> {
                     if (!isFinishing()) {
@@ -616,6 +628,64 @@ public class MainActivity extends Activity {
         });
     }
 
+    private SharedCatalogSync.Result runSharedCatalogSync() throws IOException {
+        synchronized (sharedCatalogSyncLock) {
+            if (client == null || indexDatabase == null) {
+                throw new IOException("Облако не подключено.");
+            }
+            return SharedCatalogSync.sync(client, indexDatabase);
+        }
+    }
+
+    private SharedCatalogSync.Result syncSharedCatalogWithLog(boolean refreshUi) {
+        try {
+            SharedCatalogSync.Result result = runSharedCatalogSync();
+            if (refreshUi && result.applied > 0) refreshAfterSharedCatalogChanges();
+            return result;
+        } catch (Exception exception) {
+            android.util.Log.w("MailCloud", "Синхронизация общего каталога отложена: "
+                    + exception.getMessage());
+            return null;
+        }
+    }
+
+    private void refreshAfterSharedCatalogChanges() {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || showingViewer || maintenanceGalleryMode) return;
+            if (folderNavigationMode) {
+                loadedCloudFolderUrl = null;
+                cloudFolderEntries.clear();
+                cloudFolderMedia.clear();
+                cloudFolderLoading = false;
+            }
+            showCalendar();
+        });
+    }
+
+    private void requestSharedCatalogSync() {
+        if (client == null || indexDatabase == null || sharedCatalogWorker.isShutdown()) return;
+        sharedCatalogSyncRequested.set(true);
+        if (!sharedCatalogSyncScheduled.compareAndSet(false, true)) return;
+        try {
+            sharedCatalogWorker.execute(() -> {
+                try {
+                    while (sharedCatalogSyncRequested.getAndSet(false)) {
+                        SharedCatalogSync.Result result = syncSharedCatalogWithLog(true);
+                        if (result != null && result.hasMore) {
+                            sharedCatalogSyncRequested.set(true);
+                        }
+                        if (result == null) break;
+                    }
+                } finally {
+                    sharedCatalogSyncScheduled.set(false);
+                    if (sharedCatalogSyncRequested.get()) requestSharedCatalogSync();
+                }
+            });
+        } catch (RuntimeException rejected) {
+            sharedCatalogSyncScheduled.set(false);
+        }
+    }
+
     private void scheduleAutomaticIndexSync(long previousLatestTimestamp) {
         if (!automaticIndexSyncScheduled.compareAndSet(false, true)) return;
         final long interactionVersionAtStart = userInteractionVersion;
@@ -623,6 +693,9 @@ public class MainActivity extends Activity {
         backgroundIndexer.execute(() -> {
             boolean incrementalCompleted = false;
             try {
+                // Pull remote deletes and metadata before the regular delta scan.
+                syncSharedCatalogWithLog(true);
+
                 long lastSync = indexDatabase.getLastSyncTimestamp();
                 if (lastSync <= 0L) lastSync = previousLatestTimestamp;
                 if (lastSync <= 0L) lastSync = System.currentTimeMillis();
@@ -633,12 +706,13 @@ public class MainActivity extends Activity {
                 indexDatabase.finishIncrementalSync(System.currentTimeMillis());
                 incrementalCompleted = true;
 
+                // Publish additions/updates found by the delta scan.
+                syncSharedCatalogWithLog(true);
                 runOnUiThread(() -> refreshCalendarAfterAutomaticSync(interactionVersionAtStart));
 
                 long lastFullScan = indexDatabase.getLastFullScanTimestamp();
                 long now = System.currentTimeMillis();
                 if (lastFullScan <= 0L || now - lastFullScan >= FULL_BACKGROUND_SCAN_INTERVAL_MS) {
-                    // Start historical backfill only after the recent sync and a quiet period.
                     try {
                         Thread.sleep(TimeUnit.MINUTES.toMillis(5));
                         while (!isFinishing() && (showingViewer || slideshowActive)) {
@@ -657,6 +731,7 @@ public class MainActivity extends Activity {
                                 + "Прежний индекс сохранён; повторю проверку при следующем запуске.");
                     }
                     indexDatabase.finishBackgroundScan(System.currentTimeMillis());
+                    syncSharedCatalogWithLog(true);
                     runOnUiThread(() -> refreshCalendarAfterAutomaticSync(interactionVersionAtStart));
                 }
             } catch (Exception exception) {
@@ -3750,6 +3825,7 @@ public class MainActivity extends Activity {
         indexDatabase.setRotation(currentViewer.url, currentViewerRotation);
         thumbnailCache.remove(currentViewer.url);
         scheduleSharedRotationWrite(currentViewer.url, currentViewerRotation);
+        requestSharedCatalogSync();
 
         if (currentViewer.video) {
             long positionMs = videoPlayer != null ? videoPlayer.getCurrentPosition() : 0L;
@@ -3781,7 +3857,7 @@ public class MainActivity extends Activity {
                         if (currentViewerRotation == resolvedRotation) return;
 
                         currentViewerRotation = resolvedRotation;
-                        indexDatabase.setRotation(item.url, resolvedRotation);
+                        indexDatabase.applyRemoteCatalogRotation(item.url, resolvedRotation);
                         thumbnailCache.remove(item.url);
                         if (item.video) {
                             long positionMs = videoPlayer != null
@@ -5584,6 +5660,7 @@ public class MainActivity extends Activity {
             }
 
             final int found = indexDatabase.countScreenshotFiles();
+            if (found > 0) requestSharedCatalogSync();
             final int checkedFiles = scanned;
             final int checkedMetadata = metadataChecked;
             final int unreadable = metadataErrors;
@@ -5682,6 +5759,7 @@ public class MainActivity extends Activity {
             }
 
             ArrayList<DuplicateGroup> duplicates = duplicateGroupsFromHashes(byHash);
+            if (processed > 0) requestSharedCatalogSync();
             final int checked = processed;
             final int failed = errors;
             final boolean cancelled = maintenanceCancelRequested
@@ -5819,6 +5897,7 @@ public class MainActivity extends Activity {
             }
             media.removeIf(item -> deletedUrls.contains(item.url));
             indexDatabase.removeUrls(deletedUrls);
+            if (!deletedUrls.isEmpty()) requestSharedCatalogSync();
             final int count = deletedUrls.size();
             final String lastError = error;
             runOnUiThread(() -> {
@@ -6642,6 +6721,7 @@ public class MainActivity extends Activity {
                                     }
                                 }));
                 indexDatabase.finishSync(syncToken, scannedCount);
+                syncSharedCatalogWithLog(false);
                 foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> {
                     if (isFinishing()) return;
@@ -7363,6 +7443,7 @@ public class MainActivity extends Activity {
         mediaMaintenanceWorker.shutdownNow();
         updateChecker.shutdownNow();
         backgroundIndexer.shutdownNow();
+        sharedCatalogWorker.shutdownNow();
         selectedDaySyncWorker.shutdownNow();
         selectedDayFolderSyncWorker.shutdownNow();
         rotationSyncWorker.shutdownNow();
