@@ -1,0 +1,626 @@
+package ru.mailcloud.web;
+
+import android.content.Context;
+
+import androidx.work.BackoffPolicy;
+import androidx.work.Constraints;
+import androidx.work.Data;
+import androidx.work.ExistingWorkPolicy;
+import androidx.work.NetworkType;
+import androidx.work.OneTimeWorkRequest;
+import androidx.work.WorkManager;
+import androidx.work.Worker;
+import androidx.work.WorkerParameters;
+
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Persistent, metered-network-safe duplicate detection and cleanup.
+ *
+ * Hashes are calculated in bounded batches and cached together with the strong
+ * ETag observed before and after the download. Only extra copies whose current
+ * ETag still matches that hash record can be moved to the Mail.ru trash.
+ */
+public final class DuplicateAutoCleanupWorker extends Worker {
+    private static final String UNIQUE_WORK_NAME = "mailcloud-duplicate-auto-cleanup";
+    private static final String INPUT_EMAIL = "account_email";
+    private static final String INPUT_ENCRYPTED_PASSWORD = "encrypted_password";
+
+    private static final int HASH_BATCH_SIZE = 12;
+    private static final int PARALLEL_HASH_CHECKS = 2;
+    private static final int MAX_DELETES_PER_RUN = 5;
+
+    private volatile WebDavClient.CancellationToken activeCancellation;
+
+    private static final class HashPlan {
+        final ArrayList<ArrayList<WebDavClient.MediaFile>> groups;
+        final ArrayList<Boolean> groupHasStrongCachedHash;
+        final ArrayList<WebDavClient.MediaFile> nextBatch;
+        final int pendingCandidates;
+
+        HashPlan(ArrayList<ArrayList<WebDavClient.MediaFile>> groups,
+                 ArrayList<Boolean> groupHasStrongCachedHash,
+                 ArrayList<WebDavClient.MediaFile> nextBatch,
+                 int pendingCandidates) {
+            this.groups = groups;
+            this.groupHasStrongCachedHash = groupHasStrongCachedHash;
+            this.nextBatch = nextBatch;
+            this.pendingCandidates = pendingCandidates;
+        }
+    }
+
+    private static final class HashCheck {
+        final WebDavClient.MediaFile item;
+        final String hash;
+        final String etagForCache;
+        final WebDavClient.RemoteMetadata changedRemote;
+        final boolean missing;
+        final IOException error;
+
+        private HashCheck(WebDavClient.MediaFile item, String hash, String etagForCache,
+                          WebDavClient.RemoteMetadata changedRemote,
+                          boolean missing, IOException error) {
+            this.item = item;
+            this.hash = hash;
+            this.etagForCache = etagForCache;
+            this.changedRemote = changedRemote;
+            this.missing = missing;
+            this.error = error;
+        }
+
+        static HashCheck hashed(WebDavClient.MediaFile item, String hash, String etag) {
+            return new HashCheck(item, hash, etag, null, false, null);
+        }
+
+        static HashCheck changed(WebDavClient.MediaFile item,
+                                 WebDavClient.RemoteMetadata remote) {
+            return new HashCheck(item, null, null, remote, false, null);
+        }
+
+        static HashCheck missing(WebDavClient.MediaFile item) {
+            return new HashCheck(item, null, null, null, true, null);
+        }
+
+        static HashCheck failed(WebDavClient.MediaFile item, IOException error) {
+            return new HashCheck(item, null, null, null, false, error);
+        }
+    }
+
+    private static final class HashSummary {
+        int hashed;
+        int refreshed;
+        int missing;
+    }
+
+    private static final class DuplicateGroup {
+        final long size;
+        final String hash;
+        final ArrayList<WebDavClient.MediaFile> files;
+
+        DuplicateGroup(long size, String hash, ArrayList<WebDavClient.MediaFile> files) {
+            this.size = size;
+            this.hash = hash;
+            this.files = files;
+        }
+    }
+
+    private static final class DeleteSummary {
+        int deleted;
+        int refreshed;
+        int missing;
+    }
+
+    public DuplicateAutoCleanupWorker(Context context, WorkerParameters parameters) {
+        super(context, parameters);
+    }
+
+    /** Credentials stay encrypted; WorkManager persists only the encrypted value. */
+    static void enqueue(Context context, String email, String encryptedPassword) {
+        if (context == null || email == null || email.trim().isEmpty()
+                || encryptedPassword == null || encryptedPassword.trim().isEmpty()) return;
+        Data input = new Data.Builder()
+                .putString(INPUT_EMAIL, email.trim())
+                .putString(INPUT_ENCRYPTED_PASSWORD, encryptedPassword)
+                .build();
+        WorkManager.getInstance(context.getApplicationContext()).enqueueUniqueWork(
+                UNIQUE_WORK_NAME, ExistingWorkPolicy.KEEP, buildRequest(input));
+    }
+
+    private static OneTimeWorkRequest buildRequest(Data input) {
+        // A complete SHA-256 reads each entire media file. Keep this work off mobile data.
+        Constraints constraints = new Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.UNMETERED)
+                .build();
+        return new OneTimeWorkRequest.Builder(DuplicateAutoCleanupWorker.class)
+                .setInputData(input)
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1L, TimeUnit.MINUTES)
+                .build();
+    }
+
+    @Override
+    public Result doWork() {
+        Context context = getApplicationContext();
+        AppErrorLog.initialize(context);
+
+        String email = getInputData().getString(INPUT_EMAIL);
+        String encryptedPassword = getInputData().getString(INPUT_ENCRYPTED_PASSWORD);
+        String password = MainActivity.decryptCredential(encryptedPassword);
+        if (email == null || email.trim().isEmpty() || password.isEmpty()) {
+            AppErrorLog.recordMessage("DUPLICATE_AUTO_CLEANUP_AUTH",
+                    "Фоновый поиск дублей",
+                    "Не удалось прочитать сохранённые зашифрованные учётные данные.");
+            return Result.failure();
+        }
+
+        MediaIndexDatabase database = new MediaIndexDatabase(context);
+        WebDavClient client = new WebDavClient(email, password);
+        ExecutorService hashExecutor = Executors.newFixedThreadPool(
+                PARALLEL_HASH_CHECKS, runnable -> {
+                    Thread thread = new Thread(() -> {
+                        android.os.Process.setThreadPriority(
+                                android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        runnable.run();
+                    }, "mailcloud-auto-duplicate-hash");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        WebDavClient.CancellationToken cancellation = new WebDavClient.CancellationToken();
+        activeCancellation = cancellation;
+
+        try {
+            client.testConnection();
+            if (isStopped()) throw new InterruptedIOException("Фоновый поиск дублей остановлен.");
+
+            ArrayList<WebDavClient.MediaFile> allFiles = database.loadAllFiles();
+            HashMap<String, String> hashes = database.loadCachedFileHashes();
+            HashMap<String, String> hashEtags = database.loadCachedFileHashEtags();
+            HashPlan initialPlan = buildHashPlan(allFiles, hashes, hashEtags);
+
+            HashSummary hashSummary = hashCandidates(
+                    client, database, hashExecutor, cancellation, initialPlan.nextBatch);
+
+            // Reload after the bounded hash batch. Do not delete based on stale in-memory groups.
+            allFiles = database.loadAllFiles();
+            hashes = database.loadCachedFileHashes();
+            hashEtags = database.loadCachedFileHashEtags();
+
+            DeleteSummary deleteSummary = deleteVerifiedDuplicates(
+                    client, database, allFiles, hashes, hashEtags, cancellation);
+
+            boolean catalogChanged = hashSummary.hasChanges()
+                    || deleteSummary.deleted > 0
+                    || deleteSummary.missing > 0;
+            long pendingCatalogEvents = database.getSharedCatalogPendingEventCount();
+            if (catalogChanged || pendingCatalogEvents > 0L) {
+                try {
+                    SharedCatalogSync.Result sync = SharedCatalogSync.sync(client, database);
+                    AppErrorLog.note("DUPLICATE_AUTO_CATALOG_SYNC",
+                            "published=" + sync.published + "; pulled=" + sync.pulled
+                                    + "; applied=" + sync.applied);
+                } catch (Exception syncError) {
+                    AppErrorLog.record("DUPLICATE_AUTO_CATALOG_SYNC",
+                            "Не удалось опубликовать изменения общего каталога", syncError);
+                }
+            }
+
+            // Rebuild the plan from persisted DB state before deciding whether to continue.
+            allFiles = database.loadAllFiles();
+            hashes = database.loadCachedFileHashes();
+            hashEtags = database.loadCachedFileHashEtags();
+            HashPlan remainingPlan = buildHashPlan(allFiles, hashes, hashEtags);
+            int remainingDuplicates = countVerifiedDuplicateCopies(allFiles, hashes, hashEtags);
+
+            setProgressAsync(new Data.Builder()
+                    .putInt("hashed", hashSummary.hashed)
+                    .putInt("deleted_to_trash", deleteSummary.deleted)
+                    .putInt("remaining_hash_candidates", remainingPlan.pendingCandidates)
+                    .putInt("remaining_verified_copies", remainingDuplicates)
+                    .build());
+
+            AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_BATCH",
+                    "hashed=" + hashSummary.hashed
+                            + "; refreshed_remote_versions=" + hashSummary.refreshed
+                            + "; missing_during_hash=" + hashSummary.missing
+                            + "; deleted_to_trash=" + deleteSummary.deleted
+                            + "; refreshed_before_delete=" + deleteSummary.refreshed
+                            + "; missing_before_delete=" + deleteSummary.missing
+                            + "; remaining_hash_candidates=" + remainingPlan.pendingCandidates
+                            + "; remaining_verified_copies=" + remainingDuplicates);
+
+            if (!remainingPlan.nextBatch.isEmpty() || remainingDuplicates > 0) {
+                WorkManager.getInstance(context).enqueueUniqueWork(
+                        UNIQUE_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE,
+                        buildRequest(getInputData()));
+                AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_CONTINUED",
+                        "Следующая фоновая партия поставлена в очередь.");
+            } else {
+                AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_COMPLETE",
+                        "Все доступные группы одного размера проверены. "
+                                + "Точные дополнительные копии перемещены в корзину; "
+                                + "версии без надёжного ETag оставлены без удаления.");
+            }
+            return Result.success();
+        } catch (IOException error) {
+            AppErrorLog.record("DUPLICATE_AUTO_CLEANUP_IO",
+                    "Фоновый поиск и удаление дублей", error);
+            return isAuthenticationFailure(error) ? Result.failure() : Result.retry();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_INTERRUPTED",
+                    "Проверенные SHA-256 сохранены; WorkManager продолжит задачу позднее.");
+            return Result.retry();
+        } catch (Exception error) {
+            AppErrorLog.record("DUPLICATE_AUTO_CLEANUP",
+                    "Фоновый поиск и удаление дублей", error);
+            return Result.failure();
+        } finally {
+            try {
+                cancellation.cancel();
+            } catch (Exception ignored) {
+                // Cancellation is best effort during worker shutdown.
+            }
+            activeCancellation = null;
+            hashExecutor.shutdownNow();
+            database.close();
+        }
+    }
+
+    private HashPlan buildHashPlan(
+            List<WebDavClient.MediaFile> allFiles,
+            Map<String, String> hashes,
+            Map<String, String> etags) {
+        TreeMap<Long, ArrayList<WebDavClient.MediaFile>> bySize = new TreeMap<>();
+        if (allFiles != null) {
+            for (WebDavClient.MediaFile item : allFiles) {
+                if (item == null || item.url == null || item.size <= 0L) continue;
+                bySize.computeIfAbsent(item.size, ignored -> new ArrayList<>()).add(item);
+            }
+        }
+
+        ArrayList<ArrayList<WebDavClient.MediaFile>> candidatesBySize = new ArrayList<>();
+        ArrayList<Boolean> groupHasStrongHash = new ArrayList<>();
+        int pendingCount = 0;
+
+        ArrayList<Map.Entry<Long, ArrayList<WebDavClient.MediaFile>>> ordered =
+                new ArrayList<>(bySize.entrySet());
+        ordered.sort((left, right) -> {
+            int countCompare = Integer.compare(right.getValue().size(), left.getValue().size());
+            return countCompare != 0 ? countCompare : Long.compare(right.getKey(), left.getKey());
+        });
+
+        for (Map.Entry<Long, ArrayList<WebDavClient.MediaFile>> entry : ordered) {
+            ArrayList<WebDavClient.MediaFile> sameSize = new ArrayList<>(entry.getValue());
+            if (sameSize.size() < 2) continue;
+            sortOriginalFirst(sameSize);
+
+            boolean hasStrongCachedHash = false;
+            ArrayList<WebDavClient.MediaFile> unverified = new ArrayList<>();
+            for (WebDavClient.MediaFile item : sameSize) {
+                String hash = hashes == null ? null : hashes.get(item.url);
+                String etag = etags == null ? null : etags.get(item.url);
+                if (DuplicateDeletionSafety.isValidSha256(hash)
+                        && DuplicateDeletionSafety.hasStrongEtag(etag)) {
+                    hasStrongCachedHash = true;
+                }
+                if (!DuplicateDeletionSafety.isValidSha256(hash)
+                        || etag == null || etag.trim().isEmpty()) {
+                    unverified.add(item);
+                } else if (DuplicateDeletionSafety.UNSAFE_ETAG_MARKER.equals(etag.trim())) {
+                    // The file was hashed, but the server did not provide a strong ETag.
+                    // Keep the cached hash for review; never re-download it on every pass.
+                } else if (!DuplicateDeletionSafety.hasStrongEtag(etag)) {
+                    unverified.add(item);
+                }
+            }
+
+            if (!unverified.isEmpty()) {
+                candidatesBySize.add(unverified);
+                groupHasStrongHash.add(hasStrongCachedHash);
+                pendingCount += unverified.size();
+            }
+        }
+
+        ArrayList<WebDavClient.MediaFile> batch =
+                DuplicateScanBatchPlanner.firstBatchBySizeGroup(
+                        candidatesBySize, groupHasStrongHash, HASH_BATCH_SIZE);
+        return new HashPlan(candidatesBySize, groupHasStrongHash, batch, pendingCount);
+    }
+
+    private HashSummary hashCandidates(
+            WebDavClient client,
+            MediaIndexDatabase database,
+            ExecutorService executor,
+            WebDavClient.CancellationToken cancellation,
+            List<WebDavClient.MediaFile> candidates)
+            throws IOException, InterruptedException {
+        HashSummary summary = new HashSummary();
+        if (candidates == null || candidates.isEmpty()) return summary;
+
+        CompletionService<HashCheck> completion = new ExecutorCompletionService<>(executor);
+        HashMap<Future<HashCheck>, WebDavClient.MediaFile> pending = new HashMap<>();
+        for (WebDavClient.MediaFile item : candidates) {
+            if (isStopped()) throw new InterruptedIOException("Фоновый поиск дублей остановлен.");
+            Future<HashCheck> future = completion.submit(
+                    () -> hashOne(client, item, cancellation));
+            pending.put(future, item);
+        }
+
+        int completed = 0;
+        for (int i = 0; i < candidates.size(); i++) {
+            if (isStopped()) {
+                cancellation.cancel();
+                cancelPending(pending);
+                throw new InterruptedIOException("Фоновый поиск дублей остановлен.");
+            }
+            Future<HashCheck> future = completion.take();
+            pending.remove(future);
+            final HashCheck check;
+            try {
+                check = future.get();
+            } catch (ExecutionException failure) {
+                cancellation.cancel();
+                cancelPending(pending);
+                Throwable cause = failure.getCause();
+                throw new IOException(cause == null ? "Ошибка расчёта SHA-256."
+                        : cause.getMessage(), cause);
+            } catch (CancellationException cancelled) {
+                throw new InterruptedIOException("Расчёт SHA-256 отменён.");
+            }
+
+            if (check.error != null) {
+                cancellation.cancel();
+                cancelPending(pending);
+                throw check.error;
+            }
+            if (check.missing) {
+                database.removeUrls(Collections.singletonList(check.item.url));
+                summary.missing++;
+            } else if (check.changedRemote != null) {
+                refreshRemoteVersion(database, check.item, check.changedRemote);
+                summary.refreshed++;
+            } else {
+                database.updateFileHash(check.item, check.hash, check.etagForCache);
+                summary.hashed++;
+            }
+
+            completed++;
+            setProgressAsync(new Data.Builder()
+                    .putInt("hashed_in_batch", completed)
+                    .putInt("batch_size", candidates.size())
+                    .build());
+        }
+        return summary;
+    }
+
+    private HashCheck hashOne(WebDavClient client,
+                              WebDavClient.MediaFile item,
+                              WebDavClient.CancellationToken cancellation) {
+        try {
+            if (cancellation.isCancelled() || isStopped()) {
+                return HashCheck.failed(item,
+                        new InterruptedIOException("Расчёт SHA-256 отменён."));
+            }
+            WebDavClient.RemoteMetadata before = client.getRemoteMetadata(item.url);
+            if (!matchesIndexedVersion(item, before)) {
+                return HashCheck.changed(item, before);
+            }
+
+            String hash = client.sha256(item.url, cancellation);
+            WebDavClient.RemoteMetadata after = client.getRemoteMetadata(item.url);
+            if (!sameRemoteVersion(before, after)) {
+                return HashCheck.changed(item, after);
+            }
+
+            String etag = DuplicateDeletionSafety.safeEtagForCache(before, after);
+            return HashCheck.hashed(item, hash, etag);
+        } catch (WebDavClient.RemoteResourceNotFoundException missing) {
+            return HashCheck.missing(item);
+        } catch (IOException error) {
+            return HashCheck.failed(item, error);
+        } catch (RuntimeException error) {
+            return HashCheck.failed(item,
+                    new IOException("Не удалось проверить файл " + item.name + ": "
+                            + error.getMessage(), error));
+        }
+    }
+
+    private boolean matchesIndexedVersion(WebDavClient.MediaFile item,
+                                           WebDavClient.RemoteMetadata remote) {
+        if (item == null || remote == null || item.size <= 0L
+                || remote.size != item.size) return false;
+        return item.modifiedAt <= 0L || remote.modifiedAt <= 0L
+                || item.modifiedAt == remote.modifiedAt;
+    }
+
+    private boolean sameRemoteVersion(WebDavClient.RemoteMetadata before,
+                                      WebDavClient.RemoteMetadata after) {
+        if (before == null || after == null || before.size != after.size) return false;
+        if (before.modifiedAt != after.modifiedAt) return false;
+        String beforeEtag = before.etag == null ? "" : before.etag.trim();
+        String afterEtag = after.etag == null ? "" : after.etag.trim();
+        return beforeEtag.equals(afterEtag);
+    }
+
+    private DeleteSummary deleteVerifiedDuplicates(
+            WebDavClient client,
+            MediaIndexDatabase database,
+            List<WebDavClient.MediaFile> allFiles,
+            Map<String, String> hashes,
+            Map<String, String> etags,
+            WebDavClient.CancellationToken cancellation) throws IOException {
+        DeleteSummary summary = new DeleteSummary();
+        ArrayList<DuplicateGroup> groups = findVerifiedDuplicateGroups(allFiles, hashes, etags);
+        for (DuplicateGroup group : groups) {
+            if (summary.deleted >= MAX_DELETES_PER_RUN) break;
+            if (cancellation.isCancelled() || isStopped()) {
+                throw new InterruptedIOException("Удаление дублей остановлено.");
+            }
+
+            ArrayList<WebDavClient.MediaFile> ordered = new ArrayList<>(group.files);
+            sortOriginalFirst(ordered);
+            WebDavClient.MediaFile keeper = ordered.get(0);
+            String keeperEtag = etags.get(keeper.url);
+
+            for (int i = 1; i < ordered.size() && summary.deleted < MAX_DELETES_PER_RUN; i++) {
+                if (cancellation.isCancelled() || isStopped()) {
+                    throw new InterruptedIOException("Удаление дублей остановлено.");
+                }
+                WebDavClient.MediaFile duplicate = ordered.get(i);
+                String duplicateEtag = etags.get(duplicate.url);
+
+                final WebDavClient.RemoteMetadata keeperRemote;
+                try {
+                    keeperRemote = client.getRemoteMetadata(keeper.url);
+                } catch (WebDavClient.RemoteResourceNotFoundException missingKeeper) {
+                    database.removeUrls(Collections.singletonList(keeper.url));
+                    summary.missing++;
+                    // The former keeper disappeared; do not delete another file until
+                    // the next pass chooses a new original from the refreshed index.
+                    break;
+                }
+
+                if (!DuplicateDeletionSafety.matchesHashedVersion(
+                        keeper, group.hash, keeperEtag, keeperRemote)) {
+                    refreshRemoteVersion(database, keeper, keeperRemote);
+                    summary.refreshed++;
+                    break;
+                }
+
+                final WebDavClient.RemoteMetadata duplicateRemote;
+                try {
+                    duplicateRemote = client.getRemoteMetadata(duplicate.url);
+                } catch (WebDavClient.RemoteResourceNotFoundException missingDuplicate) {
+                    database.removeUrls(Collections.singletonList(duplicate.url));
+                    summary.missing++;
+                    continue;
+                }
+
+                if (!DuplicateDeletionSafety.matchesHashedVersion(
+                        duplicate, group.hash, duplicateEtag, duplicateRemote)) {
+                    refreshRemoteVersion(database, duplicate, duplicateRemote);
+                    summary.refreshed++;
+                    continue;
+                }
+
+                try {
+                    // DELETE is conditional on the strong ETag just verified above.
+                    client.deleteIfUnchanged(duplicate.url, duplicateRemote);
+                    database.removeUrls(Collections.singletonList(duplicate.url));
+                    summary.deleted++;
+                } catch (WebDavClient.RemoteResourceChangedException changed) {
+                    try {
+                        WebDavClient.RemoteMetadata latest = client.getRemoteMetadata(duplicate.url);
+                        refreshRemoteVersion(database, duplicate, latest);
+                        summary.refreshed++;
+                    } catch (WebDavClient.RemoteResourceNotFoundException missing) {
+                        database.removeUrls(Collections.singletonList(duplicate.url));
+                        summary.missing++;
+                    }
+                }
+            }
+        }
+        return summary;
+    }
+
+    private ArrayList<DuplicateGroup> findVerifiedDuplicateGroups(
+            List<WebDavClient.MediaFile> allFiles,
+            Map<String, String> hashes,
+            Map<String, String> etags) {
+        HashMap<String, ArrayList<WebDavClient.MediaFile>> byHash = new HashMap<>();
+        if (allFiles != null) {
+            for (WebDavClient.MediaFile item : allFiles) {
+                if (item == null || item.url == null || item.size <= 0L) continue;
+                String hash = hashes == null ? null : hashes.get(item.url);
+                String etag = etags == null ? null : etags.get(item.url);
+                if (!DuplicateDeletionSafety.isValidSha256(hash)
+                        || !DuplicateDeletionSafety.hasStrongEtag(etag)) continue;
+                String key = item.size + ":" + hash;
+                byHash.computeIfAbsent(key, ignored -> new ArrayList<>()).add(item);
+            }
+        }
+
+        ArrayList<DuplicateGroup> groups = new ArrayList<>();
+        for (Map.Entry<String, ArrayList<WebDavClient.MediaFile>> entry : byHash.entrySet()) {
+            if (entry.getValue().size() < 2) continue;
+            int separator = entry.getKey().indexOf(':');
+            long size = Long.parseLong(entry.getKey().substring(0, separator));
+            String hash = entry.getKey().substring(separator + 1);
+            groups.add(new DuplicateGroup(size, hash, entry.getValue()));
+        }
+        groups.sort((left, right) -> {
+            int countCompare = Integer.compare(right.files.size(), left.files.size());
+            return countCompare != 0 ? countCompare : Long.compare(right.size, left.size);
+        });
+        return groups;
+    }
+
+    private int countVerifiedDuplicateCopies(
+            List<WebDavClient.MediaFile> allFiles,
+            Map<String, String> hashes,
+            Map<String, String> etags) {
+        int count = 0;
+        for (DuplicateGroup group : findVerifiedDuplicateGroups(allFiles, hashes, etags)) {
+            count += Math.max(0, group.files.size() - 1);
+        }
+        return count;
+    }
+
+    private static void sortOriginalFirst(ArrayList<WebDavClient.MediaFile> files) {
+        files.sort(Comparator
+                .comparingLong((WebDavClient.MediaFile item) ->
+                        item.createdAt > 0L ? item.createdAt : item.modifiedAt)
+                .thenComparing(item -> item.url == null ? "" : item.url,
+                        String.CASE_INSENSITIVE_ORDER));
+    }
+
+    private static void refreshRemoteVersion(
+            MediaIndexDatabase database,
+            WebDavClient.MediaFile item,
+            WebDavClient.RemoteMetadata remote) {
+        long createdAt = remote.createdAt > 0L ? remote.createdAt : item.createdAt;
+        WebDavClient.MediaFile refreshed = new WebDavClient.MediaFile(
+                item.url, item.name, item.video, remote.size, remote.modifiedAt,
+                item.dateTaken, createdAt, item.dateSource);
+        database.refreshMediaVersionAndInvalidateScreenshotMetadata(refreshed);
+    }
+
+    private static void cancelPending(Map<Future<HashCheck>, WebDavClient.MediaFile> pending) {
+        for (Future<HashCheck> future : pending.keySet()) future.cancel(true);
+        pending.clear();
+    }
+
+    private static boolean isAuthenticationFailure(Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            String message = current.getMessage();
+            if (message != null) {
+                String lower = message.toLowerCase(java.util.Locale.ROOT);
+                if (lower.contains("http 401") || lower.contains("http 403")) return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public void onStopped() {
+        super.onStopped();
+        WebDavClient.CancellationToken cancellation = activeCancellation;
+        if (cancellation != null) cancellation.cancel();
+    }
+}
