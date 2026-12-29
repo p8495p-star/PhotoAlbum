@@ -26,7 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Persistent background screenshot classifier and cleanup.
@@ -133,17 +133,16 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
         activeCancellation = cancellation;
 
         int checked = 0;
-        int unreadable = 0;
+        AtomicInteger unreadable = new AtomicInteger();
         int discovered = 0;
         int deleted = 0;
         int deferred = 0;
         int refreshed = 0;
         boolean catalogChanged = false;
+        ArrayList<SharedCatalogEvent.ScreenshotResult> sharedResults = new ArrayList<>();
 
         try {
             client.testConnection();
-
-            ArrayList<SharedCatalogEvent.ScreenshotResult> sharedResults = new ArrayList<>();
             HashMap<String, Boolean> cachedStates = database.loadScreenshotMetadataStates();
             for (WebDavClient.MediaFile item : database.loadAllFiles()) {
                 if (isStopped()) throw new InterruptedIOException("Фоновая задача остановлена.");
@@ -161,11 +160,13 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
                 }
             }
 
+            if (discovered > 0) catalogChanged = true;
+
             for (int batchNumber = 0; batchNumber < MAX_BATCHES_PER_RUN; batchNumber++) {
                 if (isStopped()) throw new InterruptedIOException("Фоновая задача остановлена.");
 
                 int batchChecked = classifyNextBatch(
-                        client, database, metadataExecutor, cancellation, sharedResults);
+                        client, database, metadataExecutor, cancellation, sharedResults, unreadable);
                 checked += batchChecked;
                 if (batchChecked > 0) catalogChanged = true;
 
@@ -211,7 +212,7 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
             int remainingToClassify = database.countUnclassifiedScreenshotCandidates();
             int remainingToDelete = database.countAutoDeleteScreenshotFiles();
             AppErrorLog.note("SCREENSHOT_AUTO_CLEANUP_BATCH",
-                    "checked=" + checked + "; unreadable_not_deleted=" + unreadable
+                    "checked=" + checked + "; unreadable_not_deleted=" + unreadable.get()
                             + "; discovered_by_name=" + discovered
                             + "; deleted_to_trash=" + deleted
                             + "; deferred_for_safety=" + deferred
@@ -238,7 +239,7 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
         } catch (IOException ioError) {
             AppErrorLog.record("SCREENSHOT_AUTO_CLEANUP_IO",
                     "Фоновая проверка WebDAV", ioError);
-            return isStopped() ? Result.retry() : Result.retry();
+            return isAuthenticationFailure(ioError) ? Result.failure() : Result.retry();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             AppErrorLog.note("SCREENSHOT_AUTO_CLEANUP_INTERRUPTED",
@@ -249,6 +250,12 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
                     "Фоновая очистка скриншотов", error);
             return Result.failure();
         } finally {
+            try {
+                flushScreenshotEvents(database, sharedResults);
+            } catch (Exception queueError) {
+                AppErrorLog.record("SCREENSHOT_AUTO_CLEANUP_OUTBOX",
+                        "Не удалось сохранить события скриншотов в локальную очередь", queueError);
+            }
             cancellation.cancel();
             activeCancellation = null;
             metadataExecutor.shutdownNow();
@@ -261,7 +268,8 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
             MediaIndexDatabase database,
             ExecutorService executor,
             WebDavClient.CancellationToken cancellation,
-            ArrayList<SharedCatalogEvent.ScreenshotResult> sharedResults)
+            ArrayList<SharedCatalogEvent.ScreenshotResult> sharedResults,
+            AtomicInteger unreadableCount)
             throws IOException, InterruptedException {
         String cursor = database.getScreenshotScanCursor();
         ArrayList<WebDavClient.MediaFile> batch =
@@ -325,6 +333,7 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
                 boolean screenshot = Boolean.TRUE.equals(check.screenshot);
                 if (check.screenshot == null) {
                     unreadableMetadata(database, check.item);
+                    unreadableCount.incrementAndGet();
                 }
                 database.updateScreenshotMetadata(check.item, screenshot);
                 sharedResults.add(new SharedCatalogEvent.ScreenshotResult(
