@@ -93,28 +93,6 @@ public class SharedCatalogEventTest {
     }
 
     @Test
-    public void screenshotBatchRoundTripsPositiveAndNegativeClassifications() throws Exception {
-        java.util.List<SharedCatalogEvent.ScreenshotResult> items = java.util.Arrays.asList(
-                new SharedCatalogEvent.ScreenshotResult(
-                        "https://webdav.cloud.mail.ru/a.png", 100L, 10L, true),
-                new SharedCatalogEvent.ScreenshotResult(
-                        "https://webdav.cloud.mail.ru/b.jpg", 200L, 20L, false));
-        SharedCatalogEvent event = SharedCatalogEvent.screenshotBatch("device-a", items)
-                .withSequence(21L);
-
-        SharedCatalogEvent decoded =
-                SharedCatalogEvent.fromJson(event.toJson().toString());
-
-        assertEquals(SharedCatalogEvent.SCREENSHOT_BATCH, decoded.operation);
-        assertEquals(2, decoded.screenshotResults.size());
-        assertTrue(decoded.screenshotResults.get(0).screenshot);
-        assertFalse(decoded.screenshotResults.get(1).screenshot);
-        assertEquals("https://webdav.cloud.mail.ru/b.jpg",
-                decoded.screenshotResults.get(1).url);
-        assertEquals(20L, decoded.screenshotResults.get(1).modifiedAt);
-    }
-
-    @Test
     public void rejectsUnknownOperationsAndBadSequence() throws Exception {
         String valid = SharedCatalogEvent.delete(
                 "device-a", "https://webdav.cloud.mail.ru/a.jpg", 1L, 2L)

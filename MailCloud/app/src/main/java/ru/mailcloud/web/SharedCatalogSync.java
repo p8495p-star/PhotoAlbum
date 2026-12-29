@@ -213,7 +213,7 @@ final class SharedCatalogSync {
             String snapshotsRoot,
             String deviceId) throws IOException {
         if (!database.isSharedCatalogSeeded()
-                || database.isSharedCatalogSnapshotImported()
+
                 || database.isSharedCatalogSnapshotPublished()) return;
 
         String snapshotId = UUID.randomUUID().toString().replace("-", "");

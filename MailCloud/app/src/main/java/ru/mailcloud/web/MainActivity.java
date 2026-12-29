@@ -661,6 +661,7 @@ public class MainActivity extends Activity {
         try {
             SharedCatalogSync.Result result = runSharedCatalogSync();
             if (refreshUi && result.applied > 0) refreshAfterSharedCatalogChanges();
+            if (result.hasMore) requestSharedCatalogSync();
             return result;
         } catch (Exception exception) {
             android.util.Log.w("MailCloud", "Синхронизация общего каталога отложена: "
@@ -6803,7 +6804,6 @@ public class MainActivity extends Activity {
                                     }
                                 }));
                 indexDatabase.finishSync(syncToken, scannedCount);
-                syncSharedCatalogWithLog(false);
                 foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> {
                     if (isFinishing()) return;
@@ -6814,6 +6814,7 @@ public class MainActivity extends Activity {
                         refreshCalendarAfterAutomaticSync(metadataInteractionVersion);
                     }
                 });
+                requestSharedCatalogSync();
             } catch (Exception exception) {
                 foregroundIndexScanInProgress = false;
                 runOnUiThread(() -> showLogin("Не удалось обновить облако: " + exception.getMessage()));
