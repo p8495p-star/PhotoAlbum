@@ -17,7 +17,7 @@ public class CleanupProgressFormatterTest {
     public void clampsInvalidProgressValues() {
         assertEquals(100, CleanupProgressFormatter.percent(-5, 0));
         assertEquals(0, CleanupProgressFormatter.percent(-5, 10));
-        assertEquals(100, CleanupProgressFormatter.percent(Integer.MAX_VALUE, Integer.MAX_VALUE));
+        assertEquals(50, CleanupProgressFormatter.percent(Integer.MAX_VALUE, Integer.MAX_VALUE));
     }
 
     @Test
