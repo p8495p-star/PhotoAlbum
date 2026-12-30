@@ -43,9 +43,14 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     @Override
     public void onConfigure(SQLiteDatabase db) {
         super.onConfigure(db);
-        // Background workers and the foreground sync can write through separate
-        // helper instances. Give SQLite time to serialize concurrent writers.
-        db.execSQL("PRAGMA busy_timeout=15000");
+        // PRAGMA busy_timeout returns a result row. Android requires result-producing
+        // statements to use query/rawQuery rather than execSQL; execSQL here crashes
+        // during SQLiteOpenHelper initialization on Android 16.
+        try (Cursor cursor = db.rawQuery("PRAGMA busy_timeout=15000", null)) {
+            if (!cursor.moveToFirst() || cursor.getInt(0) != 15000) {
+                throw new IllegalStateException("SQLite busy_timeout не установлен в 15000 мс.");
+            }
+        }
     }
 
     synchronized void setFolderScope(String folderUrl) {
