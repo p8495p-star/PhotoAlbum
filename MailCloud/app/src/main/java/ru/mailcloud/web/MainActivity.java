@@ -5000,8 +5000,12 @@ public class MainActivity extends Activity {
                 duplicate ? "remaining_hash_candidates" : "remaining_to_classify", -1);
         int secondaryFromProgress = progress.getInt(
                 duplicate ? "remaining_verified_copies" : "remaining_to_delete", -1);
-        if (primaryFromProgress >= 0) remainingPrimary = primaryFromProgress;
-        if (secondaryFromProgress >= 0) remainingSecondary = secondaryFromProgress;
+        if (primaryFromProgress >= 0 && (duplicate || !screenshotCountsRead)) {
+            remainingPrimary = primaryFromProgress;
+        }
+        if (secondaryFromProgress >= 0 && (duplicate || !screenshotCountsRead)) {
+            remainingSecondary = secondaryFromProgress;
+        }
 
         int checked = !duplicate && screenshotCountsRead
                 ? screenshotCheckedFromDatabase
