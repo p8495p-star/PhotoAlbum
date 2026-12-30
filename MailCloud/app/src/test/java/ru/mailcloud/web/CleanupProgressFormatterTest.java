@@ -27,7 +27,7 @@ public class CleanupProgressFormatterTest {
         assertTrue(CleanupProgressFormatter.stateLabel("ENQUEUED", true)
                 .contains("Wi-Fi"));
         assertTrue(CleanupProgressFormatter.stateLabel("ENQUEUED", false)
-                .contains("интернета"));
+                .contains("интернету"));
         assertEquals("Завершено",
                 CleanupProgressFormatter.stateLabel("SUCCEEDED", false));
         assertEquals("Ошибка",
