@@ -21,6 +21,16 @@ public class CleanupProgressFormatterTest {
     }
 
     @Test
+    public void doesNotCallScreenshotCleanupCompleteWhileImagesRemain() {
+        assertEquals("Партия завершена; остались необработанные файлы",
+                CleanupProgressFormatter.screenshotCompletionLabel(3819, 0));
+        assertEquals("Партия завершена; остались необработанные файлы",
+                CleanupProgressFormatter.screenshotCompletionLabel(0, 3));
+        assertEquals("Завершено",
+                CleanupProgressFormatter.screenshotCompletionLabel(0, 0));
+    }
+
+    @Test
     public void distinguishesRunningAndWaitingStates() {
         assertEquals("Выполняется сейчас",
                 CleanupProgressFormatter.stateLabel("RUNNING", true, false));

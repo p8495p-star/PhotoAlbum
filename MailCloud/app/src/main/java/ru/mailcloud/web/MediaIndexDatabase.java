@@ -1298,6 +1298,12 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
                         + " WHERE m.is_video = 0 AND s.is_screenshot = 1", null));
     }
 
+    /** Total indexed images, excluding videos, for authoritative cleanup progress. */
+    synchronized int countImageFiles() {
+        return (int) Math.min(Integer.MAX_VALUE, queryLong(getReadableDatabase(),
+                "SELECT COUNT(*) FROM " + TABLE_MEDIA + " WHERE is_video = 0", null));
+    }
+
     /** Number of images whose screenshot metadata has not yet been classified. */
     synchronized int countUnclassifiedScreenshotCandidates() {
         return (int) Math.min(Integer.MAX_VALUE, queryLong(getReadableDatabase(),

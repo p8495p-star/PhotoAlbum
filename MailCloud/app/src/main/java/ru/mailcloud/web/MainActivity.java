@@ -4955,8 +4955,44 @@ public class MainActivity extends Activity {
 
         WorkInfo.State state = selected.getState();
         boolean allowMobileNetwork = DuplicateNetworkPolicy.isMobileNetworkAllowed(this);
-        String stateLabel = CleanupProgressFormatter.stateLabel(
-                state.name(), duplicate, allowMobileNetwork);
+        boolean screenshotCountsRead = false;
+        int screenshotCheckedFromDatabase = -1;
+        if (!duplicate) {
+            MediaIndexDatabase statusDatabase = null;
+            try {
+                statusDatabase = new MediaIndexDatabase(getApplicationContext());
+                int totalImages = statusDatabase.countImageFiles();
+                int unclassifiedImages = statusDatabase.countUnclassifiedScreenshotCandidates();
+                int pendingScreenshotDeletes = statusDatabase.countAutoDeleteScreenshotFiles();
+                screenshotCheckedFromDatabase = Math.max(0, totalImages - unclassifiedImages);
+                remainingPrimary = Math.max(0, unclassifiedImages);
+                remainingSecondary = Math.max(0, pendingScreenshotDeletes);
+                screenshotCountsRead = true;
+            } catch (Exception statusDatabaseError) {
+                AppErrorLog.record("CLEANUP_STATUS_DATABASE",
+                        "Не удалось получить актуальные счётчики скриншотов из SQLite",
+                        statusDatabaseError);
+            } finally {
+                if (statusDatabase != null) {
+                    try {
+                        statusDatabase.close();
+                    } catch (Exception closeError) {
+                        AppErrorLog.record("CLEANUP_STATUS_DATABASE_CLOSE",
+                                "Не удалось закрыть базу после чтения статуса очистки",
+                                closeError);
+                    }
+                }
+            }
+        }
+        boolean screenshotBatchCompletedWithRemainingFiles = !duplicate
+                && screenshotCountsRead
+                && state == WorkInfo.State.SUCCEEDED
+                && (remainingPrimary > 0 || remainingSecondary > 0);
+        String stateLabel = screenshotBatchCompletedWithRemainingFiles
+                ? CleanupProgressFormatter.screenshotCompletionLabel(
+                        remainingPrimary, remainingSecondary)
+                : CleanupProgressFormatter.stateLabel(
+                        state.name(), duplicate, allowMobileNetwork);
         androidx.work.Data progress = selected.getProgress();
         int currentChecked = progress.getInt(duplicate ? "checked_candidates" : "checked", 0);
         int currentDeleted = progress.getInt(duplicate ? "deleted_to_trash" : "deleted", 0);
@@ -4967,8 +5003,10 @@ public class MainActivity extends Activity {
         if (primaryFromProgress >= 0) remainingPrimary = primaryFromProgress;
         if (secondaryFromProgress >= 0) remainingSecondary = secondaryFromProgress;
 
-        int checked = completedChecked
-                + ((state == WorkInfo.State.RUNNING) ? Math.max(0, currentChecked) : 0);
+        int checked = !duplicate && screenshotCountsRead
+                ? screenshotCheckedFromDatabase
+                : completedChecked
+                    + ((state == WorkInfo.State.RUNNING) ? Math.max(0, currentChecked) : 0);
         int deleted = completedDeleted
                 + ((state == WorkInfo.State.RUNNING) ? Math.max(0, currentDeleted) : 0);
 
@@ -5030,6 +5068,14 @@ public class MainActivity extends Activity {
             result.append("\nВ одной из предыдущих партий была ошибка; проверь журнал.");
         } else if (state == WorkInfo.State.SUCCEEDED && anyCancelled) {
             result.append("\nОдна из предыдущих партий была остановлена.");
+        } else if (screenshotBatchCompletedWithRemainingFiles) {
+            result.append("\nОчистка ещё не закончена: в индексе осталось классифицировать ")
+                    .append(remainingPrimary).append(" изображений.");
+            if (remainingSecondary > 0) {
+                result.append("\nПодтверждённых скриншотов ожидает удаления: ")
+                        .append(remainingSecondary).append(".");
+            }
+            result.append("\nПоследняя партия завершена; остаток проверен непосредственно по базе.");
         } else if (state == WorkInfo.State.SUCCEEDED && allSucceeded) {
             result.append("\nВсе партии этой последовательности завершены.");
         }

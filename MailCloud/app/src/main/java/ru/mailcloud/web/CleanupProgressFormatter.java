@@ -27,6 +27,12 @@ final class CleanupProgressFormatter {
         return "Состояние неизвестно";
     }
 
+    static String screenshotCompletionLabel(int remainingToClassify, int remainingToDelete) {
+        return remainingToClassify > 0 || remainingToDelete > 0
+                ? "Партия завершена; остались необработанные файлы"
+                : "Завершено";
+    }
+
     static String stageLabel(String stage) {
         if ("preparing".equals(stage)) return "Подготовка индекса";
         if ("hashing".equals(stage)) return "Проверка SHA-256";
