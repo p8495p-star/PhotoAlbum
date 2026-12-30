@@ -1,11 +1,16 @@
 package ru.mailcloud.web;
 
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.os.SystemClock;
+import android.provider.MediaStore;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -57,6 +62,17 @@ final class AppErrorLog {
                         initializationError);
             } catch (Throwable ignored) {
                 // Never let diagnostics interfere with crash delivery.
+            }
+        }
+        // Recover a report left internally by a previous crash before Activity startup.
+        try {
+            publishPendingCrashReportToDownloads(context);
+        } catch (Throwable exportError) {
+            try {
+                android.util.Log.w("MailCloud", "Не удалось восстановить аварийный отчёт в Загрузки",
+                        exportError);
+            } catch (Throwable ignored) {
+                // App startup must not depend on diagnostic export.
             }
         }
         if (PROCESS_SESSION_RECORDED.compareAndSet(false, true)) {
@@ -155,7 +171,99 @@ final class AppErrorLog {
                     .append('\n');
 
             CrashReportFile.append(file, header.toString(), error);
+            try {
+                publishPendingCrashReportToDownloads(context);
+            } catch (Throwable exportError) {
+                try {
+                    android.util.Log.e("MailCloud",
+                            "Crash-файл сохранён во внутреннюю память, но копия в Загрузки не создана",
+                            exportError);
+                } catch (Throwable ignored) {
+                    // Preserve original exception delivery even if diagnostics fail.
+                }
+            }
         }
+    }
+
+    /**
+     * Publishes the internal crash report to the public Downloads/MailCloud folder.
+     * MediaStore is used for Android scoped storage; no storage permission or app UI is needed.
+     */
+    private static void publishPendingCrashReportToDownloads(Context context) throws IOException {
+        if (context == null) return;
+        synchronized (CRASH_LOCK) {
+            File current = getCrashLogFile(context);
+            if (current == null) throw new IOException("Каталог аварийного отчёта недоступен.");
+            File previous = new File(current.getParentFile(), current.getName() + ".1");
+            if (!CrashReportFile.hasReport(current, previous)) return;
+
+            String signature = crashFileStamp(previous) + "|" + crashFileStamp(current);
+            File marker = new File(current.getParentFile(), "mailcloud-crash-exported.marker");
+            if (marker.isFile()) {
+                try (BufferedReader reader = new BufferedReader(new java.io.InputStreamReader(
+                        new FileInputStream(marker), StandardCharsets.UTF_8))) {
+                    if (signature.equals(reader.readLine())) return;
+                } catch (IOException ignored) {
+                    // Retry export when the marker cannot be read.
+                }
+            }
+
+            ContentResolver resolver = context.getContentResolver();
+            String fileTimestamp = new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.ROOT)
+                    .format(new Date());
+            ContentValues pending = new ContentValues();
+            pending.put(MediaStore.MediaColumns.DISPLAY_NAME,
+                    "MailCloud-crash-" + fileTimestamp + "-" + android.os.Process.myPid() + ".log");
+            pending.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+            pending.put(MediaStore.MediaColumns.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/MailCloud");
+            pending.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+            Uri destination = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, pending);
+            if (destination == null) {
+                throw new IOException("Android не создал файл в Загрузках.");
+            }
+
+            boolean published = false;
+            try {
+                OutputStream output = resolver.openOutputStream(destination, "w");
+                if (output == null) throw new IOException("Не удалось открыть файл в Загрузках.");
+                CrashReportFile.copyTo(previous, current, output);
+
+                ContentValues ready = new ContentValues();
+                ready.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                if (resolver.update(destination, ready, null, null) <= 0) {
+                    throw new IOException("Android не опубликовал crash-файл в Загрузках.");
+                }
+                published = true;
+
+                try (FileOutputStream stream = new FileOutputStream(marker, false)) {
+                    stream.write(signature.getBytes(StandardCharsets.UTF_8));
+                    stream.getFD().sync();
+                } catch (IOException markerError) {
+                    try {
+                        android.util.Log.w("MailCloud",
+                                "Аварийный файл сохранён, но не удалось записать маркер экспорта",
+                                markerError);
+                    } catch (Throwable ignored) {
+                        // A duplicate export on next startup is safer than losing the report.
+                    }
+                }
+            } finally {
+                if (!published) {
+                    try {
+                        resolver.delete(destination, null, null);
+                    } catch (Throwable ignored) {
+                        // Pending row cleanup is best effort.
+                    }
+                }
+            }
+        }
+    }
+
+    private static String crashFileStamp(File file) {
+        return file != null && file.isFile()
+                ? file.length() + ":" + file.lastModified() : "-";
     }
 
     static boolean hasCrashReport(Context context) {

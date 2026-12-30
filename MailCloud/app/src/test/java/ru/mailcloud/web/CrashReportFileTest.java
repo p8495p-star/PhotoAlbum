@@ -31,6 +31,21 @@ public class CrashReportFileTest {
     }
 
     @Test
+    public void exportedCrashReportContainsLatestThrowableWithoutDeletingSource() throws Exception {
+        File current = new File(temporaryFolder.getRoot(), "mailcloud-crash.log");
+        CrashReportFile.append(current, "version=1.0.66\\n",
+                new IllegalStateException("app-crashed-at-startup"));
+
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        CrashReportFile.copyTo(null, current, output);
+        String exported = new String(output.toByteArray(), StandardCharsets.UTF_8);
+
+        assertTrue(exported.contains("version=1.0.66"));
+        assertTrue(exported.contains("app-crashed-at-startup"));
+        assertTrue(current.isFile());
+    }
+
+    @Test
     public void keepsCrashReportAfterExport() throws Exception {
         File current = new File(temporaryFolder.getRoot(), "mailcloud-crash.log");
         File previous = new File(temporaryFolder.getRoot(), "mailcloud-crash.log.1");
