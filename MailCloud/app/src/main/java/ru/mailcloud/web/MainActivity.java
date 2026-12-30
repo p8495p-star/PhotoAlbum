@@ -5016,6 +5016,12 @@ public class MainActivity extends Activity {
         }
         if (state == WorkInfo.State.FAILED) {
             result.append("\nПодробности: Настройки → Ошибки — скачать журнал.");
+            String failedStage = progress.getString("stage");
+            if ("waiting_for_app_foreground".equals(failedStage)) {
+                result.append("\nОткрой приложение и запусти поиск повторно: Android запретил запуск фонового сервиса.");
+            } else if ("stalled".equals(failedStage)) {
+                result.append("\nПроверь журнал ошибок; автоматическое повторение остановлено.");
+            }
         } else if (state == WorkInfo.State.CANCELLED) {
             result.append("\nЗадача остановлена Android или пользователем.");
         } else if (state == WorkInfo.State.SUCCEEDED && anyFailed) {

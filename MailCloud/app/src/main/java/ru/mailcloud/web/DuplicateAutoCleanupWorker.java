@@ -46,7 +46,8 @@ import java.util.concurrent.TimeUnit;
  * ETag still matches that hash record can be moved to the Mail.ru trash.
  */
 public final class DuplicateAutoCleanupWorker extends Worker {
-    static final String UNIQUE_WORK_NAME = "mailcloud-duplicate-auto-cleanup";
+    static final String UNIQUE_WORK_NAME = "mailcloud-duplicate-auto-cleanup-v2";
+    private static final String LEGACY_UNIQUE_WORK_NAME = "mailcloud-duplicate-auto-cleanup";
     private static final String INPUT_EMAIL = "account_email";
     private static final String INPUT_ENCRYPTED_PASSWORD = "encrypted_password";
 
@@ -152,7 +153,7 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         super(context, parameters);
     }
 
-    /** Credentials stay encrypted; WorkManager persists only the encrypted value. */
+    /** Credentials stay encrypted; the selected network policy is persisted with the work request. */
     static void enqueue(Context context, String email, String encryptedPassword) {
         if (context == null || email == null || email.trim().isEmpty()
                 || encryptedPassword == null || encryptedPassword.trim().isEmpty()) return;
@@ -162,15 +163,19 @@ public final class DuplicateAutoCleanupWorker extends Worker {
                 .build();
         NetworkType requiredNetwork = DuplicateNetworkPolicy.requiredNetworkType(
                 DuplicateNetworkPolicy.isMobileNetworkAllowed(context));
-        WorkManager.getInstance(context.getApplicationContext()).enqueueUniqueWork(
+        WorkManager manager = WorkManager.getInstance(context.getApplicationContext());
+        // Version 1 used a chain of short workers. Cancel any leftover chain so it
+        // cannot keep trying to start a new foreground service in the background.
+        manager.cancelUniqueWork(LEGACY_UNIQUE_WORK_NAME);
+        manager.enqueueUniqueWork(
                 UNIQUE_WORK_NAME, ExistingWorkPolicy.KEEP, buildRequest(input, requiredNetwork));
         AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_ENQUEUED",
                 "unique_work=" + UNIQUE_WORK_NAME + "; required_network=" + requiredNetwork.name());
     }
 
     /**
-     * Replaces a queued request after the user changes network policy.
-     * A running batch is never cancelled; its next batch will read the saved policy.
+     * Replaces unfinished v1/v2 work after the user changes network policy.
+     * Hashes already saved in SQLite are retained and re-used after re-enqueue.
      */
     static void applyNetworkPolicy(Context context, String email, String encryptedPassword)
             throws Exception {
@@ -180,49 +185,39 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         }
 
         WorkManager manager = WorkManager.getInstance(context.getApplicationContext());
-        List<WorkInfo> infos = manager.getWorkInfosForUniqueWork(UNIQUE_WORK_NAME)
+        List<WorkInfo> current = manager.getWorkInfosForUniqueWork(UNIQUE_WORK_NAME)
                 .get(15L, TimeUnit.SECONDS);
-        boolean running = false;
-        ArrayList<WorkInfo> queued = new ArrayList<>();
-        if (infos != null) {
-            for (WorkInfo info : infos) {
-                if (info == null) continue;
-                if (info.getState() == WorkInfo.State.RUNNING) running = true;
-                if (info.getState() == WorkInfo.State.ENQUEUED
-                        || info.getState() == WorkInfo.State.BLOCKED) {
-                    queued.add(info);
-                }
-            }
-        }
+        List<WorkInfo> legacy = manager.getWorkInfosForUniqueWork(LEGACY_UNIQUE_WORK_NAME)
+                .get(15L, TimeUnit.SECONDS);
+        boolean unfinished = hasUnfinishedWork(current) || hasUnfinishedWork(legacy);
 
-        NetworkType requiredNetwork = DuplicateNetworkPolicy.requiredNetworkType(
-                DuplicateNetworkPolicy.isMobileNetworkAllowed(context));
-        if (running) {
-            // Keep the active batch alive, but replace any already-appended child
-            // request so it cannot retain the previous network constraint.
-            Data replacementInput = new Data.Builder()
-                    .putString(INPUT_EMAIL, email.trim())
-                    .putString(INPUT_ENCRYPTED_PASSWORD, encryptedPassword)
-                    .build();
-            for (WorkInfo pending : queued) {
-                manager.cancelWorkById(pending.getId()).getResult()
-                        .get(15L, TimeUnit.SECONDS);
-                manager.enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE,
-                        buildRequest(replacementInput, requiredNetwork));
-            }
-            AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_NETWORK_POLICY_DEFERRED",
-                    "Работающая партия не прервана; ожидающая следующая партия использует "
-                            + requiredNetwork.name() + ".");
-            return;
-        }
-
-        if (!queued.isEmpty()) {
+        manager.cancelUniqueWork(LEGACY_UNIQUE_WORK_NAME).getResult()
+                .get(15L, TimeUnit.SECONDS);
+        if (unfinished) {
             manager.cancelUniqueWork(UNIQUE_WORK_NAME).getResult()
-                    .get(15L, TimeUnit.SECONDS);
+                    .get(20L, TimeUnit.SECONDS);
             enqueue(context, email, encryptedPassword);
+            NetworkType requiredNetwork = DuplicateNetworkPolicy.requiredNetworkType(
+                    DuplicateNetworkPolicy.isMobileNetworkAllowed(context));
             AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_NETWORK_POLICY_APPLIED",
-                    "Ожидающая задача пересоздана с сетевым условием " + requiredNetwork.name());
+                    "Незавершённая задача пересоздана с сетевым условием "
+                            + requiredNetwork.name() + "; SHA-256 кэш сохранён.");
+        } else {
+            AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_NETWORK_POLICY_SAVED",
+                    "Нет ожидающей задачи; новое сетевое условие применится при следующем запуске.");
         }
+    }
+
+    private static boolean hasUnfinishedWork(List<WorkInfo> infos) {
+        if (infos == null) return false;
+        for (WorkInfo info : infos) {
+            if (info == null) continue;
+            WorkInfo.State state = info.getState();
+            if (state == WorkInfo.State.ENQUEUED
+                    || state == WorkInfo.State.RUNNING
+                    || state == WorkInfo.State.BLOCKED) return true;
+        }
+        return false;
     }
 
     private static OneTimeWorkRequest buildRequest(Data input, NetworkType requiredNetwork) {
@@ -241,7 +236,8 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         Context context = getApplicationContext();
         AppErrorLog.initialize(context);
         AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_WORKER_STARTED",
-                "work_id=" + getId() + "; attempt=" + getRunAttemptCount());
+                "work_id=" + getId() + "; attempt=" + getRunAttemptCount()
+                        + "; mode=single_foreground_session");
 
         String email = getInputData().getString(INPUT_EMAIL);
         String encryptedPassword = getInputData().getString(INPUT_ENCRYPTED_PASSWORD);
@@ -253,21 +249,32 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             return Result.failure();
         }
 
-        // Show an ongoing foreground notification immediately, including while
-        // this worker waits behind screenshot cleanup for the shared database lock.
+        // Promote once for the entire scan. Do not append a second Worker after
+        // every 12 files: Android may reject a new foreground-service start when
+        // the app is in background (ForegroundServiceStartNotAllowedException).
         try {
             setForegroundAsync(createForegroundInfo(context)).get();
             AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_FOREGROUND_STARTED",
-                    "work_id=" + getId());
+                    "work_id=" + getId() + "; scope=entire_scan_session");
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_FOREGROUND_INTERRUPTED",
                     "Запуск уведомления прерван; задача будет повторена.");
             return Result.retry();
         } catch (ExecutionException foregroundError) {
+            Throwable cause = foregroundError.getCause() == null
+                    ? foregroundError : foregroundError.getCause();
             AppErrorLog.record("DUPLICATE_AUTO_CLEANUP_FOREGROUND",
-                    "Не удалось показать уведомление фонового поиска дублей",
-                    foregroundError.getCause() == null ? foregroundError : foregroundError.getCause());
+                    "Не удалось показать уведомление фонового поиска дублей", cause);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    && cause instanceof android.app.ForegroundServiceStartNotAllowedException) {
+                setProgressAsync(new Data.Builder()
+                        .putString("stage", "waiting_for_app_foreground")
+                        .build());
+                AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_REQUIRES_FOREGROUND_START",
+                        "Открой приложение и запусти поиск из настроек; Android запретил запуск foreground service из фона.");
+                return Result.failure();
+            }
             return Result.retry();
         }
 
@@ -286,6 +293,7 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             return Result.retry();
         }
 
+        boolean cleanupLockHeld = true;
         MediaIndexDatabase database = new MediaIndexDatabase(context);
         WebDavClient client = new WebDavClient(email, password);
         ExecutorService hashExecutor = Executors.newFixedThreadPool(
@@ -301,107 +309,186 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         WebDavClient.CancellationToken cancellation = new WebDavClient.CancellationToken();
         activeCancellation = cancellation;
 
+        int totalCheckedCandidates = 0;
+        int totalHashed = 0;
+        int totalDeleted = 0;
+        int totalIndexedFiles = 0;
+        int remainingHashCandidates = 0;
+        int remainingDuplicates = 0;
+        int completedBatches = 0;
+
         try {
-            // SHA-256 reads complete remote files and can exceed the normal Worker
-            // execution window. Foreground mode was started before waiting on the
-            // shared cleanup lock, so the user can see that the work is queued/running.
             client.testConnection();
             if (isStopped()) throw new InterruptedIOException("Фоновый поиск дублей остановлен.");
 
-            ArrayList<WebDavClient.MediaFile> allFiles = database.loadAllFiles();
-            HashMap<String, String> hashes = database.loadCachedFileHashes();
-            HashMap<String, String> hashEtags = database.loadCachedFileHashEtags();
-            HashPlan initialPlan = buildHashPlan(allFiles, hashes, hashEtags);
-            int initialVerifiedCopies =
-                    countVerifiedDuplicateCopies(allFiles, hashes, hashEtags);
-            setProgressAsync(new Data.Builder()
-                    .putString("stage", "preparing")
-                    .putInt("checked_candidates", 0)
-                    .putInt("remaining_hash_candidates", initialPlan.pendingCandidates)
-                    .putInt("deleted_to_trash", 0)
-                    .putInt("remaining_verified_copies", initialVerifiedCopies)
-                    .putInt("total_indexed_files", allFiles.size())
-                    .build());
-
-            HashSummary hashSummary = hashCandidates(
-                    client, database, hashExecutor, cancellation,
-                    initialPlan.nextBatch, initialPlan.pendingCandidates);
-
-            // Reload after the bounded hash batch. Do not delete based on stale in-memory groups.
-            allFiles = database.loadAllFiles();
-            hashes = database.loadCachedFileHashes();
-            hashEtags = database.loadCachedFileHashEtags();
-
-            DeleteSummary deleteSummary = deleteVerifiedDuplicates(
-                    client, database, allFiles, hashes, hashEtags, cancellation);
-
-            boolean catalogChanged = hashSummary.hasChanges()
-                    || deleteSummary.deleted > 0
-                    || deleteSummary.missing > 0;
-            long pendingCatalogEvents = database.getSharedCatalogPendingEventCount();
-            if (catalogChanged || pendingCatalogEvents > 0L) {
-                try {
-                    SharedCatalogSync.Result sync = SharedCatalogSync.sync(client, database);
-                    AppErrorLog.note("DUPLICATE_AUTO_CATALOG_SYNC",
-                            "published=" + sync.published + "; pulled=" + sync.pulled
-                                    + "; applied=" + sync.applied);
-                } catch (Exception syncError) {
-                    AppErrorLog.record("DUPLICATE_AUTO_CATALOG_SYNC",
-                            "Не удалось опубликовать изменения общего каталога", syncError);
+            while (true) {
+                if (isStopped() || cancellation.isCancelled()) {
+                    throw new InterruptedIOException("Фоновый поиск дублей остановлен.");
                 }
+
+                ArrayList<WebDavClient.MediaFile> allFiles = database.loadAllFiles();
+                HashMap<String, String> hashes = database.loadCachedFileHashes();
+                HashMap<String, String> hashEtags = database.loadCachedFileHashEtags();
+                HashPlan currentPlan = buildHashPlan(allFiles, hashes, hashEtags);
+                totalIndexedFiles = allFiles.size();
+                remainingHashCandidates = currentPlan.pendingCandidates;
+                remainingDuplicates = countVerifiedDuplicateCopies(allFiles, hashes, hashEtags);
+
+                if (completedBatches == 0) {
+                    setProgressAsync(new Data.Builder()
+                            .putString("stage", "preparing")
+                            .putInt("checked_candidates", 0)
+                            .putInt("remaining_hash_candidates", remainingHashCandidates)
+                            .putInt("deleted_to_trash", 0)
+                            .putInt("remaining_verified_copies", remainingDuplicates)
+                            .putInt("total_indexed_files", totalIndexedFiles)
+                            .putInt("completed_batches", 0)
+                            .build());
+                }
+
+                if (currentPlan.nextBatch.isEmpty() && remainingDuplicates == 0) {
+                    break;
+                }
+
+                HashSummary hashSummary = hashCandidates(
+                        client, database, hashExecutor, cancellation,
+                        currentPlan.nextBatch, currentPlan.pendingCandidates,
+                        totalCheckedCandidates);
+
+                // Re-read persisted state after hashing; deletion never uses a stale plan.
+                allFiles = database.loadAllFiles();
+                hashes = database.loadCachedFileHashes();
+                hashEtags = database.loadCachedFileHashEtags();
+                DeleteSummary deleteSummary = deleteVerifiedDuplicates(
+                        client, database, allFiles, hashes, hashEtags, cancellation);
+
+                boolean catalogChanged = hashSummary.hasChanges()
+                        || deleteSummary.deleted > 0
+                        || deleteSummary.missing > 0;
+                long pendingCatalogEvents = database.getSharedCatalogPendingEventCount();
+                if (catalogChanged || pendingCatalogEvents > 0L) {
+                    try {
+                        SharedCatalogSync.Result sync = SharedCatalogSync.sync(client, database);
+                        AppErrorLog.note("DUPLICATE_AUTO_CATALOG_SYNC",
+                                "published=" + sync.published + "; pulled=" + sync.pulled
+                                        + "; applied=" + sync.applied);
+                    } catch (Exception syncError) {
+                        AppErrorLog.record("DUPLICATE_AUTO_CATALOG_SYNC",
+                                "Не удалось опубликовать изменения общего каталога", syncError);
+                    }
+                }
+
+                // Rebuild the plan from SQLite after every bounded hash/delete batch.
+                allFiles = database.loadAllFiles();
+                hashes = database.loadCachedFileHashes();
+                hashEtags = database.loadCachedFileHashEtags();
+                HashPlan remainingPlan = buildHashPlan(allFiles, hashes, hashEtags);
+                remainingHashCandidates = remainingPlan.pendingCandidates;
+                remainingDuplicates = countVerifiedDuplicateCopies(allFiles, hashes, hashEtags);
+                totalIndexedFiles = allFiles.size();
+
+                int checkedThisBatch = hashSummary.hashed + hashSummary.refreshed
+                        + hashSummary.missing + hashSummary.unverifiable;
+                totalCheckedCandidates += checkedThisBatch;
+                totalHashed += hashSummary.hashed;
+                totalDeleted += deleteSummary.deleted;
+                completedBatches++;
+
+                boolean hasMoreWork = !remainingPlan.nextBatch.isEmpty() || remainingDuplicates > 0;
+                String stage = !remainingPlan.nextBatch.isEmpty() ? "hashing"
+                        : (remainingDuplicates > 0 ? "deleting" : "completed");
+                setProgressAsync(new Data.Builder()
+                        .putString("stage", stage)
+                        .putInt("checked_candidates", totalCheckedCandidates)
+                        .putInt("hashed", totalHashed)
+                        .putInt("deleted_to_trash", totalDeleted)
+                        .putInt("remaining_hash_candidates", remainingHashCandidates)
+                        .putInt("remaining_verified_copies", remainingDuplicates)
+                        .putInt("total_indexed_files", totalIndexedFiles)
+                        .putInt("completed_batches", completedBatches)
+                        .build());
+
+                AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_BATCH",
+                        "batch=" + completedBatches
+                                + "; hashed=" + hashSummary.hashed
+                                + "; checked=" + checkedThisBatch
+                                + "; unverifiable_without_strong_etag=" + hashSummary.unverifiable
+                                + "; refreshed_remote_versions=" + hashSummary.refreshed
+                                + "; missing_during_hash=" + hashSummary.missing
+                                + "; deleted_to_trash=" + deleteSummary.deleted
+                                + "; refreshed_before_delete=" + deleteSummary.refreshed
+                                + "; missing_before_delete=" + deleteSummary.missing
+                                + "; checked_total=" + totalCheckedCandidates
+                                + "; remaining_hash_candidates=" + remainingHashCandidates
+                                + "; remaining_verified_copies=" + remainingDuplicates);
+
+                if (!hasMoreWork) break;
+
+                boolean madeProgress = hashSummary.hasChanges()
+                        || deleteSummary.deleted > 0
+                        || deleteSummary.refreshed > 0
+                        || deleteSummary.missing > 0;
+                if (!madeProgress) {
+                    AppErrorLog.recordMessage("DUPLICATE_AUTO_CLEANUP_STALLED",
+                            "Фоновый поиск дублей",
+                            "Остались кандидаты или подтверждённые копии, но последняя партия не изменила состояние. Автоматический цикл остановлен для предотвращения бесконечного повтора.");
+                    setProgressAsync(new Data.Builder()
+                            .putString("stage", "stalled")
+                            .putInt("checked_candidates", totalCheckedCandidates)
+                            .putInt("deleted_to_trash", totalDeleted)
+                            .putInt("remaining_hash_candidates", remainingHashCandidates)
+                            .putInt("remaining_verified_copies", remainingDuplicates)
+                            .putInt("total_indexed_files", totalIndexedFiles)
+                            .putInt("completed_batches", completedBatches)
+                            .build());
+                    return Result.failure();
+                }
+
+                // Yield the shared cleanup lock between batches so screenshot
+                // classification can make progress too. This same Worker keeps
+                // its foreground service; no new foreground-service start occurs.
+                MediaCleanupLock.release();
+                cleanupLockHeld = false;
+                setProgressAsync(new Data.Builder()
+                        .putString("stage", "waiting_for_cleanup_queue")
+                        .putInt("checked_candidates", totalCheckedCandidates)
+                        .putInt("deleted_to_trash", totalDeleted)
+                        .putInt("remaining_hash_candidates", remainingHashCandidates)
+                        .putInt("remaining_verified_copies", remainingDuplicates)
+                        .putInt("total_indexed_files", totalIndexedFiles)
+                        .putInt("completed_batches", completedBatches)
+                        .build());
+
+                boolean reacquired = false;
+                while (!reacquired && !isStopped()) {
+                    // Give any already-enqueued screenshot worker a chance to acquire
+                    // the fair semaphore before this long-running scan takes it again.
+                    Thread.sleep(1000L);
+                    reacquired = MediaCleanupLock.tryAcquire(5L, TimeUnit.SECONDS);
+                }
+                if (!reacquired) {
+                    throw new InterruptedIOException(
+                            "Поиск дублей остановлен во время ожидания очереди очистки.");
+                }
+                cleanupLockHeld = true;
+                client.testConnection();
             }
 
-            // Rebuild the plan from persisted DB state before deciding whether to continue.
-            allFiles = database.loadAllFiles();
-            hashes = database.loadCachedFileHashes();
-            hashEtags = database.loadCachedFileHashEtags();
-            HashPlan remainingPlan = buildHashPlan(allFiles, hashes, hashEtags);
-            int remainingDuplicates = countVerifiedDuplicateCopies(allFiles, hashes, hashEtags);
-
-            int checkedCandidates = hashSummary.hashed + hashSummary.refreshed
-                    + hashSummary.missing + hashSummary.unverifiable;
-            boolean hasMoreWork = !remainingPlan.nextBatch.isEmpty() || remainingDuplicates > 0;
-            setProgressAsync(new Data.Builder()
-                    .putString("stage", hasMoreWork ? "batch_finished" : "completed")
-                    .putInt("checked_candidates", checkedCandidates)
-                    .putInt("hashed", hashSummary.hashed)
-                    .putInt("deleted_to_trash", deleteSummary.deleted)
-                    .putInt("remaining_hash_candidates", remainingPlan.pendingCandidates)
-                    .putInt("remaining_verified_copies", remainingDuplicates)
-                    .putInt("total_indexed_files", allFiles.size())
-                    .build());
-
-            AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_BATCH",
-                    "hashed=" + hashSummary.hashed
-                            + "; unverifiable_without_strong_etag=" + hashSummary.unverifiable
-                            + "; refreshed_remote_versions=" + hashSummary.refreshed
-                            + "; missing_during_hash=" + hashSummary.missing
-                            + "; deleted_to_trash=" + deleteSummary.deleted
-                            + "; refreshed_before_delete=" + deleteSummary.refreshed
-                            + "; missing_before_delete=" + deleteSummary.missing
-                            + "; remaining_hash_candidates=" + remainingPlan.pendingCandidates
-                            + "; remaining_verified_copies=" + remainingDuplicates);
-
-            if (!remainingPlan.nextBatch.isEmpty() || remainingDuplicates > 0) {
-                WorkManager.getInstance(context).enqueueUniqueWork(
-                        UNIQUE_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE,
-                        buildRequest(getInputData(), DuplicateNetworkPolicy.requiredNetworkType(
-                        DuplicateNetworkPolicy.isMobileNetworkAllowed(context))));
-                AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_CONTINUED",
-                        "Следующая фоновая партия поставлена в очередь.");
-            } else {
-                AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_COMPLETE",
-                        "Все доступные группы одного размера проверены. "
-                                + "Точные дополнительные копии перемещены в корзину; "
-                                + "версии без надёжного ETag оставлены без удаления.");
-            }
+            AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_COMPLETE",
+                    "Проверка всех доступных групп завершена. checked=" + totalCheckedCandidates
+                            + "; hashed=" + totalHashed
+                            + "; deleted_to_trash=" + totalDeleted
+                            + "; indexed_files=" + totalIndexedFiles
+                            + "; batches=" + completedBatches
+                            + "; versions without strong ETag were not deleted.");
             Data output = new Data.Builder()
-                    .putInt("checked_candidates", checkedCandidates)
-                    .putInt("hashed", hashSummary.hashed)
-                    .putInt("deleted_to_trash", deleteSummary.deleted)
-                    .putInt("remaining_hash_candidates", remainingPlan.pendingCandidates)
+                    .putInt("checked_candidates", totalCheckedCandidates)
+                    .putInt("hashed", totalHashed)
+                    .putInt("deleted_to_trash", totalDeleted)
+                    .putInt("remaining_hash_candidates", remainingHashCandidates)
                     .putInt("remaining_verified_copies", remainingDuplicates)
-                    .putInt("total_indexed_files", allFiles.size())
+                    .putInt("total_indexed_files", totalIndexedFiles)
+                    .putInt("completed_batches", completedBatches)
                     .build();
             return Result.success(output);
         } catch (IOException error) {
@@ -429,7 +516,7 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             try {
                 database.close();
             } finally {
-                MediaCleanupLock.release();
+                if (cleanupLockHeld) MediaCleanupLock.release();
             }
         }
     }
@@ -505,7 +592,8 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             ExecutorService executor,
             WebDavClient.CancellationToken cancellation,
             List<WebDavClient.MediaFile> candidates,
-            int totalPendingCandidates)
+            int totalPendingCandidates,
+            int checkedBeforeThisBatch)
             throws IOException, InterruptedException {
         HashSummary summary = new HashSummary();
         if (candidates == null || candidates.isEmpty()) return summary;
@@ -563,7 +651,7 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             completed++;
             setProgressAsync(new Data.Builder()
                     .putString("stage", "hashing")
-                    .putInt("checked_candidates", completed)
+                    .putInt("checked_candidates", checkedBeforeThisBatch + completed)
                     .putInt("hashed_in_batch", completed)
                     .putInt("batch_size", candidates.size())
                     .putInt("remaining_hash_candidates",

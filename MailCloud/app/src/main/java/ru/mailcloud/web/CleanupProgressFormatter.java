@@ -33,6 +33,10 @@ final class CleanupProgressFormatter {
         if ("classifying".equals(stage)) return "Определение скриншотов по метаданным";
         if ("classifying_and_deleting".equals(stage)) return "Проверка и безопасная очистка";
         if ("batch_finished".equals(stage)) return "Партия завершена; готовится следующая";
+        if ("deleting".equals(stage)) return "Проверка и перемещение подтверждённых копий";
+        if ("waiting_for_cleanup_queue".equals(stage)) return "Ожидает очереди очистки скриншотов";
+        if ("waiting_for_app_foreground".equals(stage)) return "Ожидает запуска из открытого приложения";
+        if ("stalled".equals(stage)) return "Остановлено: нет прогресса";
         if ("completed".equals(stage)) return "Завершение";
         return stage;
     }
