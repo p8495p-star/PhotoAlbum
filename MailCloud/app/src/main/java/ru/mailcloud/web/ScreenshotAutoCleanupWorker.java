@@ -117,6 +117,21 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
             return Result.failure();
         }
 
+        boolean cleanupLockAcquired;
+        try {
+            cleanupLockAcquired = MediaCleanupLock.tryAcquire(30L, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            AppErrorLog.note("CLEANUP_LOCK_INTERRUPTED",
+                    "Ожидание очереди фоновой очистки прервано; задача будет повторена.");
+            return Result.retry();
+        }
+        if (!cleanupLockAcquired) {
+            AppErrorLog.note("CLEANUP_LOCK_DEFERRED",
+                    "Другой очиститель ещё работает; задача перенесена без параллельной обработки.");
+            return Result.retry();
+        }
+
         MediaIndexDatabase database = new MediaIndexDatabase(context);
         WebDavClient client = new WebDavClient(email, password);
         ExecutorService metadataExecutor = Executors.newFixedThreadPool(
@@ -248,7 +263,8 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
         } catch (Exception error) {
             AppErrorLog.record("SCREENSHOT_AUTO_CLEANUP",
                     "Фоновая очистка скриншотов", error);
-            return Result.failure();
+            return CleanupRetryPolicy.isTransientDatabaseFailure(error)
+                    ? Result.retry() : Result.failure();
         } finally {
             try {
                 flushScreenshotEvents(database, sharedResults);
@@ -259,7 +275,11 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
             cancellation.cancel();
             activeCancellation = null;
             metadataExecutor.shutdownNow();
-            database.close();
+            try {
+                database.close();
+            } finally {
+                MediaCleanupLock.release();
+            }
         }
     }
 

@@ -190,6 +190,21 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             return Result.failure();
         }
 
+        boolean cleanupLockAcquired;
+        try {
+            cleanupLockAcquired = MediaCleanupLock.tryAcquire(30L, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            AppErrorLog.note("CLEANUP_LOCK_INTERRUPTED",
+                    "Ожидание очереди фоновой очистки прервано; задача будет повторена.");
+            return Result.retry();
+        }
+        if (!cleanupLockAcquired) {
+            AppErrorLog.note("CLEANUP_LOCK_DEFERRED",
+                    "Другой очиститель ещё работает; задача перенесена без параллельной обработки.");
+            return Result.retry();
+        }
+
         MediaIndexDatabase database = new MediaIndexDatabase(context);
         WebDavClient client = new WebDavClient(email, password);
         ExecutorService hashExecutor = Executors.newFixedThreadPool(
@@ -300,7 +315,8 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         } catch (Exception error) {
             AppErrorLog.record("DUPLICATE_AUTO_CLEANUP",
                     "Фоновый поиск и удаление дублей", error);
-            return Result.failure();
+            return CleanupRetryPolicy.isTransientDatabaseFailure(error)
+                    ? Result.retry() : Result.failure();
         } finally {
             try {
                 cancellation.cancel();
@@ -309,7 +325,11 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             }
             activeCancellation = null;
             hashExecutor.shutdownNow();
-            database.close();
+            try {
+                database.close();
+            } finally {
+                MediaCleanupLock.release();
+            }
         }
     }
 
