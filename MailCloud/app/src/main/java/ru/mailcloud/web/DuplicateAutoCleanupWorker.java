@@ -200,12 +200,15 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         if (running) {
             // Keep the active batch alive, but replace any already-appended child
             // request so it cannot retain the previous network constraint.
+            Data replacementInput = new Data.Builder()
+                    .putString(INPUT_EMAIL, email.trim())
+                    .putString(INPUT_ENCRYPTED_PASSWORD, encryptedPassword)
+                    .build();
             for (WorkInfo pending : queued) {
-                Data pendingInput = pending.getInputData();
                 manager.cancelWorkById(pending.getId()).getResult()
                         .get(15L, TimeUnit.SECONDS);
                 manager.enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE,
-                        buildRequest(pendingInput, requiredNetwork));
+                        buildRequest(replacementInput, requiredNetwork));
             }
             AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_NETWORK_POLICY_DEFERRED",
                     "Работающая партия не прервана; ожидающая следующая партия использует "
