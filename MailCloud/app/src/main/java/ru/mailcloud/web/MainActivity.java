@@ -149,6 +149,8 @@ public class MainActivity extends Activity {
     private static final int AUTO_UPLOAD_TREE_REQUEST = 9303;
     private static final int ERROR_LOG_EXPORT_REQUEST = 9304;
     private static final int CRASH_LOG_EXPORT_REQUEST = 9305;
+    private static final int DUPLICATE_NOTIFICATION_PERMISSION_REQUEST = 9306;
+    private boolean pendingDuplicateSearchPermission;
 
     private static final class DuplicateGroup {
         final long size;
@@ -5759,10 +5761,58 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private boolean hasDuplicateNotificationPermission() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return true;
+        return checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean areAppNotificationsEnabled() {
+        return androidx.core.app.NotificationManagerCompat.from(this).areNotificationsEnabled();
+    }
+
+    private void openAppNotificationSettings() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+            intent.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+            startActivity(intent);
+        } catch (Exception exception) {
+            AppErrorLog.record("DUPLICATE_NOTIFICATION_SETTINGS",
+                    "Открытие настроек уведомлений", exception);
+            Toast.makeText(this,
+                    "Открой настройки Android → Приложения → MailCloud Mobile → Уведомления.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
     private void startDuplicateSearch() {
         if (client == null || email == null || email.trim().isEmpty()) {
             Toast.makeText(this, "Сначала подключись к облаку Mail.ru.",
                     Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!hasDuplicateNotificationPermission()) {
+            pendingDuplicateSearchPermission = true;
+            new AlertDialog.Builder(this)
+                    .setTitle("Разрешить уведомления о поиске дублей")
+                    .setMessage("Android скрывает уведомления фоновой очистки, пока не разрешено их показывать. Разреши уведомления, чтобы видеть ход проверки в шторке.")
+                    .setNegativeButton("Не сейчас", (dialog, which) ->
+                            pendingDuplicateSearchPermission = false)
+                    .setPositiveButton("Разрешить", (dialog, which) ->
+                            requestPermissions(
+                                    new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
+                                    DUPLICATE_NOTIFICATION_PERMISSION_REQUEST))
+                    .show();
+            return;
+        }
+        if (!areAppNotificationsEnabled()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Уведомления MailCloud выключены")
+                    .setMessage("Включи уведомления приложения в настройках Android, чтобы видеть ход фонового поиска дублей.")
+                    .setNegativeButton("Отмена", null)
+                    .setPositiveButton("Открыть настройки",
+                            (dialog, which) -> openAppNotificationSettings())
+                    .show();
             return;
         }
         if (!scheduleAutomaticDuplicateCleanup()) {
@@ -6731,6 +6781,30 @@ public class MainActivity extends Activity {
             Toast.makeText(this,
                     "Не удалось открыть установщик: " + exception.getMessage(),
                     Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(
+            int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != DUPLICATE_NOTIFICATION_PERMISSION_REQUEST) return;
+
+        boolean shouldStartSearch = pendingDuplicateSearchPermission;
+        pendingDuplicateSearchPermission = false;
+        boolean granted = grantResults != null && grantResults.length > 0
+                && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (!shouldStartSearch) return;
+        if (granted) {
+            startDuplicateSearch();
+        } else {
+            new AlertDialog.Builder(this)
+                    .setTitle("Уведомления не разрешены")
+                    .setMessage("Поиск можно видеть в шторке только после разрешения уведомлений MailCloud. Включи их в настройках Android.")
+                    .setNegativeButton("Позже", null)
+                    .setPositiveButton("Открыть настройки",
+                            (dialog, which) -> openAppNotificationSettings())
+                    .show();
         }
     }
 

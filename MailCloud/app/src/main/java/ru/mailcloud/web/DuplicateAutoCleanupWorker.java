@@ -161,6 +161,8 @@ public final class DuplicateAutoCleanupWorker extends Worker {
                 .build();
         WorkManager.getInstance(context.getApplicationContext()).enqueueUniqueWork(
                 UNIQUE_WORK_NAME, ExistingWorkPolicy.KEEP, buildRequest(input));
+        AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_ENQUEUED",
+                "unique_work=" + UNIQUE_WORK_NAME + "; required_network=UNMETERED");
     }
 
     private static OneTimeWorkRequest buildRequest(Data input) {
@@ -179,6 +181,8 @@ public final class DuplicateAutoCleanupWorker extends Worker {
     public Result doWork() {
         Context context = getApplicationContext();
         AppErrorLog.initialize(context);
+        AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_WORKER_STARTED",
+                "work_id=" + getId() + "; attempt=" + getRunAttemptCount());
 
         String email = getInputData().getString(INPUT_EMAIL);
         String encryptedPassword = getInputData().getString(INPUT_ENCRYPTED_PASSWORD);
@@ -188,6 +192,24 @@ public final class DuplicateAutoCleanupWorker extends Worker {
                     "Фоновый поиск дублей",
                     "Не удалось прочитать сохранённые зашифрованные учётные данные.");
             return Result.failure();
+        }
+
+        // Show an ongoing foreground notification immediately, including while
+        // this worker waits behind screenshot cleanup for the shared database lock.
+        try {
+            setForegroundAsync(createForegroundInfo(context)).get();
+            AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_FOREGROUND_STARTED",
+                    "work_id=" + getId());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_FOREGROUND_INTERRUPTED",
+                    "Запуск уведомления прерван; задача будет повторена.");
+            return Result.retry();
+        } catch (ExecutionException foregroundError) {
+            AppErrorLog.record("DUPLICATE_AUTO_CLEANUP_FOREGROUND",
+                    "Не удалось показать уведомление фонового поиска дублей",
+                    foregroundError.getCause() == null ? foregroundError : foregroundError.getCause());
+            return Result.retry();
         }
 
         boolean cleanupLockAcquired;
@@ -222,14 +244,8 @@ public final class DuplicateAutoCleanupWorker extends Worker {
 
         try {
             // SHA-256 reads complete remote files and can exceed the normal Worker
-            // execution window. Run as a visible long-running data-sync worker.
-            try {
-                setForegroundAsync(createForegroundInfo(context)).get();
-            } catch (ExecutionException foregroundError) {
-                throw new IOException("Не удалось запустить длительную фоновую проверку дублей.",
-                        foregroundError.getCause() == null
-                                ? foregroundError : foregroundError.getCause());
-            }
+            // execution window. Foreground mode was started before waiting on the
+            // shared cleanup lock, so the user can see that the work is queued/running.
             client.testConnection();
             if (isStopped()) throw new InterruptedIOException("Фоновый поиск дублей остановлен.");
 
