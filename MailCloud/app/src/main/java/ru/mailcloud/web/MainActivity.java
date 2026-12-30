@@ -4977,7 +4977,7 @@ public class MainActivity extends Activity {
         StringBuilder result = new StringBuilder(320);
         result.append("Состояние: ").append(stateLabel);
         if (duplicate) {
-            result.append("\\nСеть: ").append(DuplicateNetworkPolicy.statusLabel(allowMobileNetwork));
+            result.append("\nСеть: ").append(DuplicateNetworkPolicy.statusLabel(allowMobileNetwork));
         }
         if (stage != null && state == WorkInfo.State.RUNNING) {
             result.append("\nЭтап: ").append(CleanupProgressFormatter.stageLabel(stage));
@@ -5009,8 +5009,10 @@ public class MainActivity extends Activity {
             result.append("\nПеремещено в корзину: ").append(deleted);
         }
 
-        if (state == WorkInfo.State.ENQUEUED && duplicate) {
-            result.append("\nПримечание: поиск дублей ожидает Wi-Fi без тарификации.");
+        if (state == WorkInfo.State.ENQUEUED && duplicate && !allowMobileNetwork) {
+            result.append("\nПримечание: поиск дублей ждёт Wi-Fi без тарификации.");
+        } else if (state == WorkInfo.State.ENQUEUED && duplicate) {
+            result.append("\nПримечание: мобильная сеть разрешена; задача ждёт подключения или очереди.");
         }
         if (state == WorkInfo.State.FAILED) {
             result.append("\nПодробности: Настройки → Ошибки — скачать журнал.");

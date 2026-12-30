@@ -39,7 +39,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Persistent, metered-network-safe duplicate detection and cleanup.
+ * Persistent duplicate detection and cleanup with a configurable network policy.
  *
  * Hashes are calculated in bounded batches and cached together with the strong
  * ETag observed before and after the download. Only extra copies whose current
@@ -183,30 +183,42 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         List<WorkInfo> infos = manager.getWorkInfosForUniqueWork(UNIQUE_WORK_NAME)
                 .get(15L, TimeUnit.SECONDS);
         boolean running = false;
-        boolean queued = false;
+        ArrayList<WorkInfo> queued = new ArrayList<>();
         if (infos != null) {
             for (WorkInfo info : infos) {
                 if (info == null) continue;
                 if (info.getState() == WorkInfo.State.RUNNING) running = true;
                 if (info.getState() == WorkInfo.State.ENQUEUED
-                        || info.getState() == WorkInfo.State.BLOCKED) queued = true;
+                        || info.getState() == WorkInfo.State.BLOCKED) {
+                    queued.add(info);
+                }
             }
         }
 
+        NetworkType requiredNetwork = DuplicateNetworkPolicy.requiredNetworkType(
+                DuplicateNetworkPolicy.isMobileNetworkAllowed(context));
         if (running) {
+            // Keep the active batch alive, but replace any already-appended child
+            // request so it cannot retain the previous network constraint.
+            for (WorkInfo pending : queued) {
+                Data pendingInput = pending.getInputData();
+                manager.cancelWorkById(pending.getId()).getResult()
+                        .get(15L, TimeUnit.SECONDS);
+                manager.enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE,
+                        buildRequest(pendingInput, requiredNetwork));
+            }
             AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_NETWORK_POLICY_DEFERRED",
-                    "Текущая партия продолжит работу; следующие партии используют новую сеть.");
+                    "Работающая партия не прервана; ожидающая следующая партия использует "
+                            + requiredNetwork.name() + ".");
             return;
         }
 
-        if (queued) {
+        if (!queued.isEmpty()) {
             manager.cancelUniqueWork(UNIQUE_WORK_NAME).getResult()
                     .get(15L, TimeUnit.SECONDS);
             enqueue(context, email, encryptedPassword);
             AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_NETWORK_POLICY_APPLIED",
-                    "Ожидающая задача пересоздана с сетевым условием "
-                            + DuplicateNetworkPolicy.requiredNetworkType(
-                                    DuplicateNetworkPolicy.isMobileNetworkAllowed(context)));
+                    "Ожидающая задача пересоздана с сетевым условием " + requiredNetwork.name());
         }
     }
 
