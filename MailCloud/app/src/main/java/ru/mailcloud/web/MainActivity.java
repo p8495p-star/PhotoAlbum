@@ -5021,6 +5021,8 @@ public class MainActivity extends Activity {
                 result.append("\nОткрой приложение и запусти поиск повторно: Android запретил запуск фонового сервиса.");
             } else if ("stalled".equals(failedStage)) {
                 result.append("\nПроверь журнал ошибок; автоматическое повторение остановлено.");
+            } else if ("network_unavailable".equals(failedStage)) {
+                result.append("\nСвязь с Mail.ru не восстановилась после нескольких попыток. Проверь интернет и запусти поиск из открытого приложения.");
             }
         } else if (state == WorkInfo.State.CANCELLED) {
             result.append("\nЗадача остановлена Android или пользователем.");

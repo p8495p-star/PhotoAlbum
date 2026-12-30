@@ -35,6 +35,9 @@ final class CleanupProgressFormatter {
         if ("batch_finished".equals(stage)) return "Партия завершена; готовится следующая";
         if ("deleting".equals(stage)) return "Проверка и перемещение подтверждённых копий";
         if ("waiting_for_cleanup_queue".equals(stage)) return "Ожидает очереди очистки скриншотов";
+        if ("waiting_for_network_retry".equals(stage)) return "Ожидает восстановления соединения с Mail.ru";
+        if ("network_unavailable".equals(stage)) return "Не удалось восстановить соединение с Mail.ru";
+        if ("interrupted".equals(stage)) return "Остановлено";
         if ("waiting_for_app_foreground".equals(stage)) return "Ожидает запуска из открытого приложения";
         if ("stalled".equals(stage)) return "Остановлено: нет прогресса";
         if ("completed".equals(stage)) return "Завершение";

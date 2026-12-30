@@ -275,22 +275,34 @@ public final class DuplicateAutoCleanupWorker extends Worker {
                         "Открой приложение и запусти поиск из настроек; Android запретил запуск foreground service из фона.");
                 return Result.failure();
             }
-            return Result.retry();
+            return Result.failure();
         }
 
-        boolean cleanupLockAcquired;
+        boolean cleanupLockAcquired = false;
         try {
-            cleanupLockAcquired = MediaCleanupLock.tryAcquire(30L, TimeUnit.SECONDS);
+            while (!cleanupLockAcquired && !isStopped()) {
+                cleanupLockAcquired = MediaCleanupLock.tryAcquire(5L, TimeUnit.SECONDS);
+                if (!cleanupLockAcquired) {
+                    setProgressAsync(new Data.Builder()
+                            .putString("stage", "waiting_for_cleanup_queue")
+                            .putInt("checked_candidates", 0)
+                            .putInt("deleted_to_trash", 0)
+                            .build());
+                    Thread.sleep(1000L);
+                }
+            }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             AppErrorLog.note("CLEANUP_LOCK_INTERRUPTED",
-                    "Ожидание очереди фоновой очистки прервано; задача будет повторена.");
-            return Result.retry();
+                    "Ожидание очереди фоновой очистки было прервано.");
+            setProgressAsync(new Data.Builder().putString("stage", "interrupted").build());
+            return Result.failure();
         }
-        if (!cleanupLockAcquired) {
-            AppErrorLog.note("CLEANUP_LOCK_DEFERRED",
-                    "Другой очиститель ещё работает; задача перенесена без параллельной обработки.");
-            return Result.retry();
+        if (!cleanupLockAcquired || isStopped()) {
+            AppErrorLog.note("CLEANUP_LOCK_STOPPED",
+                    "Поиск дублей остановлен до получения общей блокировки.");
+            setProgressAsync(new Data.Builder().putString("stage", "interrupted").build());
+            return Result.failure();
         }
 
         boolean cleanupLockHeld = true;
@@ -316,17 +328,17 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         int remainingHashCandidates = 0;
         int remainingDuplicates = 0;
         int completedBatches = 0;
+        int consecutiveNetworkFailures = 0;
 
         try {
-            client.testConnection();
-            if (isStopped()) throw new InterruptedIOException("Фоновый поиск дублей остановлен.");
-
             while (true) {
-                if (isStopped() || cancellation.isCancelled()) {
-                    throw new InterruptedIOException("Фоновый поиск дублей остановлен.");
-                }
+                try {
+                    if (isStopped() || cancellation.isCancelled()) {
+                        throw new InterruptedIOException("Фоновый поиск дублей остановлен.");
+                    }
+                    client.testConnection();
 
-                ArrayList<WebDavClient.MediaFile> allFiles = database.loadAllFiles();
+                    ArrayList<WebDavClient.MediaFile> allFiles = database.loadAllFiles();
                 HashMap<String, String> hashes = database.loadCachedFileHashes();
                 HashMap<String, String> hashEtags = database.loadCachedFileHashEtags();
                 HashPlan currentPlan = buildHashPlan(allFiles, hashes, hashEtags);
@@ -422,6 +434,7 @@ public final class DuplicateAutoCleanupWorker extends Worker {
                                 + "; remaining_hash_candidates=" + remainingHashCandidates
                                 + "; remaining_verified_copies=" + remainingDuplicates);
 
+                consecutiveNetworkFailures = 0;
                 if (!hasMoreWork) break;
 
                 boolean madeProgress = hashSummary.hasChanges()
@@ -471,7 +484,83 @@ public final class DuplicateAutoCleanupWorker extends Worker {
                             "Поиск дублей остановлен во время ожидания очереди очистки.");
                 }
                 cleanupLockHeld = true;
-                client.testConnection();
+                } catch (IOException networkError) {
+                    if (isStopped()) {
+                        throw new InterruptedIOException("Фоновый поиск дублей остановлен.");
+                    }
+                    if (isAuthenticationFailure(networkError)
+                            || !NetworkRetryPolicy.isTransientNetworkFailure(networkError)) {
+                        throw networkError;
+                    }
+
+                    consecutiveNetworkFailures++;
+                    if (consecutiveNetworkFailures > NetworkRetryPolicy.MAX_CONSECUTIVE_FAILURES) {
+                        setProgressAsync(new Data.Builder()
+                                .putString("stage", "network_unavailable")
+                                .putInt("checked_candidates", totalCheckedCandidates)
+                                .putInt("deleted_to_trash", totalDeleted)
+                                .putInt("remaining_hash_candidates", remainingHashCandidates)
+                                .putInt("remaining_verified_copies", remainingDuplicates)
+                                .putInt("total_indexed_files", totalIndexedFiles)
+                                .putInt("completed_batches", completedBatches)
+                                .putInt("network_retry_count", consecutiveNetworkFailures)
+                                .build());
+                        AppErrorLog.record("DUPLICATE_AUTO_CLEANUP_NETWORK_RETRY_LIMIT",
+                                "Связь с Mail.ru не восстановилась",
+                                networkError);
+                        return Result.failure();
+                    }
+
+                    long delayMillis = NetworkRetryPolicy.retryDelayMillis(
+                            consecutiveNetworkFailures);
+                    cancellation.cancel();
+                    cancellation = new WebDavClient.CancellationToken();
+                    activeCancellation = cancellation;
+
+                    if (cleanupLockHeld) {
+                        MediaCleanupLock.release();
+                        cleanupLockHeld = false;
+                    }
+
+                    setProgressAsync(new Data.Builder()
+                            .putString("stage", "waiting_for_network_retry")
+                            .putInt("checked_candidates", totalCheckedCandidates)
+                            .putInt("deleted_to_trash", totalDeleted)
+                            .putInt("remaining_hash_candidates", remainingHashCandidates)
+                            .putInt("remaining_verified_copies", remainingDuplicates)
+                            .putInt("total_indexed_files", totalIndexedFiles)
+                            .putInt("completed_batches", completedBatches)
+                            .putInt("network_retry_count", consecutiveNetworkFailures)
+                            .putLong("network_retry_delay_ms", delayMillis)
+                            .build());
+                    AppErrorLog.record("DUPLICATE_AUTO_CLEANUP_NETWORK_RETRY",
+                            "Временная ошибка сети; повтор выполняется в том же foreground-сеансе через "
+                                    + delayMillis + " мс. Проверенные SHA-256 сохранены.",
+                            networkError);
+
+                    Thread.sleep(delayMillis);
+                    boolean reacquired = false;
+                    while (!reacquired && !isStopped()) {
+                        reacquired = MediaCleanupLock.tryAcquire(5L, TimeUnit.SECONDS);
+                        if (!reacquired) {
+                            setProgressAsync(new Data.Builder()
+                                    .putString("stage", "waiting_for_cleanup_queue")
+                                    .putInt("checked_candidates", totalCheckedCandidates)
+                                    .putInt("deleted_to_trash", totalDeleted)
+                                    .putInt("remaining_hash_candidates", remainingHashCandidates)
+                                    .putInt("remaining_verified_copies", remainingDuplicates)
+                                    .putInt("total_indexed_files", totalIndexedFiles)
+                                    .putInt("completed_batches", completedBatches)
+                                    .build());
+                            Thread.sleep(1000L);
+                        }
+                    }
+                    if (!reacquired) {
+                        throw new InterruptedIOException(
+                                "Поиск дублей остановлен во время ожидания восстановления сети.");
+                    }
+                    cleanupLockHeld = true;
+                }
             }
 
             AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_COMPLETE",
@@ -494,17 +583,30 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         } catch (IOException error) {
             AppErrorLog.record("DUPLICATE_AUTO_CLEANUP_IO",
                     "Фоновый поиск и удаление дублей", error);
-            return isAuthenticationFailure(error) ? Result.failure() : Result.retry();
+            setProgressAsync(new Data.Builder()
+                    .putString("stage", "network_unavailable")
+                    .putInt("checked_candidates", totalCheckedCandidates)
+                    .putInt("deleted_to_trash", totalDeleted)
+                    .putInt("remaining_hash_candidates", remainingHashCandidates)
+                    .putInt("remaining_verified_copies", remainingDuplicates)
+                    .build());
+            return Result.failure();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_INTERRUPTED",
-                    "Проверенные SHA-256 сохранены; WorkManager продолжит задачу позднее.");
-            return Result.retry();
+                    "Проверенные SHA-256 сохранены. Для продолжения запусти поиск снова из открытого приложения.");
+            setProgressAsync(new Data.Builder()
+                    .putString("stage", "interrupted")
+                    .putInt("checked_candidates", totalCheckedCandidates)
+                    .putInt("deleted_to_trash", totalDeleted)
+                    .putInt("remaining_hash_candidates", remainingHashCandidates)
+                    .putInt("remaining_verified_copies", remainingDuplicates)
+                    .build());
+            return Result.failure();
         } catch (Exception error) {
             AppErrorLog.record("DUPLICATE_AUTO_CLEANUP",
                     "Фоновый поиск и удаление дублей", error);
-            return CleanupRetryPolicy.isTransientDatabaseFailure(error)
-                    ? Result.retry() : Result.failure();
+            return Result.failure();
         } finally {
             try {
                 cancellation.cancel();
