@@ -45,7 +45,7 @@ import java.util.concurrent.TimeUnit;
  * ETag still matches that hash record can be moved to the Mail.ru trash.
  */
 public final class DuplicateAutoCleanupWorker extends Worker {
-    private static final String UNIQUE_WORK_NAME = "mailcloud-duplicate-auto-cleanup";
+    static final String UNIQUE_WORK_NAME = "mailcloud-duplicate-auto-cleanup";
     private static final String INPUT_EMAIL = "account_email";
     private static final String INPUT_ENCRYPTED_PASSWORD = "encrypted_password";
 
@@ -253,9 +253,20 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             HashMap<String, String> hashes = database.loadCachedFileHashes();
             HashMap<String, String> hashEtags = database.loadCachedFileHashEtags();
             HashPlan initialPlan = buildHashPlan(allFiles, hashes, hashEtags);
+            int initialVerifiedCopies =
+                    countVerifiedDuplicateCopies(allFiles, hashes, hashEtags);
+            setProgressAsync(new Data.Builder()
+                    .putString("stage", "preparing")
+                    .putInt("checked_candidates", 0)
+                    .putInt("remaining_hash_candidates", initialPlan.pendingCandidates)
+                    .putInt("deleted_to_trash", 0)
+                    .putInt("remaining_verified_copies", initialVerifiedCopies)
+                    .putInt("total_indexed_files", allFiles.size())
+                    .build());
 
             HashSummary hashSummary = hashCandidates(
-                    client, database, hashExecutor, cancellation, initialPlan.nextBatch);
+                    client, database, hashExecutor, cancellation,
+                    initialPlan.nextBatch, initialPlan.pendingCandidates);
 
             // Reload after the bounded hash batch. Do not delete based on stale in-memory groups.
             allFiles = database.loadAllFiles();
@@ -288,11 +299,17 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             HashPlan remainingPlan = buildHashPlan(allFiles, hashes, hashEtags);
             int remainingDuplicates = countVerifiedDuplicateCopies(allFiles, hashes, hashEtags);
 
+            int checkedCandidates = hashSummary.hashed + hashSummary.refreshed
+                    + hashSummary.missing + hashSummary.unverifiable;
+            boolean hasMoreWork = !remainingPlan.nextBatch.isEmpty() || remainingDuplicates > 0;
             setProgressAsync(new Data.Builder()
+                    .putString("stage", hasMoreWork ? "batch_finished" : "completed")
+                    .putInt("checked_candidates", checkedCandidates)
                     .putInt("hashed", hashSummary.hashed)
                     .putInt("deleted_to_trash", deleteSummary.deleted)
                     .putInt("remaining_hash_candidates", remainingPlan.pendingCandidates)
                     .putInt("remaining_verified_copies", remainingDuplicates)
+                    .putInt("total_indexed_files", allFiles.size())
                     .build());
 
             AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_BATCH",
@@ -318,7 +335,15 @@ public final class DuplicateAutoCleanupWorker extends Worker {
                                 + "Точные дополнительные копии перемещены в корзину; "
                                 + "версии без надёжного ETag оставлены без удаления.");
             }
-            return Result.success();
+            Data output = new Data.Builder()
+                    .putInt("checked_candidates", checkedCandidates)
+                    .putInt("hashed", hashSummary.hashed)
+                    .putInt("deleted_to_trash", deleteSummary.deleted)
+                    .putInt("remaining_hash_candidates", remainingPlan.pendingCandidates)
+                    .putInt("remaining_verified_copies", remainingDuplicates)
+                    .putInt("total_indexed_files", allFiles.size())
+                    .build();
+            return Result.success(output);
         } catch (IOException error) {
             AppErrorLog.record("DUPLICATE_AUTO_CLEANUP_IO",
                     "Фоновый поиск и удаление дублей", error);
@@ -419,7 +444,8 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             MediaIndexDatabase database,
             ExecutorService executor,
             WebDavClient.CancellationToken cancellation,
-            List<WebDavClient.MediaFile> candidates)
+            List<WebDavClient.MediaFile> candidates,
+            int totalPendingCandidates)
             throws IOException, InterruptedException {
         HashSummary summary = new HashSummary();
         if (candidates == null || candidates.isEmpty()) return summary;
@@ -476,8 +502,12 @@ public final class DuplicateAutoCleanupWorker extends Worker {
 
             completed++;
             setProgressAsync(new Data.Builder()
+                    .putString("stage", "hashing")
+                    .putInt("checked_candidates", completed)
                     .putInt("hashed_in_batch", completed)
                     .putInt("batch_size", candidates.size())
+                    .putInt("remaining_hash_candidates",
+                            Math.max(0, totalPendingCandidates - completed))
                     .build());
         }
         return summary;

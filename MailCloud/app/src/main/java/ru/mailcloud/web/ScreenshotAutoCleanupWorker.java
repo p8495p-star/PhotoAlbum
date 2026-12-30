@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * then appends another WorkManager request if more eligible work remains.
  */
 public final class ScreenshotAutoCleanupWorker extends Worker {
-    private static final String UNIQUE_WORK_NAME = "mailcloud-screenshot-auto-cleanup";
+    static final String UNIQUE_WORK_NAME = "mailcloud-screenshot-auto-cleanup";
     private static final String INPUT_EMAIL = "account_email";
     private static final String INPUT_ENCRYPTED_PASSWORD = "encrypted_password";
 
@@ -158,6 +158,15 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
 
         try {
             client.testConnection();
+            int initialRemainingToClassify = database.countUnclassifiedScreenshotCandidates();
+            int initialRemainingToDelete = database.countAutoDeleteScreenshotFiles();
+            setProgressAsync(new Data.Builder()
+                    .putString("stage", "classifying")
+                    .putInt("checked", 0)
+                    .putInt("deleted", 0)
+                    .putInt("remaining_to_classify", initialRemainingToClassify)
+                    .putInt("remaining_to_delete", initialRemainingToDelete)
+                    .build());
             HashMap<String, Boolean> cachedStates = database.loadScreenshotMetadataStates();
             for (WebDavClient.MediaFile item : database.loadAllFiles()) {
                 if (isStopped()) throw new InterruptedIOException("Фоновая задача остановлена.");
@@ -192,8 +201,11 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
                 if (deleteSummary.deleted > 0) catalogChanged = true;
 
                 setProgressAsync(new Data.Builder()
+                        .putString("stage", "classifying_and_deleting")
                         .putInt("checked", checked)
                         .putInt("deleted", deleted)
+                        .putInt("unreadable_not_deleted", unreadable.get())
+                        .putInt("deferred_for_safety", deferred)
                         .putInt("remaining_to_classify",
                                 database.countUnclassifiedScreenshotCandidates())
                         .putInt("remaining_to_delete",
@@ -235,7 +247,18 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
                             + "; remaining_to_classify=" + remainingToClassify
                             + "; remaining_to_delete=" + remainingToDelete);
 
-            if (remainingToClassify > 0 || remainingToDelete > 0) {
+            boolean hasMoreWork = remainingToClassify > 0 || remainingToDelete > 0;
+            setProgressAsync(new Data.Builder()
+                    .putString("stage", hasMoreWork ? "batch_finished" : "completed")
+                    .putInt("checked", checked)
+                    .putInt("deleted", deleted)
+                    .putInt("unreadable_not_deleted", unreadable.get())
+                    .putInt("deferred_for_safety", deferred)
+                    .putInt("remaining_to_classify", remainingToClassify)
+                    .putInt("remaining_to_delete", remainingToDelete)
+                    .build());
+
+            if (hasMoreWork) {
                 WorkManager.getInstance(context).enqueueUniqueWork(
                         UNIQUE_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE,
                         buildRequest(getInputData()));
@@ -246,7 +269,15 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
                         "Все доступные изображения классифицированы; подтверждённые скриншоты перемещены в корзину. "
                                 + "Неизменяемые или неподтверждённые версии не удалялись.");
             }
-            return Result.success();
+            Data output = new Data.Builder()
+                    .putInt("checked", checked)
+                    .putInt("deleted", deleted)
+                    .putInt("unreadable_not_deleted", unreadable.get())
+                    .putInt("deferred_for_safety", deferred)
+                    .putInt("remaining_to_classify", remainingToClassify)
+                    .putInt("remaining_to_delete", remainingToDelete)
+                    .build();
+            return Result.success(output);
         } catch (AuthenticationException authenticationError) {
             AppErrorLog.record("SCREENSHOT_AUTO_CLEANUP_AUTH",
                     "Доступ к облаку Mail.ru", authenticationError);

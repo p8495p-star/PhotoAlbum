@@ -1,0 +1,39 @@
+package ru.mailcloud.web;
+
+/** Shared labels and percentage formatting for background cleanup status. */
+final class CleanupProgressFormatter {
+    private CleanupProgressFormatter() {
+    }
+
+    static int percent(int completed, int remaining) {
+        long safeCompleted = Math.max(0L, completed);
+        long safeRemaining = Math.max(0L, remaining);
+        long total = safeCompleted + safeRemaining;
+        if (total <= 0L) return 100;
+        return (int) Math.max(0L, Math.min(100L, safeCompleted * 100L / total));
+    }
+
+    static String stateLabel(String state, boolean duplicate) {
+        if ("RUNNING".equals(state)) return "Выполняется сейчас";
+        if ("ENQUEUED".equals(state)) {
+            return duplicate
+                    ? "Ожидает Wi-Fi без тарификации или свободной очереди"
+                    : "Ожидает подключения к интернету или свободной очереди";
+        }
+        if ("BLOCKED".equals(state)) return "Ожидает завершения предыдущей фоновой задачи";
+        if ("SUCCEEDED".equals(state)) return "Завершено";
+        if ("FAILED".equals(state)) return "Ошибка";
+        if ("CANCELLED".equals(state)) return "Остановлено";
+        return "Состояние неизвестно";
+    }
+
+    static String stageLabel(String stage) {
+        if ("preparing".equals(stage)) return "Подготовка индекса";
+        if ("hashing".equals(stage)) return "Проверка SHA-256";
+        if ("classifying".equals(stage)) return "Определение скриншотов по метаданным";
+        if ("classifying_and_deleting".equals(stage)) return "Проверка и безопасная очистка";
+        if ("batch_finished".equals(stage)) return "Партия завершена; готовится следующая";
+        if ("completed".equals(stage)) return "Завершение";
+        return stage;
+    }
+}

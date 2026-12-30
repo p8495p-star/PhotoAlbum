@@ -75,6 +75,8 @@ import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
+import androidx.work.WorkInfo;
+import androidx.work.WorkManager;
 
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -346,6 +348,11 @@ public class MainActivity extends Activity {
             };
     private final ArrayList<RadioStation> radioStations = new ArrayList<>();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService cleanupStatusReader = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean cleanupStatusRefreshInFlight = new AtomicBoolean(false);
+    private AlertDialog cleanupStatusDialog;
+    private TextView cleanupStatusText;
+    private final Runnable cleanupStatusRefreshRunnable = this::refreshCleanupStatusDialog;
     private final Runnable slideshowAdvanceRunnable = this::advanceSlideshow;
     private final Runnable radioLongPressRunnable = this::handleRadioLongPress;
     private final Runnable slideshowLongPressRunnable = this::handleSlideshowLongPress;
@@ -4672,6 +4679,8 @@ public class MainActivity extends Activity {
         actions.add("Установить дату съёмки из даты создания файла");
         actions.add("Изменить год, месяц и день вручную");
         final int dateToolsStartIndex = BuildConfig.IS_MOBILE ? 6 : 5;
+        final int cleanupStatusIndex = actions.size();
+        actions.add("Статус фоновых задач");
         final int sharedCatalogStatusIndex = actions.size();
         actions.add("Общий каталог — статус");
         final int errorLogIndex = actions.size();
@@ -4692,6 +4701,10 @@ public class MainActivity extends Activity {
                         return;
                     }
                     if (which == 4) { beginGalleryFolderPicker(); return; }
+                    if (which == cleanupStatusIndex) {
+                        showCleanupStatusDialog();
+                        return;
+                    }
                     if (which == sharedCatalogStatusIndex) {
                         showSharedCatalogStatusDialog();
                         return;
@@ -4720,6 +4733,198 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("Закрыть", null)
                 .show();
+    }
+
+    private void showCleanupStatusDialog() {
+        if (cleanupStatusDialog != null && cleanupStatusDialog.isShowing()) {
+            refreshCleanupStatusDialog();
+            return;
+        }
+
+        cleanupStatusText = text("Получаю состояние фоновых задач…", 16, TEXT, false);
+        cleanupStatusText.setPadding(dp(8), dp(8), dp(8), dp(8));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(cleanupStatusText);
+
+        cleanupStatusDialog = new AlertDialog.Builder(this)
+                .setTitle("Статус фоновых задач")
+                .setView(scroll)
+                .setPositiveButton("Закрыть", null)
+                .create();
+        cleanupStatusDialog.setOnDismissListener(dialog -> {
+            uiHandler.removeCallbacks(cleanupStatusRefreshRunnable);
+            cleanupStatusDialog = null;
+            cleanupStatusText = null;
+        });
+        cleanupStatusDialog.show();
+        refreshCleanupStatusDialog();
+    }
+
+    private void refreshCleanupStatusDialog() {
+        if (cleanupStatusDialog == null || !cleanupStatusDialog.isShowing()
+                || cleanupStatusText == null
+                || !cleanupStatusRefreshInFlight.compareAndSet(false, true)) {
+            return;
+        }
+
+        try {
+            cleanupStatusReader.execute(() -> {
+                String duplicateStatus = readCleanupWorkStatus(
+                        "Поиск дублей", DuplicateAutoCleanupWorker.UNIQUE_WORK_NAME, true);
+                String screenshotStatus = readCleanupWorkStatus(
+                        "Поиск и очистка скриншотов", ScreenshotAutoCleanupWorker.UNIQUE_WORK_NAME, false);
+                String timestamp = new SimpleDateFormat("HH:mm:ss", Locale.ROOT)
+                        .format(new java.util.Date());
+                String result = "Поиск дублей\n" + duplicateStatus
+                        + "\n\nОчистка скриншотов\n" + screenshotStatus
+                        + "\n\nОбновлено: " + timestamp
+                        + "\nСтатус обновляется автоматически каждые 3 секунды.";
+                uiHandler.post(() -> {
+                    cleanupStatusRefreshInFlight.set(false);
+                    if (cleanupStatusDialog == null || !cleanupStatusDialog.isShowing()
+                            || cleanupStatusText == null) return;
+                    cleanupStatusText.setText(result);
+                    uiHandler.removeCallbacks(cleanupStatusRefreshRunnable);
+                    uiHandler.postDelayed(cleanupStatusRefreshRunnable, 3000L);
+                });
+            });
+        } catch (RuntimeException rejected) {
+            cleanupStatusRefreshInFlight.set(false);
+            if (cleanupStatusText != null) {
+                cleanupStatusText.setText("Не удалось обновить состояние: " + rejected.getMessage());
+            }
+        }
+    }
+
+    private String readCleanupWorkStatus(String title, String uniqueWorkName, boolean duplicate) {
+        final List<WorkInfo> workInfos;
+        try {
+            workInfos = WorkManager.getInstance(getApplicationContext())
+                    .getWorkInfosForUniqueWork(uniqueWorkName).get(8L, TimeUnit.SECONDS);
+        } catch (Exception error) {
+            return "Не удалось получить состояние WorkManager: "
+                    + (error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
+        }
+
+        if (workInfos == null || workInfos.isEmpty()) {
+            return "Состояние: ещё не запускалась.\n"
+                    + "Запусти эту очистку из верхних пунктов настроек.";
+        }
+
+        WorkInfo running = null;
+        WorkInfo enqueued = null;
+        WorkInfo blocked = null;
+        WorkInfo latest = null;
+        boolean anyFailed = false;
+        boolean anyCancelled = false;
+        boolean allSucceeded = true;
+
+        int completedChecked = 0;
+        int completedDeleted = 0;
+        int remainingPrimary = -1;
+        int remainingSecondary = -1;
+        String completedStage = null;
+
+        for (WorkInfo info : workInfos) {
+            if (info == null) continue;
+            latest = info;
+            WorkInfo.State state = info.getState();
+            if (state == WorkInfo.State.RUNNING) running = info;
+            else if (state == WorkInfo.State.ENQUEUED) enqueued = info;
+            else if (state == WorkInfo.State.BLOCKED) blocked = info;
+            if (state == WorkInfo.State.FAILED) anyFailed = true;
+            if (state == WorkInfo.State.CANCELLED) anyCancelled = true;
+            if (state != WorkInfo.State.SUCCEEDED) allSucceeded = false;
+
+            if (state == WorkInfo.State.SUCCEEDED) {
+                androidx.work.Data output = info.getOutputData();
+                completedChecked += Math.max(0, output.getInt(
+                        duplicate ? "checked_candidates" : "checked", 0));
+                completedDeleted += Math.max(0, output.getInt(
+                        duplicate ? "deleted_to_trash" : "deleted", 0));
+                int primary = output.getInt(
+                        duplicate ? "remaining_hash_candidates" : "remaining_to_classify", -1);
+                int secondary = output.getInt(
+                        duplicate ? "remaining_verified_copies" : "remaining_to_delete", -1);
+                if (primary >= 0) remainingPrimary = primary;
+                if (secondary >= 0) remainingSecondary = secondary;
+                String stage = output.getString("stage");
+                if (stage != null) completedStage = stage;
+            }
+        }
+
+        WorkInfo selected = running != null ? running
+                : enqueued != null ? enqueued
+                : blocked != null ? blocked : latest;
+        if (selected == null) return title + ": состояние недоступно.";
+
+        WorkInfo.State state = selected.getState();
+        String stateLabel = CleanupProgressFormatter.stateLabel(state.name(), duplicate);
+        androidx.work.Data progress = selected.getProgress();
+        int currentChecked = progress.getInt(duplicate ? "checked_candidates" : "checked", 0);
+        int currentDeleted = progress.getInt(duplicate ? "deleted_to_trash" : "deleted", 0);
+        int primaryFromProgress = progress.getInt(
+                duplicate ? "remaining_hash_candidates" : "remaining_to_classify", -1);
+        int secondaryFromProgress = progress.getInt(
+                duplicate ? "remaining_verified_copies" : "remaining_to_delete", -1);
+        if (primaryFromProgress >= 0) remainingPrimary = primaryFromProgress;
+        if (secondaryFromProgress >= 0) remainingSecondary = secondaryFromProgress;
+
+        int checked = completedChecked
+                + ((state == WorkInfo.State.RUNNING) ? Math.max(0, currentChecked) : 0);
+        int deleted = completedDeleted
+                + ((state == WorkInfo.State.RUNNING) ? Math.max(0, currentDeleted) : 0);
+
+        String stage = progress.getString("stage");
+        if (stage == null) stage = completedStage;
+        StringBuilder result = new StringBuilder(320);
+        result.append("Состояние: ").append(stateLabel);
+        if (stage != null && state == WorkInfo.State.RUNNING) {
+            result.append("\nЭтап: ").append(CleanupProgressFormatter.stageLabel(stage));
+        }
+
+        if (duplicate) {
+            if (remainingPrimary >= 0) {
+                int percent = CleanupProgressFormatter.percent(checked, remainingPrimary);
+                result.append("\nПроверка SHA-256: ").append(checked).append(" / ")
+                        .append(checked + remainingPrimary).append(" (").append(percent).append("%)");
+                result.append("\nОсталось кандидатов на проверку: ").append(remainingPrimary);
+            } else {
+                result.append("\nПроверено кандидатов SHA-256: ").append(checked);
+            }
+            result.append("\nПодтверждённых лишних копий ожидает удаления: ")
+                    .append(Math.max(0, remainingSecondary));
+            result.append("\nПеремещено в корзину: ").append(deleted);
+        } else {
+            if (remainingPrimary >= 0) {
+                int percent = CleanupProgressFormatter.percent(checked, remainingPrimary);
+                result.append("\nКлассифицировано файлов: ").append(checked).append(" / ")
+                        .append(checked + remainingPrimary).append(" (").append(percent).append("%)");
+                result.append("\nОсталось классифицировать: ").append(remainingPrimary);
+            } else {
+                result.append("\nПроверено файлов: ").append(checked);
+            }
+            result.append("\nПодтверждённых скриншотов ожидает удаления: ")
+                    .append(Math.max(0, remainingSecondary));
+            result.append("\nПеремещено в корзину: ").append(deleted);
+        }
+
+        if (state == WorkInfo.State.ENQUEUED && duplicate) {
+            result.append("\nПримечание: поиск дублей ожидает Wi-Fi без тарификации.");
+        }
+        if (state == WorkInfo.State.FAILED) {
+            result.append("\nПодробности: Настройки → Ошибки — скачать журнал.");
+        } else if (state == WorkInfo.State.CANCELLED) {
+            result.append("\nЗадача остановлена Android или пользователем.");
+        } else if (state == WorkInfo.State.SUCCEEDED && anyFailed) {
+            result.append("\nВ одной из предыдущих партий была ошибка; проверь журнал.");
+        } else if (state == WorkInfo.State.SUCCEEDED && anyCancelled) {
+            result.append("\nОдна из предыдущих партий была остановлена.");
+        } else if (state == WorkInfo.State.SUCCEEDED && allSucceeded) {
+            result.append("\nВсе партии этой последовательности завершены.");
+        }
+        return result.toString();
     }
 
     private void requestErrorLogExport() {
@@ -7668,6 +7873,10 @@ public class MainActivity extends Activity {
             radioPlayer = null;
         }
         uiHandler.removeCallbacksAndMessages(null);
+        if (cleanupStatusDialog != null && cleanupStatusDialog.isShowing()) {
+            cleanupStatusDialog.dismiss();
+        }
+        cleanupStatusReader.shutdownNow();
         cancelViewerImageLoad();
         for (Future<?> task : thumbnailTasks.values()) task.cancel(true);
         thumbnailTasks.clear();
