@@ -13,10 +13,10 @@ final class CleanupProgressFormatter {
         return (int) Math.max(0L, Math.min(100L, safeCompleted * 100L / total));
     }
 
-    static String stateLabel(String state, boolean duplicate) {
+    static String stateLabel(String state, boolean duplicate, boolean allowMobileNetwork) {
         if ("RUNNING".equals(state)) return "Выполняется сейчас";
         if ("ENQUEUED".equals(state)) {
-            return duplicate
+            return duplicate && !allowMobileNetwork
                     ? "Ожидает Wi-Fi без тарификации или свободной очереди"
                     : "Ожидает подключения к интернету или свободной очереди";
         }

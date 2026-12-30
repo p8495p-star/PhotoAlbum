@@ -54,6 +54,7 @@ import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -4681,6 +4682,9 @@ public class MainActivity extends Activity {
         final int dateToolsStartIndex = BuildConfig.IS_MOBILE ? 6 : 5;
         final int cleanupStatusIndex = actions.size();
         actions.add("Статус фоновых задач");
+        final int duplicateNetworkPolicyIndex = actions.size();
+        actions.add("Сеть поиска дублей: "
+                + DuplicateNetworkPolicy.menuLabel(DuplicateNetworkPolicy.isMobileNetworkAllowed(this)));
         final int sharedCatalogStatusIndex = actions.size();
         actions.add("Общий каталог — статус");
         final int errorLogIndex = actions.size();
@@ -4703,6 +4707,10 @@ public class MainActivity extends Activity {
                     if (which == 4) { beginGalleryFolderPicker(); return; }
                     if (which == cleanupStatusIndex) {
                         showCleanupStatusDialog();
+                        return;
+                    }
+                    if (which == duplicateNetworkPolicyIndex) {
+                        showDuplicateNetworkPolicyDialog();
                         return;
                     }
                     if (which == sharedCatalogStatusIndex) {
@@ -4732,6 +4740,92 @@ public class MainActivity extends Activity {
                     else if (which == dateToolsStartIndex + 1) showManualCaptureDatePicker(targets);
                 })
                 .setNegativeButton("Закрыть", null)
+                .show();
+    }
+
+    private void showDuplicateNetworkPolicyDialog() {
+        boolean currentValue = DuplicateNetworkPolicy.isMobileNetworkAllowed(this);
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(12), dp(20), dp(8));
+
+        Switch allowMobile = new Switch(this);
+        allowMobile.setText("Разрешить мобильный интернет");
+        allowMobile.setTextOn("Разрешён");
+        allowMobile.setTextOff("Только Wi-Fi");
+        allowMobile.setChecked(currentValue);
+        content.addView(allowMobile, matchWrap());
+
+        TextView warning = text(
+                "При включении поиск дублей сможет скачивать полные файлы по мобильной сети "
+                        + "для расчёта SHA-256. Это может израсходовать значительный объём трафика "
+                        + "и привести к расходам по тарифу оператора. По умолчанию используется "
+                        + "Wi-Fi без тарификации. Изменение применяется к ожидающей задаче; "
+                        + "уже выполняющаяся партия завершится на текущей сети.",
+                14, MUTED, false);
+        LinearLayout.LayoutParams warningLp = matchWrap();
+        warningLp.topMargin = dp(14);
+        content.addView(warning, warningLp);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Сеть для поиска дублей")
+                .setView(content)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Сохранить", (dialog, which) -> {
+                    boolean selected = allowMobile.isChecked();
+                    if (selected == currentValue) return;
+
+                    DuplicateNetworkPolicy.setMobileNetworkAllowed(this, selected);
+                    String encryptedPassword = getPreferences(Context.MODE_PRIVATE)
+                            .getString("password", "");
+                    if (email == null || email.trim().isEmpty()
+                            || encryptedPassword == null || encryptedPassword.trim().isEmpty()) {
+                        Toast.makeText(this,
+                                "Настройка сохранена. Очередь применит её при следующем запуске поиска.",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+
+                    Toast.makeText(this,
+                            selected
+                                    ? "Мобильный интернет разрешён. Обновляю условия ожидающей задачи…"
+                                    : "Выбран режим «Только Wi-Fi». Обновляю условия ожидающей задачи…",
+                            Toast.LENGTH_LONG).show();
+
+                    try {
+                        cleanupStatusReader.execute(() -> {
+                            try {
+                                DuplicateAutoCleanupWorker.applyNetworkPolicy(
+                                        getApplicationContext(), email, encryptedPassword);
+                                uiHandler.post(() -> {
+                                    if (!isFinishing()) {
+                                        Toast.makeText(this,
+                                                "Сетевые условия поиска дублей обновлены.",
+                                                Toast.LENGTH_LONG).show();
+                                    }
+                                });
+                            } catch (Exception error) {
+                                AppErrorLog.record("DUPLICATE_NETWORK_POLICY",
+                                        "Применение сетевого режима фонового поиска дублей", error);
+                                uiHandler.post(() -> {
+                                    if (!isFinishing()) {
+                                        Toast.makeText(this,
+                                                "Настройка сохранена, но очередь не удалось обновить. "
+                                                        + "Повтори запуск поиска дублей.",
+                                                Toast.LENGTH_LONG).show();
+                                    }
+                                });
+                            }
+                        });
+                    } catch (RuntimeException rejected) {
+                        AppErrorLog.record("DUPLICATE_NETWORK_POLICY",
+                                "Постановка обновления сетевого режима в очередь", rejected);
+                        Toast.makeText(this,
+                                "Настройка сохранена. Новые задачи будут использовать её.",
+                                Toast.LENGTH_LONG).show();
+                    }
+                })
                 .show();
     }
 
@@ -4860,7 +4954,9 @@ public class MainActivity extends Activity {
         if (selected == null) return title + ": состояние недоступно.";
 
         WorkInfo.State state = selected.getState();
-        String stateLabel = CleanupProgressFormatter.stateLabel(state.name(), duplicate);
+        boolean allowMobileNetwork = DuplicateNetworkPolicy.isMobileNetworkAllowed(this);
+        String stateLabel = CleanupProgressFormatter.stateLabel(
+                state.name(), duplicate, allowMobileNetwork);
         androidx.work.Data progress = selected.getProgress();
         int currentChecked = progress.getInt(duplicate ? "checked_candidates" : "checked", 0);
         int currentDeleted = progress.getInt(duplicate ? "deleted_to_trash" : "deleted", 0);
@@ -4880,6 +4976,9 @@ public class MainActivity extends Activity {
         if (stage == null) stage = completedStage;
         StringBuilder result = new StringBuilder(320);
         result.append("Состояние: ").append(stateLabel);
+        if (duplicate) {
+            result.append("\\nСеть: ").append(DuplicateNetworkPolicy.statusLabel(allowMobileNetwork));
+        }
         if (stage != null && state == WorkInfo.State.RUNNING) {
             result.append("\nЭтап: ").append(CleanupProgressFormatter.stageLabel(stage));
         }

@@ -15,6 +15,7 @@ import androidx.work.ExistingWorkPolicy;
 import androidx.work.ForegroundInfo;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
+import androidx.work.WorkInfo;
 import androidx.work.WorkManager;
 import androidx.work.Worker;
 import androidx.work.WorkerParameters;
@@ -159,16 +160,59 @@ public final class DuplicateAutoCleanupWorker extends Worker {
                 .putString(INPUT_EMAIL, email.trim())
                 .putString(INPUT_ENCRYPTED_PASSWORD, encryptedPassword)
                 .build();
+        NetworkType requiredNetwork = DuplicateNetworkPolicy.requiredNetworkType(
+                DuplicateNetworkPolicy.isMobileNetworkAllowed(context));
         WorkManager.getInstance(context.getApplicationContext()).enqueueUniqueWork(
-                UNIQUE_WORK_NAME, ExistingWorkPolicy.KEEP, buildRequest(input));
+                UNIQUE_WORK_NAME, ExistingWorkPolicy.KEEP, buildRequest(input, requiredNetwork));
         AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_ENQUEUED",
-                "unique_work=" + UNIQUE_WORK_NAME + "; required_network=UNMETERED");
+                "unique_work=" + UNIQUE_WORK_NAME + "; required_network=" + requiredNetwork.name());
     }
 
-    private static OneTimeWorkRequest buildRequest(Data input) {
-        // A complete SHA-256 reads each entire media file. Keep this work off mobile data.
+    /**
+     * Replaces a queued request after the user changes network policy.
+     * A running batch is never cancelled; its next batch will read the saved policy.
+     */
+    static void applyNetworkPolicy(Context context, String email, String encryptedPassword)
+            throws Exception {
+        if (context == null || email == null || email.trim().isEmpty()
+                || encryptedPassword == null || encryptedPassword.trim().isEmpty()) {
+            throw new IllegalArgumentException("Для обновления очереди нужны учётные данные Mail.ru.");
+        }
+
+        WorkManager manager = WorkManager.getInstance(context.getApplicationContext());
+        List<WorkInfo> infos = manager.getWorkInfosForUniqueWork(UNIQUE_WORK_NAME)
+                .get(15L, TimeUnit.SECONDS);
+        boolean running = false;
+        boolean queued = false;
+        if (infos != null) {
+            for (WorkInfo info : infos) {
+                if (info == null) continue;
+                if (info.getState() == WorkInfo.State.RUNNING) running = true;
+                if (info.getState() == WorkInfo.State.ENQUEUED
+                        || info.getState() == WorkInfo.State.BLOCKED) queued = true;
+            }
+        }
+
+        if (running) {
+            AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_NETWORK_POLICY_DEFERRED",
+                    "Текущая партия продолжит работу; следующие партии используют новую сеть.");
+            return;
+        }
+
+        if (queued) {
+            manager.cancelUniqueWork(UNIQUE_WORK_NAME).getResult()
+                    .get(15L, TimeUnit.SECONDS);
+            enqueue(context, email, encryptedPassword);
+            AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_NETWORK_POLICY_APPLIED",
+                    "Ожидающая задача пересоздана с сетевым условием "
+                            + DuplicateNetworkPolicy.requiredNetworkType(
+                                    DuplicateNetworkPolicy.isMobileNetworkAllowed(context)));
+        }
+    }
+
+    private static OneTimeWorkRequest buildRequest(Data input, NetworkType requiredNetwork) {
         Constraints constraints = new Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.UNMETERED)
+                .setRequiredNetworkType(requiredNetwork)
                 .build();
         return new OneTimeWorkRequest.Builder(DuplicateAutoCleanupWorker.class)
                 .setInputData(input)
@@ -326,7 +370,8 @@ public final class DuplicateAutoCleanupWorker extends Worker {
             if (!remainingPlan.nextBatch.isEmpty() || remainingDuplicates > 0) {
                 WorkManager.getInstance(context).enqueueUniqueWork(
                         UNIQUE_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE,
-                        buildRequest(getInputData()));
+                        buildRequest(getInputData(), DuplicateNetworkPolicy.requiredNetworkType(
+                        DuplicateNetworkPolicy.isMobileNetworkAllowed(context))));
                 AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_CONTINUED",
                         "Следующая фоновая партия поставлена в очередь.");
             } else {

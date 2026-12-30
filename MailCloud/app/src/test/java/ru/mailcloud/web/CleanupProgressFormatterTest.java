@@ -23,14 +23,16 @@ public class CleanupProgressFormatterTest {
     @Test
     public void distinguishesRunningAndWaitingStates() {
         assertEquals("Выполняется сейчас",
-                CleanupProgressFormatter.stateLabel("RUNNING", true));
-        assertTrue(CleanupProgressFormatter.stateLabel("ENQUEUED", true)
+                CleanupProgressFormatter.stateLabel("RUNNING", true, false));
+        assertTrue(CleanupProgressFormatter.stateLabel("ENQUEUED", true, false)
                 .contains("Wi-Fi"));
-        assertTrue(CleanupProgressFormatter.stateLabel("ENQUEUED", false)
+        assertTrue(CleanupProgressFormatter.stateLabel("ENQUEUED", true, true)
+                .contains("интернету"));
+        assertTrue(CleanupProgressFormatter.stateLabel("ENQUEUED", false, false)
                 .contains("интернету"));
         assertEquals("Завершено",
-                CleanupProgressFormatter.stateLabel("SUCCEEDED", false));
+                CleanupProgressFormatter.stateLabel("SUCCEEDED", false, false));
         assertEquals("Ошибка",
-                CleanupProgressFormatter.stateLabel("FAILED", true));
+                CleanupProgressFormatter.stateLabel("FAILED", true, false));
     }
 }
