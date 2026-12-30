@@ -76,7 +76,7 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const tags = ["mailcloud-mobile-v1.0.73", "mailcloud-v1.5.70"];
+            const tags = ["mailcloud-mobile-v1.0.73", "mailcloud-v1.5.71"];
             for (const tagName of tags) {
               try {
                 await github.rest.git.createRef({
@@ -115,6 +115,7 @@ jobs:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'mailcloud-mobile-v1.0.73' }}
           name: MailCloud Mobile v1.0.73
           files: MailCloud-Mobile.apk
+          overwrite_files: true
           generate_release_notes: true
           draft: false
           prerelease: false
@@ -122,9 +123,10 @@ jobs:
       - name: Publish TV APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: mailcloud-v1.5.70
-          name: MailCloud TV v1.5.70
+          tag_name: mailcloud-v1.5.71
+          name: MailCloud TV v1.5.71
           files: MailCloud-TV.apk
+          overwrite_files: true
           generate_release_notes: true
           draft: false
           prerelease: false

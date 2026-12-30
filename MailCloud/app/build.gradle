@@ -29,8 +29,8 @@ android {
     productFlavors {
         tv {
             dimension "device"
-            versionCode 77
-            versionName "1.5.70"
+            versionCode 78
+            versionName "1.5.71"
             buildConfigField "boolean", "IS_MOBILE", "false"
         }
         mobile {
