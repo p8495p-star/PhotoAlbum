@@ -148,6 +148,7 @@ public class MainActivity extends Activity {
     private static final int FOLDER_UPLOAD_REQUEST = 9302;
     private static final int AUTO_UPLOAD_TREE_REQUEST = 9303;
     private static final int ERROR_LOG_EXPORT_REQUEST = 9304;
+    private static final int CRASH_LOG_EXPORT_REQUEST = 9305;
 
     private static final class DuplicateGroup {
         final long size;
@@ -4673,6 +4674,9 @@ public class MainActivity extends Activity {
         actions.add("Общий каталог — статус");
         final int errorLogIndex = actions.size();
         actions.add("Ошибки — скачать журнал (" + AppErrorLog.getEntryCount(this) + ")");
+        final int crashLogIndex = actions.size();
+        actions.add("Аварийный отчёт — скачать ("
+                + (AppErrorLog.hasCrashReport(this) ? "есть" : "нет") + ")");
 
         new AlertDialog.Builder(this)
                 .setTitle("Настройки")
@@ -4692,6 +4696,10 @@ public class MainActivity extends Activity {
                     }
                     if (which == errorLogIndex) {
                         requestErrorLogExport();
+                        return;
+                    }
+                    if (which == crashLogIndex) {
+                        requestCrashLogExport();
                         return;
                     }
                     if (BuildConfig.IS_MOBILE && which == 5) {
@@ -4725,6 +4733,30 @@ public class MainActivity extends Activity {
             AppErrorLog.record("ERROR_LOG_EXPORT_OPEN", "Сохранение журнала ошибок", exception);
             Toast.makeText(this,
                     "Не удалось открыть сохранение файла: " + exception.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void requestCrashLogExport() {
+        if (!AppErrorLog.hasCrashReport(this)) {
+            Toast.makeText(this,
+                    "Аварийный отчёт пока не создан. Он появится здесь после аварийного закрытия приложения.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        String timestamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT)
+                .format(new java.util.Date());
+        intent.putExtra(Intent.EXTRA_TITLE, "MailCloud-crash-" + timestamp + ".log");
+        try {
+            startActivityForResult(intent, CRASH_LOG_EXPORT_REQUEST);
+        } catch (Exception exception) {
+            AppErrorLog.record("CRASH_LOG_EXPORT_OPEN",
+                    "Сохранение аварийного отчёта", exception);
+            Toast.makeText(this,
+                    "Не удалось открыть сохранение аварийного отчёта: " + exception.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -6705,6 +6737,28 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == CRASH_LOG_EXPORT_REQUEST) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                try {
+                    OutputStream destination =
+                            getContentResolver().openOutputStream(data.getData(), "wt");
+                    if (destination == null) {
+                        throw new IOException("Не удалось открыть файл назначения.");
+                    }
+                    AppErrorLog.copyCrashReportTo(this, destination);
+                    Toast.makeText(this,
+                            "Аварийный отчёт сохранён. Исходный журнал оставлен в приложении.",
+                            Toast.LENGTH_LONG).show();
+                } catch (Exception exception) {
+                    AppErrorLog.record("CRASH_LOG_EXPORT_WRITE",
+                            "Запись аварийного отчёта", exception);
+                    Toast.makeText(this,
+                            "Не удалось сохранить аварийный отчёт: " + exception.getMessage(),
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+            return;
+        }
         if (requestCode == ERROR_LOG_EXPORT_REQUEST) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 try {

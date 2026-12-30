@@ -33,11 +33,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class AppErrorLog {
     private static final Object LOCK = new Object();
+    private static final Object CRASH_LOCK = new Object();
+    private static final Object HANDLER_LOCK = new Object();
     private static final long MAX_LOG_BYTES = 2L * 1024L * 1024L;
-    private static final AtomicBoolean HANDLER_INSTALLED = new AtomicBoolean(false);
     private static final AtomicBoolean PROCESS_SESSION_RECORDED = new AtomicBoolean(false);
     private static volatile Context appContext;
-    private static volatile Thread.UncaughtExceptionHandler previousHandler;
+    private static volatile Thread.UncaughtExceptionHandler installedUncaughtExceptionHandler;
 
     private AppErrorLog() {
     }
@@ -45,7 +46,19 @@ final class AppErrorLog {
     static void initialize(Context context) {
         if (context == null) return;
         appContext = context.getApplicationContext();
-        ensureLogFile();
+        // Install first: even failures while creating the ordinary diagnostic log
+        // must be caught by the crash-only writer.
+        installUncaughtExceptionHandler();
+        try {
+            ensureLogFile();
+        } catch (Throwable initializationError) {
+            try {
+                android.util.Log.e("MailCloud", "Не удалось инициализировать журнал приложения",
+                        initializationError);
+            } catch (Throwable ignored) {
+                // Never let diagnostics interfere with crash delivery.
+            }
+        }
         if (PROCESS_SESSION_RECORDED.compareAndSet(false, true)) {
             append("INFO", "APP_SESSION_START", "process startup",
                     "version=" + BuildConfig.VERSION_NAME
@@ -57,19 +70,121 @@ final class AppErrorLog {
                             + "; api=" + Build.VERSION.SDK_INT
                             + "; pid=" + android.os.Process.myPid(), false);
         }
-        if (HANDLER_INSTALLED.compareAndSet(false, true)) {
-            previousHandler = Thread.getDefaultUncaughtExceptionHandler();
-            Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
-                record("UNCAUGHT", thread == null ? "unknown-thread" : thread.getName(), error);
-                Thread.UncaughtExceptionHandler previous = previousHandler;
-                if (previous != null) {
-                    previous.uncaughtException(thread, error);
-                } else {
-                    android.os.Process.killProcess(android.os.Process.myPid());
-                    System.exit(10);
+    }
+
+    private static void installUncaughtExceptionHandler() {
+        synchronized (HANDLER_LOCK) {
+            Thread.UncaughtExceptionHandler current =
+                    Thread.getDefaultUncaughtExceptionHandler();
+            if (current != null && current == installedUncaughtExceptionHandler) return;
+
+            // Capture this delegate in the handler instance. Do not read a mutable
+            // global delegate during a crash, otherwise a later re-install could recurse.
+            final Thread.UncaughtExceptionHandler delegate = current;
+            Thread.UncaughtExceptionHandler handler = (thread, error) -> {
+                try {
+                    writeCrashReport(thread, error);
+                } catch (Throwable loggingFailure) {
+                    try {
+                        android.util.Log.e("MailCloud", "Не удалось сохранить crash-отчёт",
+                                loggingFailure);
+                    } catch (Throwable ignored) {
+                        // The platform handler must still receive the original exception.
+                    }
                 }
-            });
+
+                if (delegate != null) {
+                    try {
+                        delegate.uncaughtException(thread, error);
+                        return;
+                    } catch (Throwable delegateFailure) {
+                        try {
+                            android.util.Log.e("MailCloud", "Системный обработчик аварии завершился с ошибкой",
+                                    delegateFailure);
+                        } catch (Throwable ignored) {
+                            // Fall through to process termination.
+                        }
+                    }
+                }
+                android.os.Process.killProcess(android.os.Process.myPid());
+                System.exit(10);
+            };
+
+            try {
+                Thread.setDefaultUncaughtExceptionHandler(handler);
+                installedUncaughtExceptionHandler = handler;
+            } catch (Throwable installFailure) {
+                try {
+                    android.util.Log.e("MailCloud", "Не удалось установить обработчик аварий",
+                            installFailure);
+                } catch (Throwable ignored) {
+                    // No safe fallback is available here.
+                }
+            }
         }
+    }
+
+    private static void writeCrashReport(Thread thread, Throwable error) throws IOException {
+        synchronized (CRASH_LOCK) {
+            Context context = appContext;
+            if (context == null) throw new IOException("Application context ещё не доступен.");
+            File directory = new File(context.getFilesDir(), "logs");
+            if (!directory.exists() && !directory.mkdirs()) {
+                throw new IOException("Не удалось создать каталог журнала аварий.");
+            }
+            File file = new File(directory, "mailcloud-crash.log");
+
+            StringBuilder header = new StringBuilder(512);
+            header.append("\n========== MAILCLOUD CRASH ==========\n");
+            header.append("time=").append(timestamp()).append('\n');
+            header.append("version=").append(BuildConfig.VERSION_NAME)
+                    .append("; version_code=").append(BuildConfig.VERSION_CODE).append('\n');
+            header.append("flavor=").append(BuildConfig.IS_MOBILE ? "Mobile" : "TV")
+                    .append("; package=").append(BuildConfig.APPLICATION_ID).append('\n');
+            header.append("device=").append(Build.MANUFACTURER).append(' ')
+                    .append(Build.MODEL).append("; android=").append(Build.VERSION.RELEASE)
+                    .append("; api=").append(Build.VERSION.SDK_INT).append('\n');
+            header.append("pid=").append(android.os.Process.myPid())
+                    .append("; thread=").append(thread == null ? "unknown" : thread.getName())
+                    .append("; thread_id=").append(thread == null ? -1L : thread.getId()).append('\n');
+            Runtime runtime = Runtime.getRuntime();
+            header.append("heap_used=").append(runtime.totalMemory() - runtime.freeMemory())
+                    .append("; heap_max=").append(runtime.maxMemory()).append('\n');
+            header.append("exception=").append(error == null ? "unknown" : error.getClass().getName())
+                    .append(": ").append(error == null ? "no details" : String.valueOf(error.getMessage()))
+                    .append('\n');
+
+            CrashReportFile.append(file, header.toString(), error);
+        }
+    }
+
+    static boolean hasCrashReport(Context context) {
+        File file = getCrashLogFile(context);
+        if (file == null) return false;
+        File previous = new File(file.getParentFile(), file.getName() + ".1");
+        return CrashReportFile.hasReport(file, previous);
+    }
+
+    static void copyCrashReportTo(Context context, OutputStream destination) throws IOException {
+        if (destination == null) throw new IOException("Не удалось открыть файл назначения.");
+        synchronized (CRASH_LOCK) {
+            File file = getCrashLogFile(context);
+            if (file == null) throw new IOException("Каталог отчёта об аварии недоступен.");
+            File previous = new File(file.getParentFile(), file.getName() + ".1");
+            if (!CrashReportFile.hasReport(file, previous)) {
+                throw new IOException("Отчёт об аварии ещё не создан.");
+            }
+            // Unlike the ordinary error-log export, keep the crash file after copying.
+            CrashReportFile.copyTo(previous, file, destination);
+        }
+    }
+
+    private static File getCrashLogFile(Context context) {
+        Context resolved = context == null ? appContext : context.getApplicationContext();
+        if (resolved == null) return null;
+        File directory = new File(resolved.getFilesDir(), "logs");
+        if (!directory.exists() && !directory.mkdirs()) return null;
+        return new File(directory, "mailcloud-crash.log");
     }
 
     static void record(String category, String source, Throwable error) {
