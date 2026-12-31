@@ -356,6 +356,7 @@ public class MainActivity extends Activity {
     private final Runnable cleanupStatusRefreshRunnable = this::refreshCleanupStatusDialog;
     private final Runnable slideshowAdvanceRunnable = this::advanceSlideshow;
     private final Runnable radioLongPressRunnable = this::handleRadioLongPress;
+    private final Runnable radioReconnectRunnable = this::attemptRadioReconnect;
     private final Runnable slideshowLongPressRunnable = this::handleSlideshowLongPress;
     private final Runnable downLongPressRunnable = this::handleDownLongPress;
     private final Runnable delayedVideoThumbnailRunnable = this::loadNextVisibleVideoThumbnail;
@@ -393,6 +394,12 @@ public class MainActivity extends Activity {
     private String slideshowScheduledMediaUrl;
     private int radioStationIndex;
     private long radioRequestToken;
+    private int radioReconnectAttempts;
+    private boolean radioReconnectPending;
+    private boolean radioRecovering;
+    private ConnectivityManager radioConnectivityManager;
+    private ConnectivityManager.NetworkCallback radioNetworkCallback;
+    private boolean radioNetworkCallbackRegistered;
     private ExoPlayer radioPlayer;
     private String email = "";
     private String password = "";
@@ -491,6 +498,7 @@ public class MainActivity extends Activity {
                 .getBoolean("folder_navigation_mode", false);
         radioStationIndex = getPreferences(Context.MODE_PRIVATE).getInt("radio_index", 0);
         loadRadioStations();
+        registerRadioNetworkCallback();
         email = getPreferences(Context.MODE_PRIVATE).getString("email", "");
         password = decryptCredential(getPreferences(Context.MODE_PRIVATE).getString("password", ""));
         scheduleAutomaticAppUpdateCheck();
@@ -6563,7 +6571,20 @@ public class MainActivity extends Activity {
             radioStations.addAll(RadioStation.load(this));
             radioStationsLoaded = true;
             if (!radioStations.isEmpty()) {
-                radioStationIndex = Math.floorMod(radioStationIndex, radioStations.size());
+                String savedStationUrl = getPreferences(Context.MODE_PRIVATE)
+                        .getString("radio_station_url", "");
+                int savedStationIndex = -1;
+                if (!savedStationUrl.isEmpty()) {
+                    for (int i = 0; i < radioStations.size(); i++) {
+                        if (savedStationUrl.equals(radioStations.get(i).url)) {
+                            savedStationIndex = i;
+                            break;
+                        }
+                    }
+                }
+                radioStationIndex = savedStationIndex >= 0
+                        ? savedStationIndex
+                        : Math.floorMod(radioStationIndex, radioStations.size());
             }
         } catch (Exception exception) {
             radioStationsLoaded = true;
@@ -6573,6 +6594,151 @@ public class MainActivity extends Activity {
     }
 
     private void ensureRadioPlayer() {
+        if (radioPlayer != null) return;
+        radioPlayer = new ExoPlayer.Builder(this).build();
+        radioPlayer.addListener(new Player.Listener() {
+            @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                if (playbackState != Player.STATE_READY
+                        || !radioPlayRequested || radioPaused) return;
+                boolean recovered = radioRecovering;
+                uiHandler.removeCallbacks(radioReconnectRunnable);
+                radioReconnectPending = false;
+                radioReconnectAttempts = 0;
+                radioRecovering = false;
+                radioLoading = false;
+                updateViewerToolbarActions();
+                if (recovered && !isFinishing()) {
+                    Toast.makeText(MainActivity.this, "Радио снова играет.",
+                            Toast.LENGTH_SHORT).show();
+                    AppErrorLog.note("RADIO_RECONNECTED",
+                            "station=" + currentRadioStationName());
+                }
+            }
+
+            @Override
+            public void onPlayerError(PlaybackException error) {
+                radioLoading = false;
+                if (radioPlayRequested && !radioPaused) {
+                    boolean firstFailure = !radioRecovering;
+                    radioRecovering = true;
+                    updateViewerToolbarActions();
+                    AppErrorLog.record("RADIO_PLAYBACK_ERROR",
+                            currentRadioStationName(), error);
+                    if (firstFailure) {
+                        Toast.makeText(MainActivity.this,
+                                "Связь с радио потеряна. Повторно подключаюсь автоматически…",
+                                Toast.LENGTH_LONG).show();
+                    }
+                    scheduleRadioReconnect(false);
+                    return;
+                }
+                updateViewerToolbarActions();
+            }
+        });
+    }
+
+    private String currentRadioStationName() {
+        if (radioStationIndex < 0 || radioStationIndex >= radioStations.size()) return "unknown";
+        return radioStations.get(radioStationIndex).name;
+    }
+
+    private void registerRadioNetworkCallback() {
+        if (radioNetworkCallbackRegistered) return;
+        Object service = getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (!(service instanceof ConnectivityManager)) return;
+        radioConnectivityManager = (ConnectivityManager) service;
+        radioNetworkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                onRadioNetworkAvailable();
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+                if (capabilities != null
+                        && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    onRadioNetworkAvailable();
+                }
+            }
+        };
+        try {
+            radioConnectivityManager.registerDefaultNetworkCallback(radioNetworkCallback);
+            radioNetworkCallbackRegistered = true;
+        } catch (RuntimeException exception) {
+            AppErrorLog.record("RADIO_NETWORK_CALLBACK_REGISTER",
+                    "Не удалось отслеживать восстановление интернет-соединения", exception);
+        }
+    }
+
+    private void unregisterRadioNetworkCallback() {
+        if (!radioNetworkCallbackRegistered || radioConnectivityManager == null
+                || radioNetworkCallback == null) return;
+        try {
+            radioConnectivityManager.unregisterNetworkCallback(radioNetworkCallback);
+        } catch (RuntimeException exception) {
+            AppErrorLog.record("RADIO_NETWORK_CALLBACK_UNREGISTER",
+                    "Не удалось отключить мониторинг радио-соединения", exception);
+        } finally {
+            radioNetworkCallbackRegistered = false;
+            radioNetworkCallback = null;
+            radioConnectivityManager = null;
+        }
+    }
+
+    private void onRadioNetworkAvailable() {
+        uiHandler.post(() -> {
+            if (!radioPlayRequested || radioPaused || radioLoading || !radioRecovering) return;
+            if (radioPlayer != null
+                    && (radioPlayer.isPlaying()
+                        || radioPlayer.getPlaybackState() == Player.STATE_BUFFERING)) return;
+            scheduleRadioReconnect(true);
+        });
+    }
+
+    private void scheduleRadioReconnect(boolean networkRestored) {
+        if (!radioPlayRequested || radioPaused || isFinishing()) return;
+        if (radioReconnectPending && !networkRestored) return;
+        if (radioReconnectPending) uiHandler.removeCallbacks(radioReconnectRunnable);
+
+        long delayMillis;
+        if (networkRestored) {
+            delayMillis = 750L;
+        } else {
+            radioReconnectAttempts++;
+            delayMillis = RadioReconnectPolicy.delayMillis(radioReconnectAttempts);
+        }
+        radioReconnectPending = true;
+        radioLoading = false;
+        updateViewerToolbarActions();
+        AppErrorLog.note("RADIO_RECONNECT_SCHEDULED",
+                "station=" + currentRadioStationName()
+                        + "; attempt=" + radioReconnectAttempts
+                        + "; delay_ms=" + delayMillis
+                        + "; network_restored=" + networkRestored);
+        uiHandler.postDelayed(radioReconnectRunnable, delayMillis);
+    }
+
+    private void attemptRadioReconnect() {
+        radioReconnectPending = false;
+        if (!radioPlayRequested || radioPaused || isFinishing()) {
+            updateViewerToolbarActions();
+            return;
+        }
+        if (radioPlayer != null
+                && (radioPlayer.isPlaying()
+                    || radioPlayer.getPlaybackState() == Player.STATE_BUFFERING)) {
+            updateViewerToolbarActions();
+            return;
+        }
+        AppErrorLog.note("RADIO_RECONNECT_ATTEMPT",
+                "station=" + currentRadioStationName()
+                        + "; attempt=" + radioReconnectAttempts);
+        playRadioStationInternal(radioStationIndex, true);
+    }
+
+    private void startRadioPlayback() {
         if (radioPlayer != null) return;
         radioPlayer = new ExoPlayer.Builder(this).build();
         radioPlayer.addListener(new Player.Listener() {
@@ -6602,18 +6768,27 @@ public class MainActivity extends Activity {
     }
 
     private void playRadioStation(int index) {
+        uiHandler.removeCallbacks(radioReconnectRunnable);
+        radioReconnectPending = false;
+        radioReconnectAttempts = 0;
+        radioRecovering = false;
+        playRadioStationInternal(index, false);
+    }
+
+    private void playRadioStationInternal(int index, boolean reconnecting) {
         loadRadioStations();
         if (radioStations.isEmpty()) return;
         radioStationIndex = Math.floorMod(index, radioStations.size());
+        RadioStation station = radioStations.get(radioStationIndex);
         getPreferences(Context.MODE_PRIVATE).edit()
                 .putInt("radio_index", radioStationIndex)
+                .putString("radio_station_url", station.url)
                 .apply();
 
-        RadioStation station = radioStations.get(radioStationIndex);
         long requestToken = ++radioRequestToken;
         radioPlayRequested = true;
         radioLoading = true;
-        radioPaused = false;
+        if (!reconnecting) radioPaused = false;
         updateViewerToolbarActions();
 
         radioWorker.execute(() -> {
@@ -6630,12 +6805,25 @@ public class MainActivity extends Activity {
                 if (isFinishing() || requestToken != radioRequestToken) return;
                 radioLoading = false;
                 if (resultUrl == null || resultUrl.trim().isEmpty()) {
-                    radioPlayRequested = false;
-                    radioPaused = false;
-                    updateViewerToolbarActions();
-                    Toast.makeText(this,
-                            "Не удалось открыть «" + station.name + "»: " + resultError,
-                            Toast.LENGTH_LONG).show();
+                    if (radioPlayRequested && !radioPaused) {
+                        boolean firstFailure = !radioRecovering;
+                        radioRecovering = true;
+                        updateViewerToolbarActions();
+                        AppErrorLog.record("RADIO_STREAM_RESOLVE",
+                                station.name, new IOException(
+                                        resultError == null ? "Не удалось разрешить URL потока." : resultError));
+                        if (firstFailure) {
+                            Toast.makeText(this,
+                                    "Не удалось подключиться к «" + station.name
+                                            + "». Повторю попытку автоматически.",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                        scheduleRadioReconnect(false);
+                    } else {
+                        radioPlayRequested = false;
+                        radioPaused = false;
+                        updateViewerToolbarActions();
+                    }
                     return;
                 }
                 ensureRadioPlayer();
@@ -6644,7 +6832,9 @@ public class MainActivity extends Activity {
                 radioPlayer.play();
                 radioPlayRequested = true;
                 updateViewerToolbarActions();
-                Toast.makeText(this, "Радио: " + station.name, Toast.LENGTH_SHORT).show();
+                if (!reconnecting) {
+                    Toast.makeText(this, "Радио: " + station.name, Toast.LENGTH_SHORT).show();
+                }
             });
         });
     }
@@ -6732,12 +6922,20 @@ public class MainActivity extends Activity {
         }
 
         if (radioPaused) {
-            radioPlayer.play();
             radioPaused = false;
-            Toast.makeText(this, "Радио продолжает играть.", Toast.LENGTH_SHORT).show();
+            int state = radioPlayer == null ? Player.STATE_IDLE : radioPlayer.getPlaybackState();
+            if (radioRecovering || state == Player.STATE_IDLE || state == Player.STATE_ENDED) {
+                if (!radioRecovering) radioRecovering = true;
+                scheduleRadioReconnect(true);
+            } else if (radioPlayer != null) {
+                radioPlayer.play();
+                Toast.makeText(this, "Радио продолжает играть.", Toast.LENGTH_SHORT).show();
+            }
         } else {
-            radioPlayer.pause();
             radioPaused = true;
+            uiHandler.removeCallbacks(radioReconnectRunnable);
+            radioReconnectPending = false;
+            if (radioPlayer != null) radioPlayer.pause();
             Toast.makeText(this, "Радио на паузе.", Toast.LENGTH_SHORT).show();
         }
         updateViewerToolbarActions();
@@ -6852,6 +7050,10 @@ public class MainActivity extends Activity {
     }
 
     private void stopRadioPlayback() {
+        uiHandler.removeCallbacks(radioReconnectRunnable);
+        radioReconnectPending = false;
+        radioReconnectAttempts = 0;
+        radioRecovering = false;
         radioRequestToken++;
         radioLoading = false;
         radioPlayRequested = false;
@@ -6868,8 +7070,14 @@ public class MainActivity extends Activity {
             stopRadioPlayback();
         } else if (radioPlayRequested || (radioPlayer != null && radioPlayer.isPlaying())) {
             if (radioPaused && radioPlayer != null) {
-                radioPlayer.play();
                 radioPaused = false;
+                int state = radioPlayer.getPlaybackState();
+                if (radioRecovering || state == Player.STATE_IDLE || state == Player.STATE_ENDED) {
+                    if (!radioRecovering) radioRecovering = true;
+                    scheduleRadioReconnect(true);
+                } else {
+                    radioPlayer.play();
+                }
                 updateViewerToolbarActions();
             } else {
                 // Radio audio and slideshow navigation are independent controls.
@@ -6885,8 +7093,10 @@ public class MainActivity extends Activity {
             viewerSlideshowAction.setText(slideshowActive ? "Ⅱ Слайд" : "▶ Слайд");
         }
         if (viewerRadioToggleAction != null) {
-            viewerRadioToggleAction.setText(
-                    radioPlayRequested && !radioPaused || radioLoading ? "Ⅱ Радио" : "▶ Радио");
+            String radioLabel = radioRecovering || radioReconnectPending
+                    ? "↻ Радио"
+                    : (radioPlayRequested && !radioPaused || radioLoading ? "Ⅱ Радио" : "▶ Радио");
+            viewerRadioToggleAction.setText(radioLabel);
         }
     }
 
@@ -8013,6 +8223,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         persistGalleryPosition();
+        unregisterRadioNetworkCallback();
+        uiHandler.removeCallbacks(radioReconnectRunnable);
         uiHandler.removeCallbacks(radioLongPressRunnable);
         uiHandler.removeCallbacks(downLongPressRunnable);
         if (radioStationDialog != null && radioStationDialog.isShowing()) {

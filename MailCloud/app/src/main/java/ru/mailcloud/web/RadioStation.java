@@ -12,6 +12,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -63,6 +64,7 @@ final class RadioStation {
                     if (!isHttpUrl(url) || !seen.add(url)) continue;
                     String name = knownNames.get(url);
                     if (name == null || name.trim().isEmpty()) name = fallbackName(url);
+                    if (!RadioStationFilter.isAllowed(name, url)) continue;
                     stations.add(new RadioStation(name, url));
                 }
             }
@@ -71,11 +73,39 @@ final class RadioStation {
             stations.clear();
             seen.clear();
             for (Map.Entry<String, String> entry : knownNames.entrySet()) {
-                stations.add(new RadioStation(entry.getValue(), entry.getKey()));
+                if (RadioStationFilter.isAllowed(entry.getValue(), entry.getKey())) {
+                    stations.add(new RadioStation(entry.getValue(), entry.getKey()));
+                    seen.add(entry.getKey());
+                }
             }
         }
 
+        // Add selected official streams that are not present in the legacy URL dump.
+        addCuratedStation(stations, seen, "Radio Monte Carlo — основной эфир",
+                "https://montecarlo.hostingradio.ru/montecarlo96.aacp");
+        addCuratedStation(stations, seen, "Monte Carlo — Золотая коллекция",
+                "https://mc-mcgold.hostingradio.ru/mcgold96.aacp");
+        addCuratedStation(stations, seen, "Monte Carlo — Санкт-Петербург",
+                "https://icecast227.ptspb.ru:8443/monte");
+        addCuratedStation(stations, seen, "Monte Carlo — Monte Italiano",
+                "https://mc-italiano.hostingradio.ru/italiano96.aacp");
+        addCuratedStation(stations, seen, "Радио Шоколад",
+                "https://choco.hostingradio.ru:10010/fm");
+
+        Collections.sort(stations, (left, right) -> {
+            int groupCompare = Integer.compare(
+                    RadioStationFilter.groupOrder(left.name, left.url),
+                    RadioStationFilter.groupOrder(right.name, right.url));
+            if (groupCompare != 0) return groupCompare;
+            return left.name.compareToIgnoreCase(right.name);
+        });
         return Collections.unmodifiableList(stations);
+    }
+
+    private static void addCuratedStation(
+            List<RadioStation> stations, Set<String> seen, String name, String url) {
+        if (url == null || !seen.add(url) || !RadioStationFilter.isAllowed(name, url)) return;
+        stations.add(new RadioStation(name, url));
     }
 
     private static boolean isHttpUrl(String value) {
@@ -103,6 +133,38 @@ final class RadioStation {
         add(names, "Radio 105 Network", "http://icecast.unitedradio.it/Radio105.mp3");
         add(names, "1LIVE", "http://wdr-1live-live.icecast.wdr.de/wdr/1live/live/mp3/128/stream.mp3");
         add(names, "Chocolate FM", "http://streaming5.elitecomunicacion.es:8082/live.mp3");
+        add(names, "Monte Carlo — RMC Great Artists",
+                "http://edge.radiomontecarlo.net/rmcweb007");
+        add(names, "Monte Carlo — RMC Hits",
+                "http://edge.radiomontecarlo.net/rmcweb001");
+        add(names, "Monte Carlo — RMC New Classics",
+                "http://edge.radiomontecarlo.net/rmcweb011");
+        add(names, "1000 Christmas Hits",
+                "http://1000christmashits.stream.laut.fm/1000christmashits");
+        add(names, "Antenne Bayern — Weihnachts-Hits",
+                "http://mp3channels.webradio.antenne.de/weihnachts-hits");
+        add(names, "Christmas Radio Storm",
+                "http://www.radiostorm.com/christmas.pls");
+        add(names, "Radio Holiday",
+                "http://stream.radioholiday.it:8000/");
+        add(names, "Christmas Schlager",
+                "https://christmas-schlager-high.rautemusik.fm/?ref=radiobrowser");
+        add(names, "Weihnachten Radio",
+                "https://weihnachten-high.rautemusik.fm/?ref=radiobrowser");
+        add(names, "Antenne NRW — Weihnachts-Hits",
+                "http://stream.antenne.de/antenne-nrw-weihnachts-hits/stream/mp3");
+        add(names, "Metro Xmas",
+                "https://eu1.reliastream.com/proxy/metroxmas?mp=/MCR");
+        add(names, "Christmas FM 2548",
+                "https://christmasfm.cdnstream1.com/2548_128.mp3");
+        add(names, "Christmas FM 2551",
+                "https://christmasfm.cdnstream1.com/2551_128.mp3");
+        add(names, "Christmas Carols",
+                "https://2.mystreaming.net/er/christmascarols/icecast.audio");
+        add(names, "Hits 1 Christmas",
+                "https://hits1christmas-audiomediaradio.radioca.st/christmas");
+        add(names, "Радио Шоколад",
+                "https://choco.hostingradio.ru:10010/fm");
         add(names, "1000 HITS 80s", "http://c2.auracast.net:8048/stream");
         add(names, "Antenne Bayern", "http://mp3channels.webradio.antenne.de/antenne");
         add(names, "Gold", "https://media-ssl.musicradio.com/GoldMP3");
