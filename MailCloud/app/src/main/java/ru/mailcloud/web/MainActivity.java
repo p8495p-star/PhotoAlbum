@@ -6738,7 +6738,7 @@ public class MainActivity extends Activity {
         playRadioStationInternal(radioStationIndex, true);
     }
 
-    private void startRadioPlayback() {
+    private void ensureRadioPlayer() {
         if (radioPlayer != null) return;
         radioPlayer = new ExoPlayer.Builder(this).build();
         radioPlayer.addListener(new Player.Listener() {
@@ -6910,13 +6910,7 @@ public class MainActivity extends Activity {
     }
 
     private void toggleRadioPauseDuringSlideshow() {
-        if (radioLoading) {
-            Toast.makeText(this, "Радио ещё подключается.", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (!radioPlayRequested || radioPlayer == null
-                || radioPlayer.getPlaybackState() == Player.STATE_IDLE
-                || radioPlayer.getPlaybackState() == Player.STATE_ENDED) {
+        if (!radioPlayRequested) {
             Toast.makeText(this, "Радио сейчас не воспроизводится.", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -6924,14 +6918,16 @@ public class MainActivity extends Activity {
         if (radioPaused) {
             radioPaused = false;
             int state = radioPlayer == null ? Player.STATE_IDLE : radioPlayer.getPlaybackState();
-            if (radioRecovering || state == Player.STATE_IDLE || state == Player.STATE_ENDED) {
+            if (radioRecovering || radioPlayer == null
+                    || state == Player.STATE_IDLE || state == Player.STATE_ENDED) {
                 if (!radioRecovering) radioRecovering = true;
                 scheduleRadioReconnect(true);
-            } else if (radioPlayer != null) {
+            } else {
                 radioPlayer.play();
                 Toast.makeText(this, "Радио продолжает играть.", Toast.LENGTH_SHORT).show();
             }
         } else {
+            // A manual pause must also stop retries while the player is already IDLE.
             radioPaused = true;
             uiHandler.removeCallbacks(radioReconnectRunnable);
             radioReconnectPending = false;
