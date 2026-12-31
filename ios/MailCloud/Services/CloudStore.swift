@@ -282,15 +282,14 @@ final class CloudStore: ObservableObject {
         var byHash: [String: [CloudItem]] = [:]
 
         for item in candidates {
-                try Task.checkCancellation()
-                processed += 1
-                duplicateStatus = "Проверяю SHA-256: \(processed) из \(totalCandidates)"
-                do {
-                    let hash = try await client.sha256(item)
-                    byHash["\(item.size):\(hash)", default: []].append(item)
-                } catch {
-                    AppLog.record("DUPLICATE_HASH", error: error)
-                }
+            try Task.checkCancellation()
+            processed += 1
+            duplicateStatus = "Проверяю SHA-256: \(processed) из \(totalCandidates)"
+            do {
+                let hash = try await client.sha256(item)
+                byHash["\(item.size):\(hash)", default: []].append(item)
+            } catch {
+                AppLog.record("DUPLICATE_HASH", error: error)
             }
         }
 

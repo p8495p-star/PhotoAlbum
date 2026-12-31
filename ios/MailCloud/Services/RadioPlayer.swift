@@ -66,6 +66,7 @@ final class RadioPlayer: ObservableObject {
     }
 
     func play() {
+        retryAttempt = 0
         playbackRequested = true
         if let player {
             player.play()
@@ -211,6 +212,10 @@ final class RadioPlayer: ObservableObject {
             Task { @MainActor [weak self] in self?.previous() }
             return .success
         }
+        center.stopCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.stop() }
+            return .success
+        }
         center.changePlaybackPositionCommand.isEnabled = false
     }
 
@@ -235,7 +240,6 @@ final class RadioPlayer: ObservableObject {
         isPlaying = true
         isRecovering = false
         statusText = currentStation.name
-        retryAttempt = 0
         updateNowPlaying()
     }
 
