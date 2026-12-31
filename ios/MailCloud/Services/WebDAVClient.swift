@@ -155,10 +155,6 @@ actor WebDAVClient {
         return data
     }
 
-    func makeVideoAsset(for item: CloudItem) -> AVURLAsset {
-        AVURLAsset(url: item.url, options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": authorization]])
-    }
-
     func sha256(_ item: CloudItem) async throws -> String {
         guard isInsideRoot(item.url) else { throw messageError("Отклонён адрес файла вне Mail.ru WebDAV.") }
         let (temporaryURL, response) = try await session.download(for: makeRequest(item.url))

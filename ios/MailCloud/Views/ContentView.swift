@@ -125,6 +125,7 @@ private struct CloudBrowserView: View {
     @State private var showingDeleteUploaded = false
     @State private var deleteCandidates: [PickedMedia] = []
     @State private var operationMessage: String?
+    @State private var pendingUploadMessage: String?
     @State private var isDeletingLocal = false
 
     var body: some View {
@@ -132,6 +133,12 @@ private struct CloudBrowserView: View {
             Group {
                 if store.isLoading && store.items.isEmpty {
                     ProgressView("Загружаю список файлов…")
+                } else if store.items.isEmpty && store.errorMessage != nil {
+                    ContentUnavailableView(
+                        "Не удалось загрузить содержимое",
+                        systemImage: "exclamationmark.triangle",
+                        description: Text(store.errorMessage ?? "Ошибка подключения к облаку.")
+                    )
                 } else if store.items.isEmpty {
                     ContentUnavailableView(
                         "Папка пуста",
@@ -157,11 +164,13 @@ private struct CloudBrowserView: View {
                                     }
                                 }
                                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                    Button(role: .destructive) {
-                                        pendingCloudDelete = item
-                                        showingCloudDelete = true
-                                    } label: {
-                                        Label("Удалить", systemImage: "trash")
+                                    if !item.isDirectory {
+                                        Button(role: .destructive) {
+                                            pendingCloudDelete = item
+                                            showingCloudDelete = true
+                                        } label: {
+                                            Label("Удалить", systemImage: "trash")
+                                        }
                                     }
                                 }
                         }
@@ -211,10 +220,11 @@ private struct CloudBrowserView: View {
                 }
             }
             .overlay(alignment: .bottom) {
-                if !store.uploadStatus.isEmpty {
+                if !store.uploadStatus.isEmpty || isDeletingLocal {
                     HStack(spacing: 10) {
                         ProgressView()
-                        Text(store.uploadStatus).font(.footnote).lineLimit(2)
+                        Text(isDeletingLocal ? "Удаляю выбранные оригиналы из Фото…" : store.uploadStatus)
+                            .font(.footnote).lineLimit(2)
                     }
                     .padding(12)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
@@ -242,11 +252,13 @@ private struct CloudBrowserView: View {
                         if !outcome.catalogWarnings.isEmpty {
                             messages.append(outcome.catalogWarnings.joined(separator: "\n"))
                         }
-                        operationMessage = messages.joined(separator: "\n\n")
-
+                        let summary = messages.joined(separator: "\n\n")
                         deleteCandidates = outcome.uploaded.filter { $0.assetIdentifier != nil }
                         if !deleteCandidates.isEmpty {
+                            pendingUploadMessage = summary
                             showingDeleteUploaded = true
+                        } else {
+                            operationMessage = summary
                         }
                     }
                 }
@@ -304,10 +316,17 @@ private struct CloudBrowserView: View {
                         }
                         isDeletingLocal = false
                         deleteCandidates = []
+                        operationMessage = [pendingUploadMessage, operationMessage]
+                            .compactMap { $0 }
+                            .filter { !$0.isEmpty }
+                            .joined(separator: "\n\n")
+                        pendingUploadMessage = nil
                     }
                 }
                 Button("Оставить оригиналы на iPhone", role: .cancel) {
                     deleteCandidates = []
+                    operationMessage = pendingUploadMessage
+                    pendingUploadMessage = nil
                 }
             } message: {
                 Text("Удаление затронет только \(deleteCandidates.count) файлов, загрузка которых завершилась успешно и для которых iOS вернул идентификатор оригинала. Неудачные загрузки не будут удаляться.")

@@ -1,6 +1,6 @@
 import Foundation
 
-struct CloudItem: Identifiable, Hashable {
+struct CloudItem: Identifiable, Hashable, Sendable {
     let url: URL
     let name: String
     let isDirectory: Bool
@@ -22,14 +22,14 @@ struct CloudItem: Identifiable, Hashable {
     }
 }
 
-struct RemoteMetadata {
+struct RemoteMetadata: Sendable {
     let size: Int64
     let modifiedAt: Date?
     let createdAt: Date?
     let etag: String?
 }
 
-struct PickedMedia: Identifiable {
+struct PickedMedia: Identifiable, Sendable {
     let id = UUID()
     let fileURL: URL
     let fileName: String
@@ -37,7 +37,7 @@ struct PickedMedia: Identifiable {
     let assetIdentifier: String?
 }
 
-struct UploadOutcome {
+struct UploadOutcome: Sendable {
     let uploaded: [PickedMedia]
     let failures: [String]
     let catalogWarnings: [String]
@@ -46,12 +46,12 @@ struct UploadOutcome {
     var totalCount: Int { uploaded.count + failures.count }
 }
 
-struct DuplicateGroup: Identifiable {
+struct DuplicateGroup: Identifiable, Sendable {
     let id: String
     let files: [CloudItem]
 }
 
-struct FolderLocation: Identifiable {
+struct FolderLocation: Identifiable, Sendable {
     let id: String
     let url: URL
     let name: String

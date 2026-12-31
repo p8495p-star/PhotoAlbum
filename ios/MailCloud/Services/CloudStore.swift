@@ -191,7 +191,11 @@ final class CloudStore: ObservableObject {
 
     func makeVideoPlayer(for item: CloudItem) async throws -> AVPlayer {
         guard let client else { throw notConnectedError() }
-        let asset = await client.makeVideoAsset(for: item)
+        let authorization = await client.authorizationHeader()
+        let asset = AVURLAsset(
+            url: item.url,
+            options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": authorization]]
+        )
         return AVPlayer(playerItem: AVPlayerItem(asset: asset))
     }
 
