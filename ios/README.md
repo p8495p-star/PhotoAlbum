@@ -18,9 +18,23 @@ Native SwiftUI iPhone/iPad companion for the existing MailCloud Android TV/mobil
 
 Open ios/MailCloud.xcodeproj in Xcode and build the MailCloud scheme for an iPhone Simulator or a connected device.
 
-GitHub Actions builds an unsigned iOS Simulator app on each push to feature/mailcloud-ios-native. That artifact is for simulator testing only; it is not an installable iPhone IPA.
+GitHub Actions builds both:
+- an unsigned iOS Simulator app for simulator testing;
+- an unsigned arm64 iPhone app packaged as `MailCloud-iOS-Unsigned.ipa`.
 
-To install on a real iPhone, the project must be signed with an Apple Development team in Xcode. TestFlight/App Store distribution additionally requires the corresponding Apple Developer account, signing and App Store Connect setup.
+The IPA is intentionally unsigned. It is not installable on an iPhone until it is signed with a development provisioning profile. For Windows users with a free Apple ID, Sideloadly can sign and install this IPA. TestFlight and App Store distribution require the paid Apple Developer Program and App Store Connect setup.
+
+## Install on a real iPhone from Windows (free Apple ID)
+
+1. Open the repository on GitHub and select **Actions → Build MailCloud iOS**.
+2. Select **Run workflow**, choose branch `feature/mailcloud-ios-native`, and start the workflow. A push to that branch also starts a build automatically.
+3. When the run finishes successfully, open its **Artifacts** section and download `MailCloud-iOS-Unsigned-IPA`. Extract the downloaded ZIP; inside is `MailCloud-iOS-Unsigned.ipa`.
+4. Install Sideloadly from the official site: https://sideloadly.io/.
+5. Connect the iPhone to the Windows PC over USB, unlock it, and tap **Trust This Computer** on the iPhone. Install/enable Apple device drivers if Windows or Sideloadly asks.
+6. Open Sideloadly, select the connected iPhone, drag `MailCloud-iOS-Unsigned.ipa` into the IPA field, enter your Apple ID in Sideloadly, and press **Start**. Complete Apple's two-factor sign-in prompt if requested. Do not send your Apple ID password or verification code in chat.
+7. On the iPhone, enable **Settings → Privacy & Security → Developer Mode** if iOS requests it, restart and confirm. If iOS asks you to trust the developer, open **Settings → General → VPN & Device Management** and trust the Apple ID developer profile.
+
+This project currently targets iOS 17.0 or later. A free Apple ID creates a short-lived personal development signature (typically 7 days), so the app must be re-signed/reinstalled when that profile expires. This is for your own test device, not public distribution.
 
 ## Photos privacy and deletion safety
 
