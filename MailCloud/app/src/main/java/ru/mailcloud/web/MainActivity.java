@@ -6738,25 +6738,6 @@ public class MainActivity extends Activity {
         playRadioStationInternal(radioStationIndex, true);
     }
 
-    private void ensureRadioPlayer() {
-        if (radioPlayer != null) return;
-        radioPlayer = new ExoPlayer.Builder(this).build();
-        radioPlayer.addListener(new Player.Listener() {
-            @Override
-            public void onPlayerError(PlaybackException error) {
-                radioLoading = false;
-                radioPlayRequested = false;
-                radioPaused = false;
-                updateViewerToolbarActions();
-                String message = error.getMessage();
-                Toast.makeText(MainActivity.this,
-                        "Радио не удалось запустить" +
-                                (message == null ? "" : ": " + message),
-                        Toast.LENGTH_LONG).show();
-            }
-        });
-    }
-
     private void startRadioPlayback() {
         loadRadioStations();
         if (radioStations.isEmpty()) {
