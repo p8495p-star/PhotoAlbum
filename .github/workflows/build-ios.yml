@@ -1,6 +1,7 @@
 name: Build MailCloud iOS
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - feature/mailcloud-ios-native
@@ -45,5 +46,45 @@ jobs:
         with:
           name: MailCloud-iOS-Simulator
           path: ${{ runner.temp }}/MailCloud-iOS-Simulator.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build unsigned iPhone app (arm64)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios/MailCloud.xcodeproj \
+            -scheme MailCloud \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -derivedDataPath "$RUNNER_TEMP/MailCloudDeviceDerivedData" \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+          APP="$RUNNER_TEMP/MailCloudDeviceDerivedData/Build/Products/Release-iphoneos/MailCloud.app"
+          test -d "$APP"
+
+          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          test -n "$EXECUTABLE"
+          test -n "$BUNDLE_ID"
+          test -f "$APP/$EXECUTABLE"
+          /usr/bin/lipo -verify_arch arm64 "$APP/$EXECUTABLE"
+
+          STAGING="$RUNNER_TEMP/MailCloud-Unsigned-IPA"
+          mkdir -p "$STAGING/Payload"
+          ditto "$APP" "$STAGING/Payload/MailCloud.app"
+          (cd "$STAGING" && /usr/bin/zip -qry "$RUNNER_TEMP/MailCloud-iOS-Unsigned.ipa" Payload)
+          /usr/bin/unzip -t "$RUNNER_TEMP/MailCloud-iOS-Unsigned.ipa"
+          echo "Packaged unsigned iPhone app: $BUNDLE_ID ($EXECUTABLE, arm64)"
+
+      - name: Upload unsigned iPhone IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: MailCloud-iOS-Unsigned-IPA
+          path: ${{ runner.temp }}/MailCloud-iOS-Unsigned.ipa
           if-no-files-found: error
           retention-days: 14
