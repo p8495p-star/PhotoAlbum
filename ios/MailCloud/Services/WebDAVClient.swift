@@ -196,13 +196,16 @@ actor WebDAVClient {
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         if createOnly { request.setValue("*", forHTTPHeaderField: "If-None-Match") }
         let (_, response) = try await session.upload(for: request, from: Data(text.utf8))
-        if [200, 201, 202, 204].contains(response.statusCode) { return }
-        if createOnly && response.statusCode == 412 {
+        guard let http = response as? HTTPURLResponse else {
+            throw messageError("Сервер не вернул HTTP-ответ.")
+        }
+        if [200, 201, 202, 204].contains(http.statusCode) { return }
+        if createOnly && http.statusCode == 412 {
             let (existing, readResponse) = try await send(makeRequest(url))
             if readResponse.statusCode == 200, String(data: existing, encoding: .utf8) == text { return }
             throw messageError("Конфликт неизменяемого события общего каталога.")
         }
-        throw httpError(response.statusCode)
+        throw httpError(http.statusCode)
     }
 
     func readText(_ url: URL, limit: Int = 256 * 1024) async throws -> String {
