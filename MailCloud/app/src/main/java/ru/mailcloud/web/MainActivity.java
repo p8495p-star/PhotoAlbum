@@ -66,6 +66,7 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.documentfile.provider.DocumentFile;
 import androidx.exifinterface.media.ExifInterface;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
@@ -6584,7 +6585,9 @@ public class MainActivity extends Activity {
                 }
                 radioStationIndex = savedStationIndex >= 0
                         ? savedStationIndex
-                        : Math.floorMod(radioStationIndex, radioStations.size());
+                        : (savedStationUrl.isEmpty()
+                                ? Math.floorMod(radioStationIndex, radioStations.size())
+                                : 0);
             }
         } catch (Exception exception) {
             radioStationsLoaded = true;
@@ -6808,7 +6811,14 @@ public class MainActivity extends Activity {
                     return;
                 }
                 ensureRadioPlayer();
-                radioPlayer.setMediaItem(MediaItem.fromUri(resultUrl));
+                String lowerStreamUrl = resultUrl.toLowerCase(Locale.US);
+                MediaItem radioItem = lowerStreamUrl.contains(".m3u8")
+                        ? new MediaItem.Builder()
+                                .setUri(resultUrl)
+                                .setMimeType(MimeTypes.APPLICATION_M3U8)
+                                .build()
+                        : MediaItem.fromUri(resultUrl);
+                radioPlayer.setMediaItem(radioItem);
                 radioPlayer.prepare();
                 radioPlayer.play();
                 radioPlayRequested = true;
@@ -6823,6 +6833,8 @@ public class MainActivity extends Activity {
     private String resolveRadioStreamUrl(String sourceUrl) throws IOException {
         String path = Uri.parse(sourceUrl).getPath();
         String lowerPath = path == null ? "" : path.toLowerCase(Locale.US);
+        // Keep HLS .m3u8 manifests intact: Media3's HLS module opens them directly.
+        // Only legacy PLS/M3U/ASX/WAX text playlists need resolving here.
         boolean isPlaylist = lowerPath.endsWith(".pls")
                 || lowerPath.endsWith(".m3u")
                 || lowerPath.endsWith(".asx")
