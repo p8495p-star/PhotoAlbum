@@ -115,7 +115,7 @@ extension WebDAVClient {
     }
 
     private func catalogDeviceID() -> String {
-        let key = "mailcloud.sharedCatalog.deviceId"
+        let key = "mailcloud.sharedCatalog.deviceId.\(catalogAccountScope)"
         if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
             return existing
         }

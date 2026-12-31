@@ -7,8 +7,13 @@ actor WebDAVClient {
 
     private let session: URLSession
     private let authorization: String
+    let catalogAccountScope: String
 
     init(email: String, password: String) {
+        let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        catalogAccountScope = SHA256.hash(data: Data(normalizedEmail.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
         authorization = "Basic " + Data("\(email):\(password)".utf8).base64EncodedString()
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
