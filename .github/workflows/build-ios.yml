@@ -71,7 +71,7 @@ jobs:
           test -n "$EXECUTABLE"
           test -n "$BUNDLE_ID"
           test -f "$APP/$EXECUTABLE"
-          /usr/bin/lipo -verify_arch arm64 "$APP/$EXECUTABLE"
+          /usr/bin/lipo "$APP/$EXECUTABLE" -verify_arch arm64
 
           STAGING="$RUNNER_TEMP/MailCloud-Unsigned-IPA"
           mkdir -p "$STAGING/Payload"
