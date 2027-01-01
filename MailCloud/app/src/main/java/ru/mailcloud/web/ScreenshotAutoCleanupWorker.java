@@ -283,12 +283,6 @@ public final class ScreenshotAutoCleanupWorker extends Worker {
                     "Доступ к облаку Mail.ru", authenticationError);
             return Result.failure();
         } catch (IOException ioError) {
-            if (ScreenshotNetworkFailureClassifier.isExpectedCancellation(
-                    ioError, Thread.currentThread().isInterrupted())) {
-                AppErrorLog.note("SCREENSHOT_AUTO_CLEANUP_INTERRUPTED",
-                        "Фоновая проверка отменена системой; курсор сохранён для продолжения.");
-                return Result.retry();
-            }
             AppErrorLog.record("SCREENSHOT_AUTO_CLEANUP_IO",
                     "Фоновая проверка WebDAV", ioError);
             return isAuthenticationFailure(ioError) ? Result.failure() : Result.retry();

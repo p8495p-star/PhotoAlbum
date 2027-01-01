@@ -27,6 +27,15 @@ final class CleanupProgressFormatter {
         return "Состояние неизвестно";
     }
 
+    static boolean shouldWaitForDuplicateIndex(boolean duplicate,
+                                                boolean automaticIndexSyncScheduled,
+                                                boolean foregroundIndexScanInProgress,
+                                                boolean hasActiveWork) {
+        return duplicate
+                && (automaticIndexSyncScheduled || foregroundIndexScanInProgress)
+                && !hasActiveWork;
+    }
+
     static String screenshotCompletionLabel(int remainingToClassify, int remainingToDelete) {
         return remainingToClassify > 0 || remainingToDelete > 0
                 ? "Партия завершена; остались необработанные файлы"

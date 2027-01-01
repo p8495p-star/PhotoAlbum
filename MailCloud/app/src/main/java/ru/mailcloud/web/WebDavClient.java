@@ -38,6 +38,8 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.function.BooleanSupplier;
 import org.xml.sax.SAXException;
 import org.xml.sax.helpers.DefaultHandler;
@@ -48,8 +50,12 @@ final class WebDavClient {
     private static final int READ_TIMEOUT_MS = 120000;
     private static final int DATABASE_BATCH_SIZE = 300;
     private static final MediaType XML = MediaType.parse("application/xml; charset=utf-8");
+    private static final Pattern CONTENT_RANGE_PATTERN =
+            Pattern.compile("(?i)^bytes\\s+(\\d+)-(\\d+)/(\\d+)$");
+
     private final String baseUrl;
     private final String authorization;
+    private volatile boolean metadataSuffixRangeUnsupported;
     private final OkHttpClient http = new OkHttpClient.Builder()
             .connectTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .readTimeout(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -963,9 +969,38 @@ final class WebDavClient {
     byte[] downloadMetadataSuffix(String fileUrl, long totalBytes, int maxBytes)
             throws IOException {
         if (maxBytes <= 0) throw new IOException("Некорректный размер диапазона WebDAV.");
-        if (totalBytes <= 0L) return new byte[0];
-        long start = Math.max(0L, totalBytes - maxBytes);
-        return downloadRange(fileUrl, start, maxBytes, 20L, null);
+        if (totalBytes <= 0L || metadataSuffixRangeUnsupported) return new byte[0];
+        try {
+            // RFC 7233 suffix byte-range form. Some WebDAV gateways return the
+            // first chunk for an explicit non-zero offset; "bytes=-N" asks for
+            // the actual end of the representation without downloading the file.
+            return downloadRange(fileUrl, 0L, maxBytes, 20L, null, true, totalBytes);
+        } catch (UnsupportedMetadataSuffixRangeException unsupported) {
+            metadataSuffixRangeUnsupported = true;
+            throw unsupported;
+        }
+    }
+
+    static boolean isValidMetadataSuffixContentRange(String value,
+                                                      long expectedTotalBytes,
+                                                      int maxBytes) {
+        if (value == null || expectedTotalBytes <= 0L || maxBytes <= 0) return false;
+        Matcher matcher = CONTENT_RANGE_PATTERN.matcher(value.trim());
+        if (!matcher.matches()) return false;
+        try {
+            long start = Long.parseLong(matcher.group(1));
+            long end = Long.parseLong(matcher.group(2));
+            long total = Long.parseLong(matcher.group(3));
+            return start >= 0L && end >= start && total == expectedTotalBytes
+                    && end == expectedTotalBytes - 1L
+                    && end - start + 1L <= maxBytes;
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
+    }
+
+    private static final class UnsupportedMetadataSuffixRangeException extends IOException {
+        UnsupportedMetadataSuffixRangeException(String message) { super(message); }
     }
 
     private byte[] downloadRange(String fileUrl, int maxBytes, long timeoutSeconds)
@@ -981,6 +1016,14 @@ final class WebDavClient {
     private byte[] downloadRange(String fileUrl, long startOffset, int maxBytes,
                                  long timeoutSeconds, CancellationToken cancellation)
             throws IOException {
+        return downloadRange(fileUrl, startOffset, maxBytes, timeoutSeconds,
+                cancellation, false, 0L);
+    }
+
+    private byte[] downloadRange(String fileUrl, long startOffset, int maxBytes,
+                                 long timeoutSeconds, CancellationToken cancellation,
+                                 boolean suffixRange, long expectedTotalBytes)
+            throws IOException {
         if (startOffset < 0L || maxBytes <= 0) {
             throw new IOException("Некорректный размер диапазона WebDAV.");
         }
@@ -988,8 +1031,11 @@ final class WebDavClient {
             throw new InterruptedIOException("Загрузка метаданных отменена.");
         }
         long endOffset = startOffset + maxBytes - 1L;
+        String rangeHeader = suffixRange ? "bytes=-" + maxBytes
+                : "bytes=" + startOffset + "-" + endOffset;
         Request request = request(fileUrl)
-                .header("Range", "bytes=" + startOffset + "-" + endOffset)
+                .header("Accept-Encoding", "identity")
+                .header("Range", rangeHeader)
                 .get()
                 .build();
         Call call = http.newCall(request);
@@ -999,15 +1045,36 @@ final class WebDavClient {
             try (Response response = call.execute()) {
                 int code = response.code();
                 if (code == 404) throw new RemoteResourceNotFoundException(fileUrl);
-                if (code != 200 && code != 206) throw new IOException(httpError(code));
-                if (startOffset > 0L) {
+                if (suffixRange) {
                     if (code != 206) {
-                        throw new IOException("Mail.ru не поддержал Range-запрос для чтения хвоста видео.");
+                        if (code == 200) {
+                            throw new UnsupportedMetadataSuffixRangeException(
+                                    "Mail.ru проигнорировал suffix Range-запрос (HTTP 200); "
+                                            + "полное скачивание видео отключено.");
+                        }
+                        throw new IOException(httpError(code));
                     }
                     String contentRange = response.header("Content-Range");
-                    if (contentRange == null
-                            || !contentRange.startsWith("bytes " + startOffset + "-")) {
-                        throw new IOException("Mail.ru вернул неверный Content-Range для видео.");
+                    if (!isValidMetadataSuffixContentRange(
+                            contentRange, expectedTotalBytes, maxBytes)) {
+                        String actual = contentRange == null ? "(отсутствует)" : contentRange.trim();
+                        if (actual.length() > 160) actual = actual.substring(0, 160);
+                        throw new UnsupportedMetadataSuffixRangeException(
+                                "Mail.ru вернул неверный Content-Range для хвоста видео: "
+                                        + actual + "; ожидался конец файла размером "
+                                        + expectedTotalBytes + " байт.");
+                    }
+                } else {
+                    if (code != 200 && code != 206) throw new IOException(httpError(code));
+                    if (startOffset > 0L) {
+                        if (code != 206) {
+                            throw new IOException("Mail.ru не поддержал Range-запрос для чтения хвоста видео.");
+                        }
+                        String contentRange = response.header("Content-Range");
+                        if (contentRange == null
+                                || !contentRange.startsWith("bytes " + startOffset + "-")) {
+                            throw new IOException("Mail.ru вернул неверный Content-Range для видео.");
+                        }
                     }
                 }
                 if (response.body() == null) return new byte[0];
@@ -1029,6 +1096,18 @@ final class WebDavClient {
                         output.write(buffer, 0, write);
                         total += write;
                         if (total >= maxBytes) break;
+                    }
+                    if (suffixRange) {
+                        Matcher rangeMatcher = CONTENT_RANGE_PATTERN.matcher(
+                                response.header("Content-Range", "").trim());
+                        if (rangeMatcher.matches()) {
+                            long expectedLength = Long.parseLong(rangeMatcher.group(2))
+                                    - Long.parseLong(rangeMatcher.group(1)) + 1L;
+                            if (total != expectedLength) {
+                                throw new IOException("Mail.ru вернул неполный хвост видео: "
+                                        + total + " из " + expectedLength + " байт.");
+                            }
+                        }
                     }
                     return output.toByteArray();
                 }
@@ -1211,7 +1290,8 @@ final class WebDavClient {
         return new Request.Builder().url(target)
                 .header("Authorization", authorization)
                 .header("User-Agent", BuildConfig.IS_MOBILE
-                        ? "MailCloud-Mobile/1.0.34" : "MailCloud-TV/1.5.42");
+                        ? "MailCloud-Mobile/" + BuildConfig.VERSION_NAME
+                        : "MailCloud-TV/" + BuildConfig.VERSION_NAME);
     }
 
     private String resolveHref(String href) {

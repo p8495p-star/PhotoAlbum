@@ -1,6 +1,5 @@
 package ru.mailcloud.web;
 
-import java.io.InterruptedIOException;
 import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -30,27 +29,6 @@ final class ScreenshotNetworkFailureClassifier {
                     || current instanceof java.net.NoRouteToHostException
                     || current instanceof java.net.SocketTimeoutException
                     || current instanceof java.io.InterruptedIOException) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Separates an explicit task cancellation from a genuine socket timeout.
-     * SocketTimeoutException also extends InterruptedIOException, so its
-     * "timeout" message must remain a transport failure unless the thread stopped.
-     */
-    static boolean isExpectedCancellation(Throwable failure, boolean threadInterrupted) {
-        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (Throwable current = failure; current != null && visited.add(current);
-             current = current.getCause()) {
-            if (!(current instanceof InterruptedIOException)) continue;
-            String message = current.getMessage();
-            if (threadInterrupted
-                    || "Фоновая задача остановлена.".equals(message)
-                    || "Загрузка метаданных отменена.".equals(message)
-                    || "Загрузка метаданных прервана.".equals(message)) {
                 return true;
             }
         }

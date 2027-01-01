@@ -149,6 +149,9 @@ public class MainActivity extends Activity {
     private static final int THUMBNAIL_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
     private static final int THUMBNAIL_CACHE_BYTES = 12 * 1024 * 1024;
     private static final long VIDEO_THUMBNAIL_IDLE_DELAY_MS = 1800L;
+    private static final String DUPLICATE_CLEANUP_STATE_PREFS = "mailcloud_cleanup_state";
+    private static final String KEY_DUPLICATE_CLEANUP_PENDING_FOREGROUND =
+            "duplicate_cleanup_pending_foreground";
     private static final AtomicBoolean DUPLICATE_CLEANUP_PENDING_FOREGROUND =
             new AtomicBoolean(false);
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
@@ -353,6 +356,16 @@ public class MainActivity extends Activity {
             };
     private final ArrayList<RadioStation> radioStations = new ArrayList<>();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Runnable deferredDuplicateCleanupRetryRunnable = new Runnable() {
+        @Override public void run() {
+            if (!activityResumed || isFinishing() || isDestroyed()) return;
+            if (!isDuplicateCleanupPendingForeground(getApplicationContext())) return;
+            if (client != null) scheduleAutomaticDuplicateCleanup();
+            if (isDuplicateCleanupPendingForeground(getApplicationContext())) {
+                uiHandler.postDelayed(this, 3000L);
+            }
+        }
+    };
     private final ExecutorService cleanupStatusReader = Executors.newSingleThreadExecutor();
     private final AtomicBoolean cleanupStatusRefreshInFlight = new AtomicBoolean(false);
     private AlertDialog cleanupStatusDialog;
@@ -797,8 +810,30 @@ public class MainActivity extends Activity {
      * Uses unmetered connectivity because duplicate detection reads each complete file
      * to calculate SHA-256. Deletion is limited to exact matches with a current strong ETag.
      */
-    static void markDuplicateCleanupPendingForeground() {
+    static void markDuplicateCleanupPendingForeground(Context context) {
+        if (context == null) return;
         DUPLICATE_CLEANUP_PENDING_FOREGROUND.set(true);
+        context.getApplicationContext().getSharedPreferences(
+                DUPLICATE_CLEANUP_STATE_PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_DUPLICATE_CLEANUP_PENDING_FOREGROUND, true).apply();
+    }
+
+    static boolean isDuplicateCleanupPendingForeground(Context context) {
+        if (DUPLICATE_CLEANUP_PENDING_FOREGROUND.get()) return true;
+        if (context == null) return false;
+        boolean pending = context.getApplicationContext().getSharedPreferences(
+                DUPLICATE_CLEANUP_STATE_PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_DUPLICATE_CLEANUP_PENDING_FOREGROUND, false);
+        if (pending) DUPLICATE_CLEANUP_PENDING_FOREGROUND.set(true);
+        return pending;
+    }
+
+    static void clearDuplicateCleanupPendingForeground(Context context) {
+        DUPLICATE_CLEANUP_PENDING_FOREGROUND.set(false);
+        if (context == null) return;
+        context.getApplicationContext().getSharedPreferences(
+                DUPLICATE_CLEANUP_STATE_PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_DUPLICATE_CLEANUP_PENDING_FOREGROUND, false).apply();
     }
 
     private boolean scheduleAutomaticDuplicateCleanup() {
@@ -807,7 +842,7 @@ public class MainActivity extends Activity {
             return false;
         }
         if (!activityResumed) {
-            DUPLICATE_CLEANUP_PENDING_FOREGROUND.set(true);
+            markDuplicateCleanupPendingForeground(getApplicationContext());
             AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_DEFERRED_FOREGROUND",
                     "Android запустит поиск после возвращения приложения на передний план.");
             return false;
@@ -817,7 +852,8 @@ public class MainActivity extends Activity {
         if (encryptedPassword == null || encryptedPassword.trim().isEmpty()) return false;
         DuplicateAutoCleanupWorker.enqueue(
                 getApplicationContext(), email, encryptedPassword);
-        DUPLICATE_CLEANUP_PENDING_FOREGROUND.set(false);
+        // Keep this flag until the Worker successfully enters foreground.
+        // KEEP can ignore this enqueue while an old attempt is still exiting.
         return true;
     }
 
@@ -4976,7 +5012,31 @@ public class MainActivity extends Activity {
                     + (error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
         }
 
+        boolean hasActiveWork = false;
+        if (workInfos != null) {
+            for (WorkInfo info : workInfos) {
+                if (info == null) continue;
+                WorkInfo.State workState = info.getState();
+                if (workState == WorkInfo.State.RUNNING
+                        || workState == WorkInfo.State.ENQUEUED
+                        || workState == WorkInfo.State.BLOCKED) {
+                    hasActiveWork = true;
+                    break;
+                }
+            }
+        }
+        if (CleanupProgressFormatter.shouldWaitForDuplicateIndex(
+                duplicate, automaticIndexSyncScheduled.get(),
+                foregroundIndexScanInProgress, hasActiveWork)) {
+            return "Состояние: ожидает завершения синхронизации облака.\n"
+                    + "Сейчас MailCloud обновляет локальный индекс медиафайлов.\n"
+                    + "Поиск дублей запустится автоматически после завершения сканирования.";
+        }
         if (workInfos == null || workInfos.isEmpty()) {
+            if (duplicate && isDuplicateCleanupPendingForeground(getApplicationContext())) {
+                return "Состояние: ожидает запуска из открытого приложения.\n"
+                        + "Оставь MailCloud открытым; поиск будет поставлен в очередь автоматически.";
+            }
             return "Состояние: ещё не запускалась.\n"
                     + "Запусти эту очистку из верхних пунктов настроек.";
         }
@@ -5068,6 +5128,12 @@ public class MainActivity extends Activity {
                         remainingPrimary, remainingSecondary)
                 : CleanupProgressFormatter.stateLabel(
                         state.name(), duplicate, allowMobileNetwork);
+        boolean deferredDuplicate = duplicate
+                && isDuplicateCleanupPendingForeground(getApplicationContext());
+        if (deferredDuplicate && state != WorkInfo.State.RUNNING
+                && state != WorkInfo.State.ENQUEUED && state != WorkInfo.State.BLOCKED) {
+            stateLabel = "Ожидает запуска из открытого приложения";
+        }
         androidx.work.Data progress = selected.getProgress();
         int currentChecked = progress.getInt(duplicate ? "checked_candidates" : "checked", 0);
         int currentDeleted = progress.getInt(duplicate ? "deleted_to_trash" : "deleted", 0);
@@ -5090,6 +5156,7 @@ public class MainActivity extends Activity {
                 + ((state == WorkInfo.State.RUNNING) ? Math.max(0, currentDeleted) : 0);
 
         String stage = progress.getString("stage");
+        if (stage == null) stage = selected.getOutputData().getString("stage");
         if (stage == null) stage = completedStage;
         StringBuilder result = new StringBuilder(320);
         result.append("Состояние: ").append(stateLabel);
@@ -5134,8 +5201,11 @@ public class MainActivity extends Activity {
         if (state == WorkInfo.State.FAILED) {
             result.append("\nПодробности: Настройки → Ошибки — скачать журнал.");
             String failedStage = progress.getString("stage");
-            if ("waiting_for_app_foreground".equals(failedStage)) {
-                result.append("\nОткрой приложение и запусти поиск повторно: Android запретил запуск фонового сервиса.");
+            if ("waiting_for_app_foreground".equals(failedStage)
+                    || (duplicate && deferredDuplicate)) {
+                result.append("\nAndroid отложил запуск фоновой службы. "
+                        + "Повторная постановка в очередь выполняется автоматически, "
+                        + "когда приложение открыто.");
             } else if ("stalled".equals(failedStage)) {
                 result.append("\nПроверь журнал ошибок; автоматическое повторение остановлено.");
             } else if ("network_unavailable".equals(failedStage)) {
@@ -8256,14 +8326,17 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         activityResumed = true;
-        if (client != null && DUPLICATE_CLEANUP_PENDING_FOREGROUND.get()) {
-            scheduleAutomaticDuplicateCleanup();
+        if (isDuplicateCleanupPendingForeground(getApplicationContext())) {
+            if (client != null) scheduleAutomaticDuplicateCleanup();
+            uiHandler.removeCallbacks(deferredDuplicateCleanupRetryRunnable);
+            uiHandler.postDelayed(deferredDuplicateCleanupRetryRunnable, 3000L);
         }
     }
 
     @Override
     protected void onPause() {
         activityResumed = false;
+        uiHandler.removeCallbacks(deferredDuplicateCleanupRetryRunnable);
         if (showingViewer && currentViewer != null) {
             galleryFocusUrl = currentViewer.url;
         }

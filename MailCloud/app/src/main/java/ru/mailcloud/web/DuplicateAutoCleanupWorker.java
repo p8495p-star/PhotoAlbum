@@ -254,6 +254,7 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         // the app is in background (ForegroundServiceStartNotAllowedException).
         try {
             setForegroundAsync(createForegroundInfo(context)).get();
+            MainActivity.clearDuplicateCleanupPendingForeground(context);
             AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_FOREGROUND_STARTED",
                     "work_id=" + getId() + "; scope=entire_scan_session");
         } catch (InterruptedException interrupted) {
@@ -266,14 +267,16 @@ public final class DuplicateAutoCleanupWorker extends Worker {
                     ? foregroundError : foregroundError.getCause();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
                     && cause instanceof android.app.ForegroundServiceStartNotAllowedException) {
-                MainActivity.markDuplicateCleanupPendingForeground();
-                setProgressAsync(new Data.Builder()
+                MainActivity.markDuplicateCleanupPendingForeground(context);
+                Data deferredOutput = new Data.Builder()
                         .putString("stage", "waiting_for_app_foreground")
-                        .build());
+                        .putString("reason", "Android запретил запуск foreground service из фона.")
+                        .build();
                 AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_REQUIRES_FOREGROUND_START",
-                        "Android отложил поиск дублей: фоновый запуск службы запрещён. "
-                                + "Задача будет повторно поставлена при открытии приложения.");
-                return Result.failure();
+                        "Android отложил поиск дублей: запуск службы запрещён в фоне. "
+                                + "Поиск будет автоматически повторно поставлен в очередь "
+                                + "после возвращения приложения на передний план.");
+                return Result.failure(deferredOutput);
             }
             AppErrorLog.record("DUPLICATE_AUTO_CLEANUP_FOREGROUND",
                     "Не удалось показать уведомление фонового поиска дублей", cause);

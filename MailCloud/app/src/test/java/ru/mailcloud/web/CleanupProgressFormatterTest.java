@@ -21,6 +21,15 @@ public class CleanupProgressFormatterTest {
     }
 
     @Test
+    public void waitsForIndexSyncInsteadOfShowingAnOldDuplicateFailure() {
+        assertTrue(CleanupProgressFormatter.shouldWaitForDuplicateIndex(true, true, false, false));
+        assertTrue(CleanupProgressFormatter.shouldWaitForDuplicateIndex(true, false, true, false));
+        assertFalse(CleanupProgressFormatter.shouldWaitForDuplicateIndex(true, true, false, true));
+        assertFalse(CleanupProgressFormatter.shouldWaitForDuplicateIndex(false, true, false, false));
+        assertFalse(CleanupProgressFormatter.shouldWaitForDuplicateIndex(true, false, false, false));
+    }
+
+    @Test
     public void doesNotCallScreenshotCleanupCompleteWhileImagesRemain() {
         assertEquals("Партия завершена; остались необработанные файлы",
                 CleanupProgressFormatter.screenshotCompletionLabel(3819, 0));
