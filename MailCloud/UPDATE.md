@@ -294,3 +294,12 @@ Image metadata prefix requests have a 20-second total timeout. Failed reads
 remain retryable. Enrichment updates only unchanged pending rows and cannot
 overwrite manually assigned capture dates. The scan worker and metadata workers
 are independent, so a slow remote metadata response cannot freeze the refresh UI.
+
+
+## Capture-date calendar grouping and iPhone metadata (TV 1.5.74 / Mobile 1.0.76)
+
+Calendar dates now prefer embedded capture metadata over server timestamps. Photo indexing checks EXIF DateTimeOriginal (including OffsetTimeOriginal), XMP and IPTC. iPhone MOV/MP4 indexing additionally checks Apple's QuickTime creation-date metadata before the generic Android video date field.
+
+When a reliable capture date is unavailable, MailCloud uses WebDAV creation date, then WebDAV Last-Modified. The SQLite calendar and its sort index use the same fallback order. Uploads are passed through the metadata retry queue so freshly uploaded originals are not left permanently grouped by upload time.
+
+The database migrates to version 15, rebuilds the date-sort index, and schedules unresolved legacy/DAV-only dates for another metadata pass. User-assigned dates and already resolved EXIF/XMP dates are preserved. Timezone offsets from capture metadata are interpreted as offsets when creating the absolute timestamp, matching Android's date-taken convention.
