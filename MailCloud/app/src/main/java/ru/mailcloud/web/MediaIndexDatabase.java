@@ -14,7 +14,7 @@ import java.util.UUID;
 
 final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "mailcloud_media_index.db";
-    private static final int DATABASE_VERSION = 14;
+    private static final int DATABASE_VERSION = 15;
     // Keep large archive reads inside a bounded CursorWindow on Android devices.
     private static final int CURSOR_PAGE_SIZE = 400;
     private static final String TABLE_MEDIA = "media";
@@ -25,8 +25,9 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
     private static final String TABLE_CATALOG_OUTBOX = "shared_catalog_outbox";
     private static final String TABLE_CATALOG_CURSORS = "shared_catalog_cursors";
     private static final String TABLE_CATALOG_STATE = "shared_catalog_state";
+    // Capture metadata wins; if absent, use DAV creation date, then DAV modified date.
     private static final String DATE_EXPRESSION =
-            "COALESCE(NULLIF(date_taken, 0), modified_at)";
+            "COALESCE(NULLIF(date_taken, 0), NULLIF(created_at, 0), modified_at)";
     private static final String DATE_KEY_EXPRESSION =
             "strftime('%Y-%m-%d', (" + DATE_EXPRESSION +
                     ") / 1000, 'unixepoch', 'localtime')";
@@ -116,7 +117,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         db.execSQL("CREATE INDEX idx_media_type_modified_order_asc ON " + TABLE_MEDIA +
                 "(is_video, modified_at ASC, name COLLATE NOCASE ASC, url ASC)");
         db.execSQL("CREATE INDEX idx_media_date_sort ON " + TABLE_MEDIA +
-                "(COALESCE(NULLIF(date_taken, 0), modified_at) ASC, name COLLATE NOCASE ASC, url ASC)");
+                "(" + DATE_EXPRESSION + " ASC, name COLLATE NOCASE ASC, url ASC)");
         db.execSQL("CREATE TABLE " + TABLE_META + " (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)");
         db.execSQL("CREATE TABLE " + TABLE_ROTATION + " (url TEXT PRIMARY KEY NOT NULL, rotation_degrees INTEGER NOT NULL)");
         db.execSQL("CREATE TABLE " + TABLE_SCREENSHOT_METADATA + " ("
@@ -178,7 +179,7 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
             db.execSQL("ALTER TABLE " + TABLE_MEDIA +
                     " ADD COLUMN date_taken INTEGER NOT NULL DEFAULT 0");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_date_sort ON " + TABLE_MEDIA +
-                    "(COALESCE(NULLIF(date_taken, 0), modified_at) ASC, name COLLATE NOCASE ASC, url ASC)");
+                    "(" + DATE_EXPRESSION + " ASC, name COLLATE NOCASE ASC, url ASC)");
             setMeta(db, "last_full_scan_at", "0");
         }
         if (oldVersion < 8) {
@@ -237,6 +238,29 @@ final class MediaIndexDatabase extends SQLiteOpenHelper {
         if (oldVersion < 14) {
             db.execSQL("ALTER TABLE " + TABLE_HASH_CACHE
                     + " ADD COLUMN etag TEXT NOT NULL DEFAULT ''");
+        }
+        if (oldVersion < 15) {
+            // The calendar now falls back to DAV:creationdate before Last-Modified.
+            // Rebuild the functional index because its SQL expression has changed.
+            db.execSQL("DROP INDEX IF EXISTS idx_media_date_sort");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_date_sort ON " + TABLE_MEDIA +
+                    "(" + DATE_EXPRESSION + " ASC, name COLLATE NOCASE ASC, url ASC)");
+
+            // Retry metadata for items that were previously finalized using only
+            // DAV dates, plus fresh uploads that were inserted without a retry marker.
+            // Preserve explicit/manual dates and already resolved EXIF/XMP/QuickTime.
+            db.execSQL("UPDATE " + TABLE_MEDIA + " SET "
+                    + "date_taken = CASE WHEN date_taken > 0 THEN date_taken "
+                    + "WHEN created_at > 0 THEN created_at ELSE 0 END, "
+                    + "date_source = CASE WHEN created_at > 0 "
+                    + "THEN 'RETRY_METADATA_WEBDAV_CREATED' "
+                    + "ELSE 'RETRY_METADATA_WEBDAV_MODIFIED' END "
+                    + "WHERE date_source IN ('WEBDAV_CREATED', 'WEBDAV_MODIFIED', 'NONE') "
+                    + "OR (date_source = '' AND date_taken = 0)");
+
+            // Force one safe additive scan so legacy and pre-fix upload rows enter
+            // the normal metadata worker queue. The existing media index stays usable.
+            setMeta(db, "last_full_scan_at", "0");
         }
     }
 
