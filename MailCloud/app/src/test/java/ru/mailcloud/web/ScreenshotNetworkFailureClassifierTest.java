@@ -3,6 +3,8 @@ package ru.mailcloud.web;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 
 import static org.junit.Assert.assertFalse;
@@ -74,6 +76,26 @@ public class ScreenshotNetworkFailureClassifierTest {
     @Test
     public void handlesNullTransportFailure() {
         assertFalse(ScreenshotNetworkFailureClassifier.isTransportUnavailableFailure(null));
+    }
+
+    @Test
+    public void recognizesExplicitBackgroundTaskCancellation() {
+        assertTrue(ScreenshotNetworkFailureClassifier.isExpectedCancellation(
+                new InterruptedIOException("Фоновая задача остановлена."), false));
+        assertTrue(ScreenshotNetworkFailureClassifier.isExpectedCancellation(
+                new InterruptedIOException("Загрузка метаданных отменена."), false));
+    }
+
+    @Test
+    public void recognizesInterruptedThumbnailTask() {
+        assertTrue(ScreenshotNetworkFailureClassifier.isExpectedCancellation(
+                new InterruptedIOException("Загрузка метаданных прервана."), true));
+    }
+
+    @Test
+    public void doesNotHideSocketTimeoutAsCancellation() {
+        assertFalse(ScreenshotNetworkFailureClassifier.isExpectedCancellation(
+                new SocketTimeoutException("timeout"), false));
     }
 
     @Test

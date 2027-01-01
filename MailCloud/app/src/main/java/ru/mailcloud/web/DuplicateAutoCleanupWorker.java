@@ -264,17 +264,19 @@ public final class DuplicateAutoCleanupWorker extends Worker {
         } catch (ExecutionException foregroundError) {
             Throwable cause = foregroundError.getCause() == null
                     ? foregroundError : foregroundError.getCause();
-            AppErrorLog.record("DUPLICATE_AUTO_CLEANUP_FOREGROUND",
-                    "Не удалось показать уведомление фонового поиска дублей", cause);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
                     && cause instanceof android.app.ForegroundServiceStartNotAllowedException) {
+                MainActivity.markDuplicateCleanupPendingForeground();
                 setProgressAsync(new Data.Builder()
                         .putString("stage", "waiting_for_app_foreground")
                         .build());
                 AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_REQUIRES_FOREGROUND_START",
-                        "Открой приложение и запусти поиск из настроек; Android запретил запуск foreground service из фона.");
+                        "Android отложил поиск дублей: фоновый запуск службы запрещён. "
+                                + "Задача будет повторно поставлена при открытии приложения.");
                 return Result.failure();
             }
+            AppErrorLog.record("DUPLICATE_AUTO_CLEANUP_FOREGROUND",
+                    "Не удалось показать уведомление фонового поиска дублей", cause);
             return Result.failure();
         }
 

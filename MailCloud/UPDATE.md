@@ -303,3 +303,11 @@ Calendar dates now prefer embedded capture metadata over server timestamps. Phot
 When a reliable capture date is unavailable, MailCloud uses WebDAV creation date, then WebDAV Last-Modified. The SQLite calendar and its sort index use the same fallback order. Uploads are passed through the metadata retry queue so freshly uploaded originals are not left permanently grouped by upload time.
 
 The database migrates to version 15, rebuilds the date-sort index, and schedules unresolved legacy/DAV-only dates for another metadata pass. User-assigned dates and already resolved EXIF/XMP dates are preserved. Timezone offsets from capture metadata are interpreted as offsets when creating the absolute timestamp, matching Android's date-taken convention.
+
+
+## Диагностика Android 16, отменённых запросов и QuickTime (TV 1.5.75 / Mobile 1.0.77)
+
+- Отмена загрузки миниатюр при прокрутке/смене экрана больше не записывается как ошибка. Настоящие тайм-ауты и сетевые обрывы по-прежнему попадают в журнал.
+- Screenshot Auto Cleanup отличает остановку фоновой задачи от сетевой ошибки; курсор сохраняется, работа может быть повторена.
+- Поиск дублей больше не пытается запускать foreground service из фона. При запрете Android 12+ задача помечается как отложенная и автоматически ставится повторно, когда приложение возвращается на передний план.
+- Диагностика чтения хвоста QuickTime теперь сохраняет конкретную причину IOException (например HTTP-код или неверный Content-Range), а не только класс исключения.

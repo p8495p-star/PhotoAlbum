@@ -149,6 +149,8 @@ public class MainActivity extends Activity {
     private static final int THUMBNAIL_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
     private static final int THUMBNAIL_CACHE_BYTES = 12 * 1024 * 1024;
     private static final long VIDEO_THUMBNAIL_IDLE_DELAY_MS = 1800L;
+    private static final AtomicBoolean DUPLICATE_CLEANUP_PENDING_FOREGROUND =
+            new AtomicBoolean(false);
     private static final int UPDATE_PERMISSION_REQUEST = 9301;
     private static final int FOLDER_UPLOAD_REQUEST = 9302;
     private static final int AUTO_UPLOAD_TREE_REQUEST = 9303;
@@ -381,6 +383,7 @@ public class MainActivity extends Activity {
     private volatile boolean slideshowActive;
     private boolean slideshowTransitionPending;
     private boolean currentViewerNeedsTransition;
+    private volatile boolean activityResumed;
     private boolean radioPlayRequested;
     private boolean radioLoading;
     private boolean radioPaused;
@@ -794,9 +797,19 @@ public class MainActivity extends Activity {
      * Uses unmetered connectivity because duplicate detection reads each complete file
      * to calculate SHA-256. Deletion is limited to exact matches with a current strong ETag.
      */
+    static void markDuplicateCleanupPendingForeground() {
+        DUPLICATE_CLEANUP_PENDING_FOREGROUND.set(true);
+    }
+
     private boolean scheduleAutomaticDuplicateCleanup() {
         if (client == null || email == null || email.trim().isEmpty()
                 || automaticIndexSyncScheduled.get() || foregroundIndexScanInProgress) {
+            return false;
+        }
+        if (!activityResumed) {
+            DUPLICATE_CLEANUP_PENDING_FOREGROUND.set(true);
+            AppErrorLog.note("DUPLICATE_AUTO_CLEANUP_DEFERRED_FOREGROUND",
+                    "Android запустит поиск после возвращения приложения на передний план.");
             return false;
         }
         String encryptedPassword = getPreferences(Context.MODE_PRIVATE)
@@ -804,6 +817,7 @@ public class MainActivity extends Activity {
         if (encryptedPassword == null || encryptedPassword.trim().isEmpty()) return false;
         DuplicateAutoCleanupWorker.enqueue(
                 getApplicationContext(), email, encryptedPassword);
+        DUPLICATE_CLEANUP_PENDING_FOREGROUND.set(false);
         return true;
     }
 
@@ -1070,9 +1084,16 @@ public class MainActivity extends Activity {
                                     .isTransportUnavailableFailure(suffixFailure)) {
                                 throw suffixFailure;
                             }
+                            String suffixReason = suffixFailure.getMessage();
+                            if (suffixReason == null || suffixReason.trim().isEmpty()) {
+                                suffixReason = suffixFailure.getClass().getSimpleName();
+                            }
+                            suffixReason = suffixReason.replace('\n', ' ').replace('\r', ' ');
+                            if (suffixReason.length() > 180) suffixReason = suffixReason.substring(0, 180);
                             AppErrorLog.note("QUICKTIME_METADATA_SUFFIX_FALLBACK",
                                     "file=" + item.name + "; error="
-                                            + suffixFailure.getClass().getSimpleName());
+                                            + suffixFailure.getClass().getSimpleName()
+                                            + "; reason=" + suffixReason);
                         }
                     }
                 }
@@ -3503,7 +3524,10 @@ public class MainActivity extends Activity {
                     }
                 }
             } catch (Exception failure) {
-                AppErrorLog.record("THUMBNAIL_LOAD", item.name, failure);
+                if (!ScreenshotNetworkFailureClassifier.isExpectedCancellation(
+                        failure, Thread.currentThread().isInterrupted())) {
+                    AppErrorLog.record("THUMBNAIL_LOAD", item.name, failure);
+                }
             }
 
             final Bitmap loadedBitmap = bitmap;
@@ -8229,7 +8253,17 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        activityResumed = true;
+        if (client != null && DUPLICATE_CLEANUP_PENDING_FOREGROUND.get()) {
+            scheduleAutomaticDuplicateCleanup();
+        }
+    }
+
+    @Override
     protected void onPause() {
+        activityResumed = false;
         if (showingViewer && currentViewer != null) {
             galleryFocusUrl = currentViewer.url;
         }
