@@ -2,10 +2,13 @@ package ru.mailcloud.web;
 
 import androidx.exifinterface.media.ExifInterface;
 import com.drew.imaging.ImageMetadataReader;
+import com.drew.imaging.quicktime.QuickTimeMetadataReader;
 import com.drew.metadata.Directory;
 import com.drew.metadata.Metadata;
 import com.drew.metadata.Tag;
+import com.drew.metadata.mov.metadata.QuickTimeMetadataDirectory;
 import java.io.ByteArrayInputStream;
+import java.util.Arrays;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.time.Instant;
@@ -159,6 +162,90 @@ final class MediaDateResolver {
     static DateInfo fromVideoMetadata(String value) {
         long time = parseFlexible(value);
         return time > 0L ? new DateInfo(time, "VIDEO_METADATA") : null;
+    }
+
+    /**
+     * Reads Apple's QuickTime metadata creation date (com.apple.quicktime.creationdate).
+     * iPhone videos commonly store the capture date here rather than in the generic
+     * date field returned by MediaMetadataRetriever.
+     */
+    static DateInfo fromQuickTimeMetadata(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return null;
+        DateInfo info = readQuickTimeCreationDate(bytes);
+        if (info != null) return info;
+
+        byte[] movieAtom = extractQuickTimeMovieAtom(bytes);
+        return movieAtom == null ? null : readQuickTimeCreationDate(movieAtom);
+    }
+
+    static DateInfo fromQuickTimeCreationDate(String value) {
+        long time = parseFlexible(value);
+        return time > 0L ? new DateInfo(time, "QUICKTIME_CREATION_DATE") : null;
+    }
+
+    private static DateInfo readQuickTimeCreationDate(byte[] bytes) {
+        try {
+            Metadata metadata = QuickTimeMetadataReader.readMetadata(
+                    new ByteArrayInputStream(bytes));
+            for (QuickTimeMetadataDirectory directory
+                    : metadata.getDirectoriesOfType(QuickTimeMetadataDirectory.class)) {
+                DateInfo info = fromQuickTimeCreationDate(
+                        directory.getString(QuickTimeMetadataDirectory.TAG_CREATION_DATE));
+                if (info != null) return info;
+            }
+        } catch (Exception ignored) {
+            // A prefix may end before the movie atom; the caller can try a suffix range.
+        }
+        return null;
+    }
+
+    /**
+     * Extracts a complete top-level moov atom from a bounded prefix/suffix window.
+     * QuickTime files often place moov at the end, so parsing a raw tail would start
+     * in the middle of another atom and must not be passed directly to the reader.
+     */
+    private static byte[] extractQuickTimeMovieAtom(byte[] bytes) {
+        if (bytes == null || bytes.length < 8) return null;
+        for (int typeOffset = 4; typeOffset <= bytes.length - 4; typeOffset++) {
+            if (bytes[typeOffset] != 'm' || bytes[typeOffset + 1] != 'o'
+                    || bytes[typeOffset + 2] != 'o' || bytes[typeOffset + 3] != 'v') {
+                continue;
+            }
+
+            int atomStart = typeOffset - 4;
+            long atomSize = readUnsignedInt32(bytes, atomStart);
+            int headerSize = 8;
+            if (atomSize == 1L) {
+                if (typeOffset + 12 > bytes.length) continue;
+                atomSize = readUnsignedInt64(bytes, typeOffset + 4);
+                headerSize = 16;
+            } else if (atomSize == 0L) {
+                atomSize = bytes.length - atomStart;
+            }
+
+            long available = bytes.length - (long) atomStart;
+            if (atomSize < headerSize || atomSize > available
+                    || atomSize > Integer.MAX_VALUE) {
+                continue;
+            }
+            return Arrays.copyOfRange(bytes, atomStart, atomStart + (int) atomSize);
+        }
+        return null;
+    }
+
+    private static long readUnsignedInt32(byte[] bytes, int offset) {
+        return ((bytes[offset] & 0xFFL) << 24)
+                | ((bytes[offset + 1] & 0xFFL) << 16)
+                | ((bytes[offset + 2] & 0xFFL) << 8)
+                | (bytes[offset + 3] & 0xFFL);
+    }
+
+    private static long readUnsignedInt64(byte[] bytes, int offset) {
+        long value = 0L;
+        for (int i = 0; i < 8; i++) {
+            value = (value << 8) | (bytes[offset + i] & 0xFFL);
+        }
+        return value;
     }
 
     static DateInfo fromFilename(String filename) {
