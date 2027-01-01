@@ -303,3 +303,10 @@ Calendar dates now prefer embedded capture metadata over server timestamps. Phot
 When a reliable capture date is unavailable, MailCloud uses WebDAV creation date, then WebDAV Last-Modified. The SQLite calendar and its sort index use the same fallback order. Uploads are passed through the metadata retry queue so freshly uploaded originals are not left permanently grouped by upload time.
 
 The database migrates to version 15, rebuilds the date-sort index, and schedules unresolved legacy/DAV-only dates for another metadata pass. User-assigned dates and already resolved EXIF/XMP dates are preserved. Timezone offsets from capture metadata are interpreted as offsets when creating the absolute timestamp, matching Android's date-taken convention.
+
+
+## Cancellation classifier CI repair and Android 16 retry persistence (TV 1.5.77 / Mobile 1.0.79)
+
+- Restored the explicit cancellation classifier used by gallery thumbnail loading and background cleanup. Explicit stop/cancel signals are not written as errors, while socket timeouts remain reportable network failures.
+- Added unit coverage for direct and wrapped cancellation exceptions, interrupted thumbnail requests, and a real SocketTimeoutException.
+- Versions incremented after the prior test run exposed the missing helper method; the 1.0.78/1.5.76 packages are not the release target.
