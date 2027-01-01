@@ -110,6 +110,43 @@ public class MediaDateResolverTest {
     }
 
     @Test
+    public void parsesAppleQuickTimeCreationDateWithItsUtcOffset() {
+        TimeZone original = TimeZone.getDefault();
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+        try {
+            MediaDateResolver.DateInfo info =
+                    MediaDateResolver.fromQuickTimeCreationDate("2027-01-01T00:15:00+03:00");
+            assertNotNull(info);
+            assertEquals("QUICKTIME_CREATION_DATE", info.source);
+            assertEquals(Instant.parse("2026-12-31T21:15:00Z").toEpochMilli(),
+                    info.timestamp);
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    public void parsesVideoMetadataWithIphoneStyleOffsetAcrossMidnight() {
+        TimeZone original = TimeZone.getDefault();
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+        try {
+            MediaDateResolver.DateInfo info =
+                    MediaDateResolver.fromVideoMetadata("2027-01-01T00:15:00+03:00");
+            assertNotNull(info);
+            assertEquals("VIDEO_METADATA", info.source);
+            Calendar value = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+            value.setTimeInMillis(info.timestamp);
+            assertEquals(2026, value.get(Calendar.YEAR));
+            assertEquals(Calendar.DECEMBER, value.get(Calendar.MONTH));
+            assertEquals(31, value.get(Calendar.DAY_OF_MONTH));
+            assertEquals(21, value.get(Calendar.HOUR_OF_DAY));
+            assertEquals(15, value.get(Calendar.MINUTE));
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
     public void fallbackPrefersFilenameThenWebDavCreatedThenModified() {
         MediaDateResolver.DateInfo filename =
                 MediaDateResolver.fromAvailableFallback("VID20250104145310.mp4", 0L, 0L);
