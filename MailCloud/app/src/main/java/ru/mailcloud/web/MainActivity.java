@@ -144,6 +144,7 @@ public class MainActivity extends Activity {
     private static final int MAX_FULL_HEIF_METADATA_BYTES = 12 * 1024 * 1024;
     private static final int MAX_MAINTENANCE_REVIEW_ITEMS = 100;
     private static final int METADATA_PREFIX_BYTES = 1024 * 1024;
+    private static final int QUICKTIME_METADATA_TAIL_BYTES = 2 * 1024 * 1024;
     private static final int SCREENSHOT_METADATA_PREFIX_BYTES = 256 * 1024;
     private static final int THUMBNAIL_DOWNLOAD_LIMIT = 8 * 1024 * 1024;
     private static final int THUMBNAIL_CACHE_BYTES = 12 * 1024 * 1024;
@@ -947,6 +948,19 @@ public class MainActivity extends Activity {
         return resolved;
     }
 
+    /**
+     * Uploads were previously inserted with an empty date source, while the
+     * enrichment queue only accepts RETRY_METADATA rows. Route fresh uploads
+     * through the same date resolver as a cloud scan before queuing EXIF/QuickTime.
+     */
+    private void indexUploadedMediaAndEnrich(WebDavClient.MediaFile uploadedItem)
+            throws IOException {
+        ArrayList<WebDavClient.MediaFile> resolved =
+                resolveDateBatch(Collections.singletonList(uploadedItem));
+        indexDatabase.upsertBatchPreservingScanToken(resolved);
+        enqueueMediaDateEnrichment(resolved, userInteractionVersion);
+    }
+
     private void enqueueMediaDateEnrichment(
             List<WebDavClient.MediaFile> batch, long interactionVersionAtStart) {
         enqueueMediaDateEnrichment(batch, interactionVersionAtStart, null);
@@ -1036,7 +1050,38 @@ public class MainActivity extends Activity {
         try {
             MediaDateResolver.DateInfo info;
             if (item.video) {
-                info = MediaDateResolver.fromVideoMetadata(client.readVideoCreationDate(item.url));
+                // Compact iPhone clips are read in one bounded request. Larger
+                // MOV/MP4 files are probed at the head and tail because moov may
+                // follow mdat; the tail reader validates HTTP Content-Range.
+                if (item.size > 0L && item.size <= QUICKTIME_METADATA_TAIL_BYTES) {
+                    info = MediaDateResolver.fromQuickTimeMetadata(
+                            client.downloadMetadataPrefix(item.url, (int) item.size));
+                } else {
+                    byte[] prefix = client.downloadMetadataPrefix(
+                            item.url, METADATA_PREFIX_BYTES);
+                    info = MediaDateResolver.fromQuickTimeMetadata(prefix);
+                    if (info == null && item.size > prefix.length) {
+                        try {
+                            byte[] suffix = client.downloadMetadataSuffix(
+                                    item.url, item.size, QUICKTIME_METADATA_TAIL_BYTES);
+                            info = MediaDateResolver.fromQuickTimeMetadata(suffix);
+                        } catch (IOException suffixFailure) {
+                            if (ScreenshotNetworkFailureClassifier
+                                    .isTransportUnavailableFailure(suffixFailure)) {
+                                throw suffixFailure;
+                            }
+                            AppErrorLog.note("QUICKTIME_METADATA_SUFFIX_FALLBACK",
+                                    "file=" + item.name + "; error="
+                                            + suffixFailure.getClass().getSimpleName());
+                        }
+                    }
+                }
+                // Android's generic DATE field can be a container modification
+                // timestamp, so Apple QuickTime creationdate is checked first.
+                if (info == null) {
+                    info = MediaDateResolver.fromVideoMetadata(
+                            client.readVideoCreationDate(item.url));
+                }
             } else {
                 info = MediaDateResolver.fromImage(
                         client.downloadMetadataPrefix(item.url, METADATA_PREFIX_BYTES));
@@ -2735,10 +2780,7 @@ public class MainActivity extends Activity {
                         WebDavClient.MediaFile uploadedItem = new WebDavClient.MediaFile(
                                 uploadedUrl, fileName, isVideoName(fileName), metadata.size,
                                 metadata.modifiedAt, 0L, metadata.createdAt, "");
-                        indexDatabase.upsertBatchPreservingScanToken(
-                                Collections.singletonList(uploadedItem));
-                        enqueueMediaDateEnrichment(
-                                Collections.singletonList(uploadedItem), userInteractionVersion);
+                        indexUploadedMediaAndEnrich(uploadedItem);
                     } catch (IOException metadataUnavailable) {
                         // The normal incremental WebDAV scan will index this upload later.
                     }
@@ -5671,10 +5713,7 @@ public class MainActivity extends Activity {
                     WebDavClient.MediaFile uploadedItem = new WebDavClient.MediaFile(
                             uploadedUrl, uploadName, isVideoName(uploadName), metadata.size,
                             metadata.modifiedAt, 0L, metadata.createdAt, "");
-                    indexDatabase.upsertBatchPreservingScanToken(
-                            Collections.singletonList(uploadedItem));
-                    enqueueMediaDateEnrichment(
-                            Collections.singletonList(uploadedItem), userInteractionVersion);
+                    indexUploadedMediaAndEnrich(uploadedItem);
                 } catch (IOException metadataUnavailable) {
                     // A later regular index scan remains the fallback.
                 }
