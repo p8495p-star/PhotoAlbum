@@ -953,19 +953,43 @@ final class WebDavClient {
         return downloadRange(fileUrl, maxBytes, 20L, cancellation);
     }
 
+    /**
+     * Fetches a bounded suffix of a media file. iPhone MOV files may place the
+     * QuickTime moov atom after mdat, so their capture metadata is not always in
+     * the first range. A non-zero range is accepted only when the server confirms
+     * the requested Content-Range; a full 200 response must not be mistaken for
+     * the tail of the file.
+     */
+    byte[] downloadMetadataSuffix(String fileUrl, long totalBytes, int maxBytes)
+            throws IOException {
+        if (maxBytes <= 0) throw new IOException("Некорректный размер диапазона WebDAV.");
+        if (totalBytes <= 0L) return new byte[0];
+        long start = Math.max(0L, totalBytes - maxBytes);
+        return downloadRange(fileUrl, start, maxBytes, 20L, null);
+    }
+
     private byte[] downloadRange(String fileUrl, int maxBytes, long timeoutSeconds)
             throws IOException {
-        return downloadRange(fileUrl, maxBytes, timeoutSeconds, null);
+        return downloadRange(fileUrl, 0L, maxBytes, timeoutSeconds, null);
     }
 
     private byte[] downloadRange(String fileUrl, int maxBytes, long timeoutSeconds,
                                  CancellationToken cancellation) throws IOException {
-        if (maxBytes <= 0) throw new IOException("Некорректный размер диапазона WebDAV.");
+        return downloadRange(fileUrl, 0L, maxBytes, timeoutSeconds, cancellation);
+    }
+
+    private byte[] downloadRange(String fileUrl, long startOffset, int maxBytes,
+                                 long timeoutSeconds, CancellationToken cancellation)
+            throws IOException {
+        if (startOffset < 0L || maxBytes <= 0) {
+            throw new IOException("Некорректный размер диапазона WebDAV.");
+        }
         if (cancellation != null && cancellation.isCancelled()) {
             throw new InterruptedIOException("Загрузка метаданных отменена.");
         }
+        long endOffset = startOffset + maxBytes - 1L;
         Request request = request(fileUrl)
-                .header("Range", "bytes=0-" + (maxBytes - 1))
+                .header("Range", "bytes=" + startOffset + "-" + endOffset)
                 .get()
                 .build();
         Call call = http.newCall(request);
@@ -976,6 +1000,16 @@ final class WebDavClient {
                 int code = response.code();
                 if (code == 404) throw new RemoteResourceNotFoundException(fileUrl);
                 if (code != 200 && code != 206) throw new IOException(httpError(code));
+                if (startOffset > 0L) {
+                    if (code != 206) {
+                        throw new IOException("Mail.ru не поддержал Range-запрос для чтения хвоста видео.");
+                    }
+                    String contentRange = response.header("Content-Range");
+                    if (contentRange == null
+                            || !contentRange.startsWith("bytes " + startOffset + "-")) {
+                        throw new IOException("Mail.ru вернул неверный Content-Range для видео.");
+                    }
+                }
                 if (response.body() == null) return new byte[0];
                 try (InputStream input = response.body().byteStream();
                      ByteArrayOutputStream output = new ByteArrayOutputStream()) {
